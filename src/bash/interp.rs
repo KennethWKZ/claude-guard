@@ -349,16 +349,21 @@ fn code_commands_at(lang: Lang, code: &str, depth: usize) -> Vec<String> {
         out.extend(command_of(&args, kind, lang, &env));
     }
     let fill = |t: String| values::interpolate(&t, lang, &env);
+    // Backticks, `qx` and `%x` inside a string or regex literal are text, not commands (`mask_literals`).
+    let bare = match lang {
+        Lang::Perl | Lang::Ruby | Lang::Php => mask_literals(code, lang),
+        _ => String::new(),
+    };
     match lang {
-        Lang::Perl | Lang::Ruby | Lang::Php => out.extend(backticks(code).into_iter().map(fill)),
+        Lang::Perl | Lang::Ruby | Lang::Php => out.extend(backticks(&bare).into_iter().map(fill)),
         _ => {}
     }
     if lang == Lang::Perl {
-        out.extend(quoted_forms(code, "qx").into_iter().map(fill));
+        out.extend(quoted_forms(&bare, "qx").into_iter().map(fill));
         out.extend(perl_pipe_opens(code, &env));
     }
     if lang == Lang::Ruby {
-        out.extend(quoted_forms(code, "%x").into_iter().map(fill));
+        out.extend(quoted_forms(&bare, "%x").into_iter().map(fill));
     }
     if lang == Lang::Node {
         // Bun shell and zx: $`cmd`. The `$` starts an expression (after a blank or `(`, `=`, `,`, ...), so a
@@ -805,6 +810,251 @@ fn backticks(code: &str) -> Vec<String> {
     re.captures_iter(code)
         .map(|c| strip_interp(&c[1]))
         .collect()
+}
+
+/// `code` with the text of its string and regex literals blanked (same length), for the backtick, `qx` and `%x`
+/// scans: in perl `s/x/`y`/`, `"see `y`"`, `tr/`/x/`, ruby `"`y`"` or `/`y`/` and php `"`y`"` the backticks are
+/// plain text and nothing runs. What does run is kept:
+/// - anything inside `{...}` or `[...]` within a literal: perl `"@{[ `cmd` ]}"`, `"$h{`cmd`}"`, a regex code block
+///   `(?{ ... })`, ruby `"#{`cmd`}"`, php `"{$a[`cmd`]}"`;
+/// - the replacement of a perl `s///e` (it is code);
+/// - real commands: backticks, `qx`, `%x`, which are skipped whole so no literal starts inside them.
+///
+/// It fails closed. A literal opens only where one can start (after an operator, `(`, `,`, `=`, a keyword such as
+/// `print`, or at the start), never right after a sigil (`$'`, `$x'y`) or ruby's `?'`. At the first quote that
+/// can't open a literal there, or a literal, operator or command that doesn't close on its line, masking stops and
+/// the rest of the code is read as it is: past that point the quote pairing is unknown.
+fn mask_literals(code: &str, lang: Lang) -> String {
+    let c: Vec<char> = code.chars().collect();
+    let mut out = c.clone();
+    let n = c.len();
+    let mut i = 0;
+    while i < n {
+        let ch = c[i];
+        if ch == '\\' {
+            i += 2;
+            continue;
+        }
+        if ch == '`' {
+            match close_on_line(&c, i + 1, '`', '`') {
+                Some(e) => i = e + 1,
+                None => break, // an open command: leave the rest as it is
+            }
+            continue;
+        }
+        if let Some((next, ok)) = quote_like(&c, &mut out, i, lang) {
+            if !ok {
+                break;
+            }
+            i = next;
+            continue;
+        }
+        // A quote that can't start a literal here (`-s "x"`, `print STDERR "x"`), or a literal that doesn't close
+        // on its line, leaves the quote pairing unknown: stop, so a later quote can't swallow a real command.
+        if ch == '\'' || ch == '"' {
+            if !literal_can_start(&c, i, lang) {
+                break;
+            }
+            let Some(e) = close_on_line(&c, i + 1, ch, ch) else {
+                break;
+            };
+            blank(&mut out, &c, i + 1, e, ch == '\'');
+            i = e + 1;
+            continue;
+        }
+        if ch == '/' && matches!(lang, Lang::Perl | Lang::Ruby) && literal_can_start(&c, i, lang) {
+            let Some(e) = close_on_line(&c, i + 1, '/', '/') else {
+                break;
+            };
+            blank(&mut out, &c, i + 1, e, false);
+            i = e + 1;
+            continue;
+        }
+        i += 1;
+    }
+    out.into_iter().collect()
+}
+
+/// Can a string or regex literal start at `i`? After an operator or opening bracket, a keyword, or at the start.
+fn literal_can_start(c: &[char], i: usize, lang: Lang) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "print", "printf", "sprintf", "say", "puts", "p", "echo", "die", "warn", "raise", "return",
+        "eq", "ne", "lt", "gt", "le", "ge", "cmp", "x", "and", "or", "not", "if", "unless",
+        "elsif", "while", "until", "when", "case", "split", "join", "grep", "map", "push",
+        "unshift", "open",
+    ];
+    if lang == Lang::Ruby && i > 0 && c[i - 1] == '?' {
+        return false; // ruby character literal `?'`
+    }
+    let mut j = i;
+    while j > 0 && (c[j - 1] == ' ' || c[j - 1] == '\t') {
+        j -= 1;
+    }
+    if j == 0 {
+        return true;
+    }
+    let p = c[j - 1];
+    if "(,=;{[?:!~|&+.<>^\n".contains(p) {
+        return true;
+    }
+    if !(p.is_alphanumeric() || p == '_') {
+        return false; // `$'`, `@"`, `)`, `}`, ...
+    }
+    let mut k = j;
+    while k > 0 && (c[k - 1].is_alphanumeric() || c[k - 1] == '_') {
+        k -= 1;
+    }
+    if k > 0 && "$@%&:>".contains(c[k - 1]) {
+        return false; // a variable, method or package name (`$x'y`, `->say`), not a keyword
+    }
+    let word: String = c[k..j].iter().collect();
+    KEYWORDS.contains(&word.as_str())
+}
+
+/// Perl quote-like operators (`s`, `tr`, `y`, `m`, `qr`, `q`, `qq`, `qw`, `qx`) and ruby `%q`/`%Q`/`%w`/`%W`/
+/// `%i`/`%I`/`%r`/`%x` at `i`: blanks their literal text in `out` and returns where they end, or `(_, false)` when
+/// one doesn't close on its line (the caller then stops masking). `None`: no such operator at `i`.
+fn quote_like(c: &[char], out: &mut [char], i: usize, lang: Lang) -> Option<(usize, bool)> {
+    let word_start = i == 0 || !(c[i - 1].is_alphanumeric() || "_$@%&:>-'\"".contains(c[i - 1]));
+    let (op, at) = match lang {
+        Lang::Perl if word_start => {
+            let mut k = i;
+            while k < c.len() && c[k].is_ascii_lowercase() && k - i < 2 {
+                k += 1;
+            }
+            let op: String = c[i..k].iter().collect();
+            if !["s", "tr", "y", "m", "qr", "q", "qq", "qw", "qx"].contains(&op.as_str()) {
+                return None;
+            }
+            (op, k)
+        }
+        Lang::Ruby if c[i] == '%' && i + 1 < c.len() && "qQwWiIrx".contains(c[i + 1]) => {
+            (format!("%{}", c[i + 1]), i + 2)
+        }
+        _ => return None,
+    };
+    let d = *c.get(at)?;
+    if d.is_alphanumeric() || d.is_whitespace() || "=,;)]}>".contains(d) {
+        return None; // `s => 1`, `$h{s}`, `-s $file`, `y = 2`: not an operator
+    }
+    let close = match d {
+        '(' => ')',
+        '{' => '}',
+        '[' => ']',
+        '<' => '>',
+        _ => d,
+    };
+    let Some(e1) = close_on_line(c, at + 1, d, close) else {
+        return Some((at, false));
+    };
+    let two_parts = ["s", "tr", "y"].contains(&op.as_str());
+    let (part2, end) = if two_parts {
+        let (s2, d2) = if d == close {
+            (e1 + 1, d)
+        } else {
+            let mut k = e1 + 1;
+            while k < c.len() && (c[k] == ' ' || c[k] == '\t') {
+                k += 1;
+            }
+            let Some(&d2) = c.get(k) else {
+                return Some((k, false));
+            };
+            (k + 1, d2)
+        };
+        let c2 = match d2 {
+            '(' => ')',
+            '{' => '}',
+            '[' => ']',
+            '<' => '>',
+            _ => d2,
+        };
+        let Some(e2) = close_on_line(c, s2, d2, c2) else {
+            return Some((s2, false));
+        };
+        (Some((s2, e2)), e2 + 1)
+    } else {
+        (None, e1 + 1)
+    };
+    let mut f = end;
+    while f < c.len() && c[f].is_ascii_lowercase() {
+        f += 1;
+    }
+    let flags: String = c[end..f].iter().collect();
+    match op.as_str() {
+        "qx" | "%x" => {} // a command: kept whole
+        "q" | "qw" | "%q" | "%w" | "%i" => blank(out, c, at + 1, e1, true),
+        "tr" | "y" => {
+            blank(out, c, at + 1, e1, true);
+            if let Some((s2, e2)) = part2 {
+                blank(out, c, s2, e2, true);
+            }
+        }
+        "s" => {
+            blank(out, c, at + 1, e1, false);
+            if let Some((s2, e2)) = part2 {
+                if !flags.contains('e') {
+                    blank(out, c, s2, e2, false);
+                }
+            }
+        }
+        _ => blank(out, c, at + 1, e1, false), // m, qr, qq, %Q, %W, %I, %r: interpolating
+    }
+    Some((f, true))
+}
+
+/// Where the literal opened just before `start` closes: the matching `close` (nested `open`/`close` pairs count
+/// when they differ), skipping backslash escapes. `None` when the line ends first.
+fn close_on_line(c: &[char], start: usize, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut k = start;
+    while k < c.len() {
+        let ch = c[k];
+        if ch == '\n' {
+            return None;
+        }
+        if ch == '\\' {
+            k += 2;
+            continue;
+        }
+        if open != close && ch == open {
+            depth += 1;
+        } else if ch == close {
+            if depth == 0 {
+                return Some(k);
+            }
+            depth -= 1;
+        }
+        k += 1;
+    }
+    None
+}
+
+/// Blank `c[start..end]` into `out`: all of it when the literal can't run code (`all`), else only what sits
+/// outside `{...}` and `[...]` (interpolated code and subscripts stay).
+fn blank(out: &mut [char], c: &[char], start: usize, end: usize, all: bool) {
+    let mut depth = 0usize;
+    let mut k = start;
+    while k < end {
+        let ch = c[k];
+        if ch == '\\' {
+            if all || depth == 0 {
+                out[k] = ' ';
+                if k + 1 < end {
+                    out[k + 1] = ' ';
+                }
+            }
+            k += 2;
+            continue;
+        }
+        if !all && (ch == '{' || ch == '[') {
+            depth += 1;
+        } else if !all && (ch == '}' || ch == ']') && depth > 0 {
+            depth -= 1;
+        } else if all || depth == 0 {
+            out[k] = ' ';
+        }
+        k += 1;
+    }
 }
 
 /// `qx{...}` (perl) or `%x(...)` (ruby) with any delimiter.

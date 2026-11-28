@@ -2188,6 +2188,110 @@ fn interpreter_script_files_every_rule() {
     );
 }
 
+/// Backticks inside a perl, ruby or php string or regex literal are text: `s/x/`y`/`, `"see `y`"`, `tr`, `qq`,
+/// ruby `/`y`/`. What runs is still read: real backticks, `qx`, `%x`, an `s///e` replacement, interpolated code
+/// (`"@{[ `y` ]}"`, `"$h{`y`}"`, `"#{`y`}"`, `"{$a[`y`]}"`, `(?{ ... })`), and anything after a quote whose
+/// pairing is unknown (`-s "x"`, `$"`, `$x"y`, ruby `?"`), so a misread quote can't hide a later command.
+#[test]
+fn backticks_in_literals_every_rule() {
+    let templates = [
+        "perl -pe 's#x#`C`#e' f.md",
+        "perl -pe 's{x}{`C`}e' f.md",
+        "perl -e 'print \"@{[ `C` ]}\"'",
+        "perl -e 'print \"$h{`C`}\"'",
+        "perl -e 'print qq{x @{[ `C` ]}}'",
+        "perl -e 's#(?{`C`})x#y#'",
+        "perl -e 'print \"a\" . `C` . \"b\"'",
+        "perl -e 'my $s = \"x\"; print `C`; my $t = \"y\"'",
+        "perl -e 'print -s \"x\"; print `C`; print \"y\"'",
+        "perl -e 'print STDERR \"x\"; print `C`; print \"y\"'",
+        "perl -e 'print $\"; print `C`; print \"x\"'",
+        "perl -e 'print $x\"y; print `C`; print \"z\"'",
+        "perl -e 'print qx{echo \" }; print `C`; print \"x\"'",
+        "perl -e 'print \"unclosed; print `C`'",
+        "ruby -e 'puts \"#{`C`}\"'",
+        "ruby -e 'c = ?\"; puts `C`; d = \"x\"'",
+        "ruby -e 'a = 4 / 2; puts `C`; b = 6 / 3'",
+        "php -r 'echo \"{$a[`C`]}\";'",
+        "php -r 'echo \"a\" . `C` . \"b\";'",
+    ];
+    let literal = [
+        "perl -pi -e 's#x#`C`#' f.md",
+        "perl -pe 's#x#(`C`)#' f.md",
+        "perl -pe 's{x}{see `C`}' f.md",
+        "perl -pe 'tr#`C`#x#' f.md",
+        "perl -e 'print \"see `C`\"'",
+        "perl -e 'print qq{run `C` later}'",
+        "perl -e 'print \"a\" . \"see `C`\"'",
+        "ruby -e 'puts \"see `C`\"'",
+        "ruby -e 'x = /`C`/'",
+        "php -r 'echo \"see `C`\";'",
+    ];
+    let allow: Vec<String> = literal
+        .iter()
+        .flat_map(|t| EVERY_RULE.iter().map(move |(c, _)| t.replace('C', c)))
+        .collect();
+    let allow: Vec<&str> = allow.iter().map(String::as_str).collect();
+    every_rule_table(&templates, &allow);
+}
+
+/// The case that showed it: backtick text in an `s///` replacement that names a project file was read as a script
+/// run from the project, and that file's mention of an env file denied the edit.
+#[test]
+fn backtick_text_naming_a_project_file() {
+    let dir = format!(
+        "{}/claude-guard-table-literal-{}",
+        tmpdir(),
+        std::process::id()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(format!("{dir}/skills/tenant")).unwrap();
+    let env_file = format!("scripts/stg.{}", "env");
+    std::fs::write(
+        format!("{dir}/skills/tenant/SKILL.md"),
+        format!("Values live in auth0/{env_file}\n"),
+    )
+    .unwrap();
+    let run_in = |cmd: &str| {
+        let input =
+            serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": dir})
+                .to_string();
+        run(&["bash"], &input)
+    };
+    let mut fails = Vec::new();
+    for cmd in [
+        "perl -pi -e 's/See x\\./See `skills\\/tenant\\/SKILL.md`./' notes.md",
+        "perl -pe 's/x/(`skills\\/tenant\\/SKILL.md`)/' notes.md",
+        "ruby -e 'puts \"see `skills/tenant/SKILL.md`\"'",
+        "php -r 'echo \"see `skills/tenant/SKILL.md`\";'",
+    ] {
+        let o = run_in(cmd);
+        if (o.code, o.stdout.as_str()) != (0, "") {
+            fails.push(format!("want allow :: {cmd:?} -> {}", o.stdout.trim()));
+        }
+    }
+    // Run for real, the same file is still read as a script and denied.
+    for cmd in [
+        "perl -e 'print `skills/tenant/SKILL.md`'",
+        "perl -pe 's/x/`skills\\/tenant\\/SKILL.md`/e' notes.md",
+    ] {
+        let o = run_in(cmd);
+        if !(o.code == 0 && o.stdout.contains("\"deny\"") && o.stdout.contains(&env_file)) {
+            fails.push(format!(
+                "want deny ({env_file}) :: {cmd:?} -> {}",
+                o.stdout.trim()
+            ));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        fails.is_empty(),
+        "{} failed:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+}
+
 #[test]
 fn interpreter_variables_and_eval_every_rule() {
     // `@@` = the rule's command; `@L@` = its words as a list. Built through variables, joins, formats and eval.
