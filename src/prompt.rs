@@ -143,6 +143,10 @@ static PLACEHOLDER_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
+/// An env var name such as `ADMIN_ORIGIN_VERIFY_SECRET` is a reference to a secret, not one (config files map keys
+/// to the variable that holds the value). Case-sensitive, at least one underscore, every part starts with a letter.
+static ENV_NAME_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Z][A-Z0-9]*(?:_[A-Z][A-Z0-9]*)+$").unwrap());
 static TOKENISH_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z0-9+/=_-]{20,}").unwrap());
 /// Python's `\d` for str patterns: Unicode decimal digits.
@@ -288,6 +292,9 @@ fn bounds_ok(s: &str, start: usize, end: usize, bound: Bound) -> bool {
 fn is_literal_secret(value: &str) -> bool {
     // PLACEHOLDER_RE is IGNORECASE; the two letter and digit searches after it are not.
     if PLACEHOLDER_RE.is_match(&PyText::new(value, true).t) {
+        return false;
+    }
+    if ENV_NAME_RE.is_match(value) {
         return false;
     }
     value.chars().any(|c| c.is_ascii_alphabetic())

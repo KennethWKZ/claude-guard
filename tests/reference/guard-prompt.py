@@ -102,6 +102,7 @@ PLACEHOLDER_RE = re.compile(
 )
 
 # Token-shaped run: 20+ characters of a token alphabet with at least one letter and one digit.
+ENV_NAME_RE = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z][A-Z0-9]*)+")
 TOKENISH_RE = re.compile(r"[A-Za-z0-9+/=_-]{20,}")
 
 # JPN place-of-birth codes: states 01-16 and 21-59, foreign 60-68, 71-72, 74-79, 82-93, 98-99.
@@ -123,6 +124,8 @@ def block(rule, what, way_out="Remove it and send again."):
 
 def is_literal_secret(value):
     if PLACEHOLDER_RE.search(value):
+        return False
+    if ENV_NAME_RE.fullmatch(value):  # ADMIN_ORIGIN_VERIFY_SECRET: names the variable, isn't the value
         return False
     return bool(re.search(r"[A-Za-z]", value) and re.search(r"[0-9!@#%^&*+/=_~-]", value))
 
