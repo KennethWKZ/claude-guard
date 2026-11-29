@@ -2212,6 +2212,17 @@ fn backticks_in_literals_every_rule() {
         "ruby -e 'puts \"#{`C`}\"'",
         "ruby -e 'c = ?\"; puts `C`; d = \"x\"'",
         "ruby -e 'a = 4 / 2; puts `C`; b = 6 / 3'",
+        "ruby -e 'x = 8; y = x / 2; `C`; z = 4 / 2'",
+        "ruby -e 'p = 8; y = p / 2; `C`; z = 4 / 2'",
+        "ruby -e 'y = a.x / 2; `C`; z = 4 / 2'",
+        "ruby -e 'puts x /2; `C`; z = 4 / 2'",
+        "ruby -e 's = :/; `C`; z = 4 / 2'",
+        "ruby -e 'c = ?/; `C`; z = 4 / 2'",
+        "ruby -e 'y = (8) / 2; `C`; z = 4 / 2'",
+        "perl -e 'sub p {8} my $y = p / 2; print `C`; my $z = 4 / 2'",
+        "perl -e 'my $y = $x / 2; print `C`; my $z = 4 / 2'",
+        "perl -e 'my $y = $o->x / 2; print `C`; my $z = 4 / 2'",
+        "perl -e 'my $y = TOTAL / 2; print `C`; my $z = 4 / 2'",
         "php -r 'echo \"{$a[`C`]}\";'",
         "php -r 'echo \"a\" . `C` . \"b\";'",
     ];
@@ -2225,6 +2236,9 @@ fn backticks_in_literals_every_rule() {
         "perl -e 'print \"a\" . \"see `C`\"'",
         "ruby -e 'puts \"see `C`\"'",
         "ruby -e 'x = /`C`/'",
+        "ruby -e 'puts(/`C`/)'",
+        "perl -e 'print grep /`C`/, @a'",
+        "perl -e 'print 1 if /`C`/'",
         "php -r 'echo \"see `C`\";'",
     ];
     let allow: Vec<String> = literal

@@ -862,7 +862,7 @@ fn mask_literals(code: &str, lang: Lang) -> String {
             i = e + 1;
             continue;
         }
-        if ch == '/' && matches!(lang, Lang::Perl | Lang::Ruby) && literal_can_start(&c, i, lang) {
+        if ch == '/' && matches!(lang, Lang::Perl | Lang::Ruby) && regex_can_start(&c, i, lang) {
             let Some(e) = close_on_line(&c, i + 1, '/', '/') else {
                 break;
             };
@@ -909,6 +909,45 @@ fn literal_can_start(c: &[char], i: usize, lang: Lang) -> bool {
     }
     let word: String = c[k..j].iter().collect();
     KEYWORDS.contains(&word.as_str())
+}
+
+/// Can a regex literal start at the `/` at `i`? A `/` is division as often as a regex, and reading division as a
+/// regex blanks the code up to the next `/` on the line, real commands included. So it opens only where a
+/// division can't stand: after an operator or opening bracket, at the start, or (perl only) after one of perl's own
+/// words that take a term (`split /,/`, `if /x/`). Never after a ruby word (`x / 2`, `p / 2`: a local variable),
+/// after ruby's `:` (`:/` is a symbol) or `?` (`?/` is a character), or after a perl word that isn't on the list.
+fn regex_can_start(c: &[char], i: usize, lang: Lang) -> bool {
+    const PERL_TERM_WORDS: &[&str] = &[
+        "print", "printf", "say", "die", "warn", "return", "eq", "ne", "lt", "gt", "le", "ge",
+        "cmp", "x", "and", "or", "not", "if", "unless", "elsif", "while", "until", "split", "grep",
+        "map", "join", "push", "unshift",
+    ];
+    if i > 0 && (c[i - 1] == '?' || (lang == Lang::Ruby && c[i - 1] == ':')) {
+        return false;
+    }
+    let mut j = i;
+    while j > 0 && (c[j - 1] == ' ' || c[j - 1] == '\t') {
+        j -= 1;
+    }
+    if j == 0 {
+        return true;
+    }
+    let p = c[j - 1];
+    if "(,=;{[?:!~|&+<>^\n".contains(p) {
+        return true;
+    }
+    if lang != Lang::Perl || !(p.is_alphanumeric() || p == '_') {
+        return false; // a ruby word, `)`, `]`, `}`, `.`, a sigil, a digit's neighbour ...
+    }
+    let mut k = j;
+    while k > 0 && (c[k - 1].is_alphanumeric() || c[k - 1] == '_') {
+        k -= 1;
+    }
+    if k > 0 && "$@%&:>".contains(c[k - 1]) {
+        return false; // `$x / 2`, `->x / 2`
+    }
+    let word: String = c[k..j].iter().collect();
+    PERL_TERM_WORDS.contains(&word.as_str())
 }
 
 /// Perl quote-like operators (`s`, `tr`, `y`, `m`, `qr`, `q`, `qq`, `qw`, `qx`) and ruby `%q`/`%Q`/`%w`/`%W`/
