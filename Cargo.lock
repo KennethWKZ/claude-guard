@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "claude-guard"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "regex",
  "serde_json",
