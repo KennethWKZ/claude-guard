@@ -1,2 +1,5 @@
 /target
 __pycache__/
+
+# Claude Code per-checkout settings (telemetry opt-out and the like); never shared
+.claude/settings.local.json
