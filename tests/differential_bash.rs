@@ -99,6 +99,22 @@ fn fixture_dir() -> String {
 }
 
 /// Commands that run the fixture folder's script files (`run/`).
+/// A double-quoted command substitution (or backticks) holding a double-quoted string with an apostrophe. Rust reads
+/// the inner quotes as bash does; the Python guard's shlex ended the outer string at the inner `"`, so the `'` opened
+/// a quote: an odd count is a parse error (allowed, with what follows), an even one glues words across commands
+/// (known_difference: nested-quote-substitution).
+const NESTED_QUOTES: &[&str] = &[
+    "echo \"$(echo \"it's\")\"",
+    "x \"$(grep \"don't\" f)\"",
+    "\"$(\"'\")\"",
+    "\"`echo \"'\"`\"",
+    "check \"a\" \"$(grep -c \"it doesn't match\" log)\" \"1\"",
+    "echo \"$(echo \"a'b\" \"c'd\")\"",
+    "check \"with Step 18's values\" \"$(jq -r '.env | k' f)\" \"1\"",
+    "echo \"$(printf \"%s'\" x)\" .env",
+    "echo \"$(echo \"(it's)\")\"",
+];
+
 const SCRIPT_RUNS: &[&str] = &[
     "bash run/sudo.sh",
     "source run/push.sh",
@@ -484,6 +500,10 @@ fn generate(rng: &mut Rng, dir: &str) -> String {
             out.push_str(SCRIPT_RUNS[rng.below(SCRIPT_RUNS.len())]);
             continue;
         }
+        if rng.chance(4) {
+            out.push_str(NESTED_QUOTES[rng.below(NESTED_QUOTES.len())]);
+            continue;
+        }
         if rng.chance(8) {
             let t = WRAPPED_TEMPLATES[rng.below(WRAPPED_TEMPLATES.len())];
             let body = heredoc_bodies[rng.below(heredoc_bodies.len())].replace("PIP", p);
@@ -759,7 +779,8 @@ fn wrapped_kind(input: &str) -> Option<&'static str> {
     let m = |re: &str| rx(re).is_match(cmd);
     let interp = "python[\\d.]*|pypy3|perl|node|bun|deno|ruby|php|lua|osascript";
     let interp_at = at_command(interp).is_match(cmd);
-    let assigned = rx(r"(?:^|[;&|(\n]\s*|export\s+|local\s+)([A-Za-z_]\w*)=")
+    // After `!` (`! c=...`) and a glued `)` too: Rust's newline pass starts a command there.
+    let assigned = rx(r"(?:^|[;&|()!\n]\s*|export\s+|local\s+)([A-Za-z_]\w*)=")
         .captures_iter(cmd)
         .any(|c| cmd.contains(&format!("${}", &c[1])) || cmd.contains(&format!("${{{}}}", &c[1])));
     if m(r"(?:^|[\s;&|(<]|\./)run/[a-z]+\.(?:sh|py|js)\b") {
@@ -834,6 +855,76 @@ fn input_command(input: &str) -> String {
 fn glued_operator(input: &str) -> bool {
     let cmd = input_command(input);
     rx(r"\)[;&|<>!]|[;&|!]\(").is_match(&cmd)
+}
+
+/// True if a `$(...)` or backticks inside double quotes holds a double-quoted string with an apostrophe in it
+/// (`"$(grep "it's" f)"`), or never closes: where Rust's lexer (which reads the inner quotes as bash does) and the
+/// Python guard's shlex part ways. Follows bash's quoting: single quotes, escapes, nested substitutions.
+fn nested_quote_substitution(input: &str) -> bool {
+    #[derive(Clone, Copy, PartialEq)]
+    enum S {
+        Code,
+        Single,
+        Double { nested: bool },
+        Sub { nested: bool },
+        Tick { nested: bool },
+    }
+    let cmd = input_command(input);
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut stack = vec![S::Code];
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        let top = *stack.last().unwrap_or(&S::Code);
+        match top {
+            S::Single => {
+                if c == '\'' {
+                    stack.pop();
+                }
+            }
+            S::Double { nested } => match c {
+                '\\' => i += 1,
+                '"' => {
+                    stack.pop();
+                }
+                '\'' if nested => return true,
+                '$' if next == Some('(') => {
+                    stack.push(S::Sub { nested: true });
+                    i += 1;
+                }
+                '`' => stack.push(S::Tick { nested: true }),
+                _ => {}
+            },
+            S::Code | S::Sub { .. } | S::Tick { .. } => {
+                // Inside a substitution that sits in double quotes, a double-quoted string is the nested one.
+                let inner = matches!(top, S::Sub { nested: true } | S::Tick { nested: true });
+                match c {
+                    '\\' => i += 1,
+                    '\'' => stack.push(S::Single),
+                    '"' => stack.push(S::Double { nested: inner }),
+                    '$' if next == Some('(') => {
+                        stack.push(S::Sub { nested: false });
+                        i += 1;
+                    }
+                    '`' if matches!(top, S::Tick { .. }) => {
+                        stack.pop();
+                    }
+                    '`' => stack.push(S::Tick { nested: false }),
+                    ')' if matches!(top, S::Sub { .. }) => {
+                        stack.pop();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        i += 1;
+    }
+    // Or one that never closes (`"... env`"`): bash refuses it, Rust's lexer too (a parse error allows the command,
+    // nothing runs); the Python guard's shlex read the backtick as a plain character.
+    stack
+        .iter()
+        .any(|s| matches!(s, S::Sub { nested: true } | S::Tick { nested: true }))
 }
 
 /// True if the command holds `$(` inside double quotes, or a backtick outside single quotes (roughly).
@@ -1216,6 +1307,7 @@ fn rust_matches_python_and_dash() {
 /// Every kind `known_difference` can return.
 const KNOWN_KINDS: &[&str] = &[
     "both-crashed",
+    "nested-quote-substitution",
     "rust-anything-rule",
     "shell-c-string",
     "eval-string",
@@ -1278,6 +1370,12 @@ fn known_difference(
     if reference.stdout.contains("guard-bash crashed") && rust.stdout.contains("guard-bash crashed")
     {
         return Some("both-crashed");
+    }
+    // A double-quoted substitution holding its own double-quoted string with an apostrophe (`"$(grep "it's" f)"`):
+    // Rust reads it as bash does; the Python guard's shlex ended the string at the inner `"`, so the `'` either hid
+    // the rest of the command (a parse error allows it) or glued words across commands (a made-up file name).
+    if nested_quote_substitution(input) {
+        return Some("nested-quote-substitution");
     }
     // `[[ -f .env ]]`, `[ ! -f .env ]`: an existence test in Rust (allowed); the Python guard split the test and read
     // `.env` as a file a command opens.
