@@ -190,7 +190,7 @@ const STDIN_SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh", "source", ".
 
 // Python's `$` (no MULTILINE) also matches just before a final newline: `\n?\z` here.
 static ENV_FILE: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?:^|/)(?:\.env(?:\.[^/]+)?|\.envrc|[^/]+\.env)\n?\z"));
+    LazyLock::new(|| re(r"(?:^|/)(?:\.env(?:\.[^/]+)?|\.envrc|[^/]*[^/\s\x1C-\x1F]\.env)\n?\z"));
 static ENV_TEMPLATE: LazyLock<Regex> =
     LazyLock::new(|| re(r"\.(?:example|sample|template|dist|defaults)\n?\z"));
 static TEMP_ITEM: LazyLock<Regex> =
@@ -378,10 +378,22 @@ fn printed_words(body: &str) -> Option<String> {
     if !contains(PRINTERS, pyfs::basename(&seg[0])) {
         return None;
     }
-    let words: Vec<String> = strip_redirs(&seg[1..])
+    let mut words: Vec<String> = strip_redirs(&seg[1..])
         .into_iter()
         .filter(|a| !a.starts_with('-'))
         .collect();
+    // printf's format isn't printed when it only places its arguments (`printf %s .env`, `printf '%s\n' x`):
+    // the words are the arguments. Any other format stays in, as text.
+    if pyfs::basename(&seg[0]) == "printf" && words.len() > 1 {
+        let rest = words[0]
+            .replace("%s", "")
+            .replace("%b", "")
+            .replace("\\n", "")
+            .replace('\n', "");
+        if rest.is_empty() {
+            words.remove(0);
+        }
+    }
     (!words.is_empty()).then(|| words.join(" "))
 }
 
@@ -1633,10 +1645,9 @@ fn pip_in_nested_mode(command: &str, cwd: &Cwd, depth: usize, expand: bool) -> b
     {
         return true;
     }
+    let cds = cd_targets(&segs, cwd);
     disk.iter().any(|(file, explicit, chain, _)| {
-        let scripts::Script::Text(text, canon) =
-            scripts::read_script(file, cwd_str(cwd), *explicit)
-        else {
+        let scripts::Script::Text(text, canon) = read_script_cd(file, cwd, *explicit, &cds) else {
             return false;
         };
         if !scripts::enter(&canon) {
@@ -1812,6 +1823,53 @@ fn files_run(
     }
     out.retain(|(f, ..)| !written.iter().any(|(w, _)| same_path(w, f)));
     out
+}
+
+/// The folders `cd DIR` moves to in this command (`cd sub && bash x.sh`): absolute, `~`/`$HOME` expanded, a relative
+/// one joined to the hook's `cwd`. `cd -` and a bare `cd` are left out. Rust only.
+fn cd_targets(segs: &[(Vec<String>, String)], cwd: &Cwd) -> Vec<String> {
+    let mut out = Vec::new();
+    for (s, _) in segs {
+        let Some(at) = s.iter().position(|w| w == "cd" || w == "pushd") else {
+            continue;
+        };
+        let Some(dir) = s[at + 1..].iter().find(|a| !a.starts_with('-')) else {
+            continue;
+        };
+        let p = home_path(dir);
+        let abs = if p.starts_with('/') {
+            p
+        } else if let Some(c) = cwd_str(cwd) {
+            format!("{}/{p}", c.trim_end_matches('/'))
+        } else {
+            continue;
+        };
+        if !out.contains(&abs) {
+            out.push(abs);
+        }
+    }
+    out
+}
+
+/// `scripts::read_script`, and for a relative path the hook's `cwd` doesn't hold, the same path under each folder
+/// the command `cd`s to: `cd sub && bash x.sh` runs `sub/x.sh`. Which `cd` came first isn't tracked, so every
+/// target is tried (a script is checked rather than missed). The project root stays the hook's `cwd`. Rust only.
+fn read_script_cd(file: &str, cwd: &Cwd, explicit: bool, cds: &[String]) -> scripts::Script {
+    let first = scripts::read_script(file, cwd_str(cwd), explicit);
+    let relative = !(file.starts_with('/')
+        || file.starts_with('~')
+        || file.starts_with("$HOME")
+        || file.starts_with("${HOME}"));
+    if !matches!(first, scripts::Script::Skip) || !relative {
+        return first;
+    }
+    for d in cds {
+        let r = scripts::read_script(&format!("{d}/{file}"), cwd_str(cwd), explicit);
+        if !matches!(r, scripts::Script::Skip) {
+            return r;
+        }
+    }
+    first
 }
 
 fn cwd_str(cwd: &Cwd) -> Option<&str> {
@@ -2276,6 +2334,8 @@ fn check_mode(
     // Scripts written and run in the same command (newline pass): `cat > run.sh <<EOF ...; bash run.sh`,
     // `echo '...' > run.sh && ./run.sh`.
     let mut disk: Vec<FileRun> = Vec::new();
+    // Folders the command `cd`s to, for script paths relative to them (`cd sub && bash x.sh`).
+    let cds = cd_targets(&segs, cwd);
     if lines {
         // A script written in this command may hold this shell's expansion of `$HOME` or `~` (an unquoted heredoc,
         // `printf ~/x`): the home only applies when it names neither.
@@ -2480,7 +2540,7 @@ fn check_mode(
     }
     for (file, explicit, chain, home) in disk {
         let _home = home.map(context::push_home);
-        match scripts::read_script(&file, cwd_str(cwd), explicit) {
+        match read_script_cd(&file, cwd, explicit, &cds) {
             scripts::Script::Text(text, canon) => {
                 if !scripts::enter(&canon) {
                     continue; // already being checked

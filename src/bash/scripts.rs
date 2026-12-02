@@ -2,8 +2,9 @@
 //! `bash|sh|zsh|dash|ksh FILE`, `source FILE`, `. FILE`, `./FILE` or `/path/FILE` as the command (also behind argv
 //! wrappers), `cat FILE... | bash`, `bash < FILE`.
 //!
-//! - A path is read relative to the hook's `cwd`, with `~` and `$HOME` expanded. A missing file, a directory, or a
-//!   relative path with no text `cwd` is not read (the command is checked as written).
+//! - A path is read relative to the hook's `cwd`, with `~` and `$HOME` expanded; a relative path that isn't there is
+//!   also tried under each folder the command `cd`s or `pushd`es to (`cd sub && bash x.sh`; `read_script_cd`). A
+//!   missing file, a directory, or a relative path with no text `cwd` is not read (the command is checked as written).
 //! - Third-party folders are never read (`node_modules`, `vendor`, `.venv`, `venv`, `site-packages`, `.git`).
 //! - Only scripts Claude could have written are read: inside `cwd` (the project) or a temp folder (`/tmp`,
 //!   `$TMPDIR`). Tools and dotfiles elsewhere (`/opt/homebrew/bin/brew`, `~/.zshrc`) are not, so their own internals

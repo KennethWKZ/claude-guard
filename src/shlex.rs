@@ -6,7 +6,8 @@
 //!
 //! `split_lines` is guard-bash's setting plus what Python's shlex never did: an unquoted newline is a `"\n"` token
 //! (a command separator, as in a shell), a comment ends at its newline without swallowing it, and a backslash before
-//! a newline is a line continuation (both go, as in a shell, also inside double quotes).
+//! a newline is a line continuation (both go, as in a shell, also inside double quotes), and a command substitution
+//! inside double quotes (`"$(grep "it's" f)"`, backticks too) is read with its own nested quotes and kept as written.
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum LexError {
@@ -25,6 +26,8 @@ enum State {
 }
 
 const PUNCT: &str = ";&|()!<>";
+/// How deep `split_lines` follows quotes nested in command substitutions inside double quotes.
+const MAX_NEST: usize = 64;
 
 #[derive(Clone, Copy)]
 struct Config<'a> {
@@ -34,6 +37,8 @@ struct Config<'a> {
     comments: bool,
     /// `split_lines`: newlines outside quotes are `"\n"` tokens; backslash-newline is removed.
     newline_tokens: bool,
+    /// guard-bash (both passes): a command substitution inside double quotes keeps its own nested quotes.
+    nested_subst: bool,
 }
 
 const WHITESPACE: &str = " \t\r\n";
@@ -73,6 +78,88 @@ impl Lexer<'_> {
                     self.pushback.push('\n');
                 }
                 break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.pushback
+            .last()
+            .copied()
+            .or_else(|| self.chars.get(self.pos).copied())
+    }
+
+    fn next_raw(&mut self) -> Option<char> {
+        self.pushback.pop().or_else(|| self.read())
+    }
+
+    /// After `$(` inside double quotes (split_lines): copy the substitution into the token as written, up to its
+    /// matching `)`, following its quotes, escapes, nested `$(`/`(` and backticks as bash does. Nesting deeper than
+    /// `MAX_NEST` is copied flat (the old reading) rather than recursed into.
+    fn copy_subst(&mut self, depth: usize) -> Result<(), LexError> {
+        let mut parens = 0u32;
+        loop {
+            let c = self.next_raw().ok_or(LexError::NoClosingQuotation)?;
+            self.token.push(c);
+            match c {
+                '\\' => self.copy_escaped()?,
+                '\'' if depth < MAX_NEST => self.copy_single()?,
+                '"' if depth < MAX_NEST => self.copy_double(depth + 1)?,
+                '`' if depth < MAX_NEST => self.copy_backtick(depth + 1)?,
+                '(' => parens += 1,
+                ')' if parens == 0 => return Ok(()),
+                ')' => parens -= 1,
+                _ => {}
+            }
+        }
+    }
+
+    /// The char after a backslash, copied as written.
+    fn copy_escaped(&mut self) -> Result<(), LexError> {
+        let d = self.next_raw().ok_or(LexError::NoEscapedCharacter)?;
+        self.token.push(d);
+        Ok(())
+    }
+
+    /// After `'` inside a substitution: up to and including the closing `'`.
+    fn copy_single(&mut self) -> Result<(), LexError> {
+        loop {
+            let c = self.next_raw().ok_or(LexError::NoClosingQuotation)?;
+            self.token.push(c);
+            if c == '\'' {
+                return Ok(());
+            }
+        }
+    }
+
+    /// After `"` inside a substitution: up to and including the closing `"`, with its own substitutions.
+    fn copy_double(&mut self, depth: usize) -> Result<(), LexError> {
+        loop {
+            let c = self.next_raw().ok_or(LexError::NoClosingQuotation)?;
+            self.token.push(c);
+            match c {
+                '\\' => self.copy_escaped()?,
+                '"' => return Ok(()),
+                '$' if self.peek() == Some('(') && depth < MAX_NEST => {
+                    let open = self.next_raw().unwrap_or('(');
+                    self.token.push(open);
+                    self.copy_subst(depth + 1)?;
+                }
+                '`' if depth < MAX_NEST => self.copy_backtick(depth + 1)?,
+                _ => {}
+            }
+        }
+    }
+
+    /// After a backtick: up to and including the closing backtick (a backslash escapes the next char).
+    fn copy_backtick(&mut self, _depth: usize) -> Result<(), LexError> {
+        loop {
+            let c = self.next_raw().ok_or(LexError::NoClosingQuotation)?;
+            self.token.push(c);
+            match c {
+                '\\' => self.copy_escaped()?,
+                '`' => return Ok(()),
+                _ => {}
             }
         }
     }
@@ -135,6 +222,21 @@ impl Lexer<'_> {
                         Some('\\') if q == '"' => {
                             escaped_state = State::Quote(q);
                             self.state = State::Escape;
+                        }
+                        // guard-bash only: a command substitution inside double quotes is read as bash reads it,
+                        // with its own quotes (`"$(grep "it's" f)"`), and kept in the token as written. Python's
+                        // shlex ended the string at the inner `"`, so the `'` opened a quote that hid the commands
+                        // after it (a parse error allows the command) or glued later lines into one word.
+                        Some('$')
+                            if q == '"' && self.cfg.nested_subst && self.peek() == Some('(') =>
+                        {
+                            self.next_raw();
+                            self.token.push_str("$(");
+                            self.copy_subst(0)?;
+                        }
+                        Some('`') if q == '"' && self.cfg.nested_subst => {
+                            self.token.push('`');
+                            self.copy_backtick(0)?;
                         }
                         Some(c) => self.token.push(c),
                     }
@@ -221,6 +323,7 @@ pub fn split_python(command: &str) -> Result<Vec<String>, LexError> {
             whitespace: WHITESPACE,
             comments: true,
             newline_tokens: false,
+            nested_subst: true,
         },
     )
 }
@@ -234,6 +337,7 @@ pub fn split_lines(command: &str) -> Result<Vec<String>, LexError> {
             whitespace: " \t\r",
             comments: true,
             newline_tokens: true,
+            nested_subst: true,
         },
     )
 }
@@ -247,6 +351,7 @@ pub fn split_plain(command: &str) -> Result<Vec<String>, LexError> {
             whitespace: WHITESPACE,
             comments: false,
             newline_tokens: false,
+            nested_subst: false,
         },
     )
 }
@@ -262,6 +367,7 @@ pub fn split_with(command: &str, punct: &str, whitespace: &str) -> Result<Vec<St
             whitespace,
             comments: false,
             newline_tokens: false,
+            nested_subst: false,
         },
     )
 }

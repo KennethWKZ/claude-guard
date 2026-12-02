@@ -58,7 +58,8 @@ PREFIXES = {"command", "builtin", "exec", "nohup", "time", "env", "xargs", "nice
 # Shell keywords in front of a command (for ...; do CMD, if ...; then CMD, { CMD; }). Skipped so CMD is
 # judged as itself: otherwise `do sudo ...` slips past the verb rules and `do jq '.env.X' f` looks like a read.
 KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "{", "}"}
-ENV_FILE = re.compile(r"(^|/)(\.env(\.[^/]+)?|\.envrc|[^/]+\.env)$")
+# A name ending in .env, not prose that does: no whitespace right before ".env" (`"label: cat .env"` is no file).
+ENV_FILE = re.compile(r"(^|/)(\.env(\.[^/]+)?|\.envrc|[^/]*[^/\s]\.env)$")
 ENV_TEMPLATE = re.compile(r"\.(example|sample|template|dist|defaults)$")
 # Something inside a temp dir, never the temp dir itself (macOS resolves /tmp and /var to /private/...).
 TEMP_ITEM = re.compile(r"^/private/tmp/[^/]+|^/private/var/folders/[^/]+/[^/]+/T/[^/]+")

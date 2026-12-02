@@ -969,6 +969,92 @@ fn newline_separates_commands_every_rule() {
     );
 }
 
+/// A command substitution inside double quotes has quotes of its own (`"$(grep "it's" f)"`). Read as Python's shlex
+/// read it, the inner `"` ended the string and the `'` opened a quote: odd ones hid every command after them (a
+/// parse error allows the command), even ones glued later lines into one word, which then read as a file name.
+#[test]
+fn nested_quotes_in_substitutions_every_rule() {
+    let p = "pip"; // kept apart so this file's text doesn't trip the live pip hook
+    let lead = [
+        "echo \"$(echo \"it's\")\"; ",
+        "x \"$(grep \"don't\" f)\"⏎",
+        "check \"x\" \"$(grep -c \"it doesn't match\" \"$W/log\")\" \"1\"⏎",
+        "\"$(\"'\")\"⏎",
+        "\"$(''\"'\")\"⏎",
+        "\"`echo \"'\"`\"; ",
+        "echo \"$(echo \"a'b\" \"$(echo \"c'd\")\")\"⏎",
+        "echo \"$(echo \"(it's)\")\" && ",
+    ];
+    let mut fails = Vec::new();
+    for l in lead {
+        for (c, want) in EVERY_RULE {
+            let cmd = format!("{l}{c}").replace('⏎', "\n");
+            let o = run(&["bash"], &bash_input(&cmd));
+            if !(o.code == 0 && o.stdout.contains("\"deny\"") && o.stdout.contains(want)) {
+                fails.push(format!(
+                    "want deny ({want}) :: {cmd:?} -> {}",
+                    o.stdout.trim()
+                ));
+            }
+        }
+        let cmd = format!("{l}{p} install y").replace('⏎', "\n");
+        let o = run(&["bash"], &bash_input(&cmd));
+        if (o.code, o.stdout.as_str()) != (2, "") {
+            fails.push(format!(
+                "want pip :: {cmd:?} -> {} {}",
+                o.code,
+                o.stdout.trim()
+            ));
+        }
+    }
+    // The lines that blocked a test file: apostrophes in nested strings, then a jq filter on `.env` (a jq path,
+    // not a file) and labels that mention one. Nothing here reads a file.
+    let allow = [
+        "check \"  ...refused\" \"$(grep -c \"staged copy doesn't match\" \"$W/log\")\" \"1\"⏎\
+         check \"download that isn't the pinned tarball\" \"$?\" \"1\"⏎\
+         check \"attribute reads an old STATE's entry\" \"$(attr | cut -d';' -f1)\" \"OK\"⏎\
+         check \"the hooks folder once it's empty\" \"$([ -d \"$H\" ] && echo there || echo gone)\" \"gone\"⏎\
+         check \"a second sighting isn't re-logged\" \"$(grep -c ' EXTRA ' \"$R/drift.log\")\" \"1\"⏎\
+         check \"the policy doesn't set it\" \"$(jq -c '.sandbox.x == true' \"$P\")\" \"false\"⏎\
+         check \"  ...with Step 18's values\" \"$(jq -r '.env | [.A, .B] | join(\" \")' \"$P\")\" \"1\"⏎\
+         check \"hooks\" \"$(jq -r '[.hooks[] | (split(\"'\"'\"' \")[1])] | join(\" \")' \"$P\")\" \"x\"",
+        "check \"real claude-guard from a spaced path: bash blocks cat .env\" \"$(printf '%s' x)\" \"1\"",
+        "check \"x: python blocks cat .env\" \"y\"",
+        "echo \"$(echo \"it's\")\"",
+    ];
+    for c in allow {
+        let c = c.replace('⏎', "\n");
+        let o = run(&["bash"], &bash_input(&c));
+        if (o.code, o.stdout.as_str()) != (0, "") {
+            fails.push(format!("want allow :: {c:?} -> {}", o.stdout.trim()));
+        }
+    }
+    // A name that ends in .env is still a secrets file, spaces and all; prose that ends in " .env" is not.
+    for (c, want) in [
+        ("cat \"my secrets.env\"", "deny"),
+        ("cat 'prod config.env'", "deny"),
+        ("less x/foo.env", "deny"),
+        ("check \"label: cat .env\" y", "allow"),
+        ("check \"label\tcat .env\" y", "allow"),
+    ] {
+        let o = run(&["bash"], &bash_input(c));
+        let got = if o.stdout.contains("\"deny\"") {
+            "deny"
+        } else {
+            "allow"
+        };
+        if got != want {
+            fails.push(format!("want {want} :: {c:?} -> {}", o.stdout.trim()));
+        }
+    }
+    assert!(
+        fails.is_empty(),
+        "{} failed:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+}
+
 #[test]
 fn heredocs_in_quoted_strings_every_rule() {
     let p = "pip"; // kept apart so this file's text doesn't trip the live pip hook
@@ -1732,6 +1818,11 @@ fn script_files_on_disk_every_rule() {
         cmds.push(format!("./scripts/plain{i}"));
         cmds.push(format!("bash scripts/outer{i}.sh"));
         cmds.push(format!("bash {dir}/scripts/r{i}.sh"));
+        // A script path relative to a folder the command `cd`s to (it wasn't read before: the path was taken
+        // relative to the hook's cwd only).
+        cmds.push(format!("cd scripts && bash r{i}.sh"));
+        cmds.push(format!("cd {dir}/scripts; ./plain{i}"));
+        cmds.push(format!("cd scripts/sub && bash inner{i}.sh"));
         for cmd in cmds {
             let input = serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": dir}).to_string();
             let o = run(&["bash"], &input);
