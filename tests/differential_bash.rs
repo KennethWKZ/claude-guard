@@ -1102,9 +1102,28 @@ fn rust_matches_python_and_dash() {
     let spot: Vec<usize> = (0..inputs.len())
         .step_by((inputs.len() / 60).max(1))
         .collect();
+    // A throwaway HOME, so a crash is logged there and not in the real ~/.claude/hooks/guard-bash.crash.log. It sits
+    // in target/, not under /tmp or $TMPDIR, so `rm -rf ~/x` is judged as it is for a real home.
+    let fake_home = format!(
+        "{}/diff-bash-home-{}",
+        env!("CARGO_TARGET_TMPDIR"),
+        std::process::id()
+    );
+    std::fs::create_dir_all(format!("{fake_home}/.claude/hooks")).unwrap();
+    let home_arg = format!("HOME={fake_home}");
     let real: Vec<Out> = parallel(&spot, workers, |&i| {
-        run_with(&["/usr/bin/python3", "-I", &ref_bash], &inputs[i])
+        run_with(
+            &[
+                "/usr/bin/env",
+                &home_arg,
+                "/usr/bin/python3",
+                "-I",
+                &ref_bash,
+            ],
+            &inputs[i],
+        )
     });
+    let _ = std::fs::remove_dir_all(&fake_home);
     for (k, &i) in spot.iter().enumerate() {
         let d = py[i]["stdout"].as_str().unwrap_or("");
         // Crash texts name the crash log, which the driver points at a temp file.
