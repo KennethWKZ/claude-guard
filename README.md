@@ -388,6 +388,11 @@ pass, with [build provenance](https://docs.github.com/en/actions/security-guides
 the tarball and the binary. `gh attestation verify` (needs a `gh` login) proves GitHub's runner built that file from
 that tag of this repository.
 
+Releases from v0.1.20 on are immutable (GitHub's release immutability is on for this repository): the workflow attaches both files to a draft release before publishing it, and once published, the assets and the tag
+can't be changed, so a pinned sha256 stays valid. `gh release verify-asset <version> <file> -R KennethWKZ/claude-guard`
+checks a download against the release's own attestation. Releases up to v0.1.19 were published before this and stay
+changeable.
+
 The binary is ad-hoc signed (the linker's default), not Developer ID signed or notarized. `gh` and `curl` downloads
 carry no quarantine flag, so macOS runs it; a browser download would be stopped by Gatekeeper.
 

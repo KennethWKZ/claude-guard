@@ -1,63 +1,66 @@
-# Builds the macOS arm64 binary for a release, uploads it with its SHA-256, and records build provenance.
-# Runs when a release is published, or by hand for an existing tag:
-#   gh workflow run release.yml -R KennethWKZ/claude-guard --ref v0.1.0 -f tag=v0.1.0
-# A release's assets are built once: a run for a tag whose release already has them stops before building, and the
-# upload never replaces them. The release event can arrive minutes late; a run started by hand in the meantime used
-# to be followed by the event's run, which rebuilt and replaced the pinned tarball with different bytes. To rebuild
-# on purpose, delete the two assets first.
-# Check a download: gh attestation verify claude-guard-aarch64-apple-darwin.tar.gz -R KennethWKZ/claude-guard
+# Builds the macOS arm64 binary for a release tag, records build provenance, and publishes the GitHub release with
+# the tarball and its SHA-256. Runs when a vX.Y.Z tag is pushed, or by hand for a tag whose release isn't published:
+#   gh workflow run release.yml -R KennethWKZ/claude-guard -f tag=v0.1.20
+# The release is made as a draft, gets its two assets, and only then is published, with the annotated tag's message
+# as its notes. The repository has release immutability on: once published, a release's assets and tag can't be
+# changed or deleted, so a later run can't replace a pinned tarball (v0.1.18 and v0.1.19 were replaced that way
+# before this). A run for a tag whose release is already published stops before building. A bad release is fixed by
+# a new version, never in place.
+# Check a download:
+#   gh release verify-asset vX.Y.Z claude-guard-aarch64-apple-darwin.tar.gz -R KennethWKZ/claude-guard
+#   gh attestation verify claude-guard-aarch64-apple-darwin.tar.gz -R KennethWKZ/claude-guard --source-ref refs/tags/vX.Y.Z
 name: release
 
 on:
-  release:
-    types: [published]
+  push:
+    tags: ["v*.*.*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to build (vX.Y.Z)"
+        description: "Release tag to build and publish (vX.Y.Z)"
         required: true
 
 permissions: {}
 
 concurrency:
-  group: release-${{ github.event.release.tag_name || inputs.tag }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
-  # Has this release already got its tarball? Then there is nothing to build (see the header).
+  # Is this tag's release already published? Then there is nothing to build (see the header).
   existing:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     permissions:
       contents: read
     outputs:
-      built: ${{ steps.look.outputs.built }}
+      published: ${{ steps.look.outputs.published }}
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
-      - name: Look for the release assets
+      - name: Look for a published release
         id: look
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
-          names=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
-          if printf '%s\n' "$names" | grep -qx 'claude-guard-aarch64-apple-darwin.tar.gz'; then
-            echo "::notice::$TAG already has its tarball; not building or replacing it"
-            echo "built=true" >> "$GITHUB_OUTPUT"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null | grep -qx false; then
+            echo "::notice::$TAG is already published; not building"
+            echo "published=true" >> "$GITHUB_OUTPUT"
           else
-            echo "built=false" >> "$GITHUB_OUTPUT"
+            echo "published=false" >> "$GITHUB_OUTPUT"
           fi
 
   macos-arm64:
     needs: existing
-    if: needs.existing.outputs.built == 'false'
+    if: needs.existing.outputs.published == 'false'
     runs-on: macos-15
     timeout-minutes: 30
     permissions:
-      contents: write # upload the release assets
+      contents: write # create, fill and publish the release
       id-token: write # sign the provenance
       attestations: write # store the provenance
     env:
-      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      TAG: ${{ inputs.tag || github.ref_name }}
       ASSET: claude-guard-aarch64-apple-darwin.tar.gz
     steps:
       - name: Check the tag
@@ -73,6 +76,12 @@ jobs:
         with:
           ref: refs/tags/${{ env.TAG }}
           persist-credentials: false
+
+      - name: Check the version
+        # The binary's --version comes from Cargo.toml: a tag on an unbumped commit would ship the old version name.
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          [ "v$version" = "$TAG" ] || { echo "Cargo.toml says $version, the tag is $TAG" >&2; exit 1; }
 
       - name: Toolchain
         run: |
@@ -104,8 +113,26 @@ jobs:
             ${{ env.ASSET }}
             target/release/claude-guard
 
-      - name: Upload to the release
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-        # No --clobber: assets already on the release are never replaced (a second run fails here instead).
-        run: gh release upload "$TAG" "$ASSET" "$ASSET.sha256" -R "$GITHUB_REPOSITORY"
+        run: |
+          set -euo pipefail
+          R="$GITHUB_REPOSITORY"
+          # Notes: the annotated tag's message (a lightweight tag has none and fails here).
+          ref=$(gh api "repos/$R/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha')
+          [ "${ref%% *}" = tag ] || { echo "$TAG is not an annotated tag" >&2; exit 1; }
+          gh api "repos/$R/git/tags/${ref#* }" --jq .message > notes.md
+          # Drafts show only in the list, not by tag.
+          state=$(gh api "repos/$R/releases" --paginate --jq ".[] | select(.tag_name == \"$TAG\") | .draft")
+          case "$state" in
+            "") gh release create "$TAG" -R "$R" --draft --verify-tag --title "claude-guard ${TAG#v}" --notes-file notes.md ;;
+            true) echo "using the draft release left by an earlier run" ;;
+            *) echo "$TAG is already published (or has several releases: $state); not touching it" >&2; exit 1 ;;
+          esac
+          # --clobber only ever replaces a draft's assets: a published release stopped above and is immutable.
+          gh release upload "$TAG" "$ASSET" "$ASSET.sha256" -R "$R" --clobber
+          gh release edit "$TAG" -R "$R" --draft=false
+          immutable=$(gh release view "$TAG" -R "$R" --json isImmutable --jq .isImmutable)
+          [ "$immutable" = true ] || echo "::warning::$TAG was published but is not immutable; check the repository's release immutability setting"
+          gh release view "$TAG" -R "$R" --json url,isImmutable,assets --jq '{url, isImmutable, assets: [.assets[].name]}'
