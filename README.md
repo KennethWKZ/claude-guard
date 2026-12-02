@@ -255,7 +255,7 @@ stderr.
 
 Checks each prompt, in this order:
 
-1. Secrets: built-in rules (AWS keys, private keys, GitHub, Atlassian, Bitbucket, Slack, Stripe and Google keys, JWTs)
+1. Secrets: built-in rules (AWS key ids and `--secret-access-key` arguments, private keys, GitHub, Atlassian, Bitbucket, Slack, Stripe and Google keys, JWTs)
    and `password = <literal>` style assignments, then [gitleaks](https://github.com/gitleaks/gitleaks)' default rules
    when the prompt holds a long run of mixed letters and digits and gitleaks is installed in `/opt/homebrew/bin` or
    `/usr/local/bin`. gitleaks runs in `/` with a clean environment and a 1 s timeout, so a repository's gitleaks

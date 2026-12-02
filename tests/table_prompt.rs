@@ -132,6 +132,7 @@ fn gitleaks_installed() -> bool {
 fn guard_prompt_cases() {
     let e = Env::new("cases");
     let aws = format!("AKIA{}", "QX3MPLW4RTZKVNAB");
+    let awssk = rep("wJ/alr+Xk9", 4);
     let ghp = format!("ghp_{}aB3dE5", rep("aB3dE5fG7h", 3));
     let (b, end) = ("-----BEGIN", "-----");
     let jwt = format!(
@@ -147,6 +148,12 @@ fn guard_prompt_cases() {
     let mut cases: Vec<(&str, &str, String, String)> = vec![
         // must block: secrets
         ("block:aws-access-key-id", "AWS key", format!("my key is {aws} ok"), aws.clone()),
+        ("block:aws-secret-key-arg", "AWS CLI secret key, space", format!("aws configure set x --secret-access-key {awssk} --profile p"), String::new()),
+        ("block:aws-secret-key-arg", "AWS CLI secret key, =", format!("--secret-access-key={awssk}"), String::new()),
+        ("block:aws-secret-key-arg", "AWS CLI secret key, quoted", format!("--secret-access-key '{awssk}'"), String::new()),
+        ("block:aws-secret-key-arg", "AWS CLI secret key, letters only", format!("--secret-access-key {}", rep("wJalrXUtnF", 4)), String::new()),
+        ("allow", "AWS CLI secret key, one short", format!("--secret-access-key {}", &awssk[..39]), String::new()),
+        ("allow", "AWS CLI secret key, variable", "--secret-access-key \"$AWS_SECRET_ACCESS_KEY\"".into(), String::new()),
         ("block:private-key", "private key block", format!("{b} OPENSSH PRIVATE KEY{end}\nb3BlbnNzaC1rZXk\n"), String::new()),
         ("block:github-pat", "GitHub classic token", format!("use {ghp} for the api"), ghp.clone()),
         ("block:github-pat", "GitHub fine-grained token", format!("github_pat_{}ab", rep("11ABCDEFG0", 8)), String::new()),

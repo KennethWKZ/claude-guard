@@ -71,6 +71,7 @@ ALLOW_NAME_LOG = os.path.expanduser("~/.local/state/claude-guard/allow-name.log"
 # (rule id, what it looks like, pattern). Rule ids follow gitleaks' names where one exists.
 SECRET_RULES = [
     ("aws-access-key-id", "an AWS access key", r"(?<![A-Z0-9])(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}(?![A-Z0-9])"),
+    ("aws-secret-key-arg", "an AWS secret access key", r"""--secret-access-key(?:\s+|=)["']?[A-Za-z0-9/+]{40}"""),
     ("private-key", "a private key", r"-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----"),
     ("github-pat", "a GitHub token", r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}\b|\bgithub_pat_[A-Za-z0-9_]{82}\b"),
     ("atlassian-api-token", "an Atlassian or Bitbucket API token", r"\bATATT3[A-Za-z0-9_=-]{100,}"),

@@ -22,6 +22,14 @@ fn secrets() -> Vec<String> {
         format!("ASIA{}", "QX3MPLW4RTZKVNA7"),
         format!("A3TX{}", "QX3MPLW4RTZKVNAB"),
         format!("AKIA{}", "QX3MPLW4RTZKVNA"), // one short
+        format!("--secret-access-key {}", r("wJ/alr+Xk9", 4)),
+        format!("--secret-access-key={}", r("wJ/alr+Xk9", 4)),
+        format!("--secret-access-key \"{}\"", r("wJ/alr+Xk9", 4)),
+        format!("--secret-access-key\t\u{1c}'{}", r("wJ/alr+Xk9", 4)),
+        format!("--secret-access-key\u{2003}{}", r("wJalrXk9", 6)), // longer than 40
+        format!("--secret-access-key {}", &r("wJ/alr+Xk9", 4)[..39]), // one short
+        format!("--secret-access-key  = {}", r("wJ/alr+Xk9", 4)),   // space before =
+        format!("--Secret-Access-Key {}", r("wJ/alr+Xk9", 4)),      // case
         format!("{} RSA PRIVATE KEY{}", "-----BEGIN", "-----"),
         format!("{} PGP PRIVATE KEY BLOCK{}", "-----BEGIN", "-----"),
         format!("{} private key{}", "-----BEGIN", "-----"),

@@ -66,6 +66,14 @@ static SECRET_RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
             r"(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}",
             Bound::UpperAlnum,
         ),
+        // An AWS CLI secret key argument. The `=` form also matches secret-assignment, but the space form
+        // (`--secret-access-key <secret>`) matched nothing. `[\s\x1C-\x1F]` is Python's `\s`.
+        r(
+            "aws-secret-key-arg",
+            "an AWS secret access key",
+            r#"--secret-access-key(?:[\s\x1C-\x1F]+|=)["']?[A-Za-z0-9/+]{40}"#,
+            Bound::None,
+        ),
         r(
             "private-key",
             "a private key",
