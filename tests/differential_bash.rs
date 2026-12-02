@@ -1118,6 +1118,7 @@ fn rust_matches_python_and_dash() {
                 &home_arg,
                 "/usr/bin/python3",
                 "-I",
+                "-B",
                 &ref_bash,
             ],
             &inputs[i],

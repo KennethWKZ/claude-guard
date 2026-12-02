@@ -332,7 +332,7 @@ fn rust_matches_python() {
         let script = format!("{py_dir}/husky-worktree-hooks.py");
         fs::copy(&reference, &script).unwrap();
         let py = run_in(
-            &["/usr/bin/python3", "-I", &script],
+            &["/usr/bin/python3", "-I", "-B", &script],
             &raw.replace("{R}", &a),
             &[("HOME", &format!("{a}/home"))],
             Some(&a),

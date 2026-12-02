@@ -290,7 +290,7 @@ fn rust_matches_python() {
         .step_by((inputs.len() / 60).max(1))
         .collect();
     let real: Vec<Out> = parallel(&spot, workers, |_, &i| {
-        run(&["/usr/bin/python3", "-I", &reference], &inputs[i])
+        run(&["/usr/bin/python3", "-I", "-B", &reference], &inputs[i])
     });
     for (k, &i) in spot.iter().enumerate() {
         let crashed = real[k].stderr.contains("crashed");

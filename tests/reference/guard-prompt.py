@@ -54,7 +54,8 @@ def use_bytecode_cache(path):
 
 # Before the imports below, so they load from the cache. Only as the hook itself: web-guard.py imports
 # this file and keeps its own settings.
-if __name__ == "__main__":
+# Test-only: `python3 -B` (the differential tests' real-run spot checks) writes no cache under the real home.
+if __name__ == "__main__" and not sys.flags.dont_write_bytecode:
     use_bytecode_cache(BYTECODE_CACHE)
 
 import json

@@ -581,7 +581,7 @@ fn differential_prompt() {
     );
     let real: Vec<Out> = parallel(&spot, workers, |_, &i| {
         let a = args(inputs[i].1, "/dev/null");
-        let mut cmd = vec!["/usr/bin/python3", "-I", reference.as_str()];
+        let mut cmd = vec!["/usr/bin/python3", "-I", "-B", reference.as_str()];
         cmd.extend(a.iter().map(String::as_str));
         run(&cmd, &inputs[i].0)
     });
