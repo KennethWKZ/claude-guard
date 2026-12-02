@@ -22,7 +22,9 @@
 //!                         the DNS blocklist: /etc/resolver files and the responder agent (was dns-blocklist)
 //!   claude-guard <hook> --shadow [pre|post] [--reference F] [--pip-reference F] [--terms F] [--policy F] [--log F]
 //!                         run next to the old hook: never blocks or copies, logs agreement
-//!                         (starts `<hook> --shadow-compare` detached and returns at once)
+//!                         (starts `<hook> --shadow-compare` detached and returns at once). Default reference:
+//!                         bash, read, prompt, web: tests/reference/ in the build's checkout, or
+//!                         $CLAUDE_GUARD_REFERENCE_DIR; husky, session-name: ~/.claude/hooks
 //!   claude-guard --version
 //!
 //! Overrides are arguments, never environment variables: a repo's settings `env` reaches hooks and could
@@ -184,18 +186,14 @@ fn main() {
     let mode = rest.first().map(String::as_str);
     if mode == Some("--shadow") || mode == Some("--shadow-compare") {
         let h = home();
+        let dir =
+            shadow::reference_dir(std::env::var("CLAUDE_GUARD_REFERENCE_DIR").ok().as_deref());
+        let (reference, pip_reference) = shadow::default_references(cmd, &h, &dir);
         let mut opts = shadow::Options {
             hook: cmd.to_string(),
             references: Vec::new(),
-            reference: match cmd {
-                "bash" => format!("{h}/.claude/hooks/guard-bash.py"),
-                "read" => format!("{h}/.claude/hooks/guard-read-keys.py"),
-                "prompt" => format!("{h}/.claude/hooks/guard-prompt.py"),
-                "web" => format!("{h}/.claude/hooks/web-guard.sh"),
-                "session-name" => format!("{h}/.claude/hooks/session-name-from-title.sh"),
-                _ => format!("{h}/.claude/hooks/husky-worktree-hooks.py"),
-            },
-            pip_reference: format!("{h}/.claude/hooks/block-pip.sh"),
+            reference,
+            pip_reference,
             terms: None,
             policy: None,
             web_mode: None,

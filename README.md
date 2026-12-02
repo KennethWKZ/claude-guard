@@ -404,7 +404,10 @@ CI runs all of these on every push and pull request (`.github/workflows/ci.yml`)
 
 claude-guard started as a port of Python and shell hooks, checked against them with differential tests and a "shadow"
 mode that ran both side by side. Those original hooks are kept in `tests/reference/` as test-only references, so
-the differential tests run everywhere, CI included (with fewer generated cases there). [docs/porting.md](docs/porting.md) has the details, including where Python's
+the differential tests run everywhere, CI included (with fewer generated cases there). `<hook> --shadow` without
+`--reference` compares bash, read, prompt and web with those copies: the build checkout's `tests/reference/`, or the
+folder in `CLAUDE_GUARD_REFERENCE_DIR` (a release binary needs one of the two, its build checkout isn't on your Mac);
+husky and session-name compare with their scripts in `~/.claude/hooks/`. [docs/porting.md](docs/porting.md) has the details, including where Python's
 `json`, `re`, `shlex` and `urllib` behave differently from their Rust counterparts. Some messages still carry the
 original hooks' names (`guard-bash:`, `Blocked by guard-read-keys.py:`) so tools that matched them keep working.
 

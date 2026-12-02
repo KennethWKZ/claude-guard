@@ -577,6 +577,56 @@ fn shadow_never_blocks() {
     );
 }
 
+/// Shadow without `--reference` compares with the checkout's tests/reference/guard-prompt.py, not a script under
+/// `$HOME` (a fresh HOME has none, and the reference still answers); `CLAUDE_GUARD_REFERENCE_DIR` overrides it.
+#[test]
+fn shadow_default_reference_is_the_checkout() {
+    let e = Env::new("shadow-default");
+    let wait_line = |log: &str| {
+        for _ in 0..400 {
+            let t = std::fs::read_to_string(log).unwrap_or_default();
+            if !t.is_empty() {
+                return t;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        String::new()
+    };
+    let shadow = |log: &str, dir: &str| {
+        let (rc, out) = run_raw(
+            &[
+                "prompt",
+                "--shadow",
+                "--terms",
+                &e.p("terms.txt"),
+                "--log",
+                log,
+            ],
+            &hook_input("IC 900115-10-5821"),
+            &e.dir,
+            &[
+                ("HOME", e.p("").as_str()),
+                ("CLAUDE_GUARD_REFERENCE_DIR", dir),
+            ],
+        );
+        assert_eq!((rc, out.as_str()), (0, ""));
+        wait_line(log)
+    };
+
+    let text = shadow(&e.p("default.log"), "");
+    assert!(
+        text.contains("\"reference\": \"block:malaysian-ic\""),
+        "{text}"
+    );
+    assert!(text.contains("\"same\": true"), "{text}");
+
+    let text = shadow(&e.p("override.log"), &e.p("nowhere"));
+    assert!(
+        text.contains("\"reference\": \"reference-error\""),
+        "{text}"
+    );
+}
+
 /// No `--terms` or `--log`: the guard finds them under `$HOME`, as guard-prompt.py does (expanduser). A caller's
 /// HOME that isn't the real one (a fresh folder, so the real names file and log are never touched) still blocks
 /// secrets; the names it warns about are that HOME's, not the real home's.
