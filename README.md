@@ -23,7 +23,7 @@ Claude Code's sandbox and permission rules, not instead of them. See [What it do
 
 | Subcommand | Hook | What it does | On an internal error |
 | --- | --- | --- | --- |
-| `claude-guard bash` | PreToolUse `Bash` | Blocks `rm -rf` outside temp, reading `.env` files, recursive `grep`, `rg --hidden`, `git push --force`, `sudo`, `pip install`, rust-anything's code-running subcommands | blocks (fail closed), logged |
+| `claude-guard bash` | PreToolUse `Bash` | Blocks `rm -rf` outside temp, reading `.env` files, recursive `grep`, `rg --hidden`, `git push --force`, `sudo`, `pip install`, rust-anything's code-running subcommands, zsh modifiers on unbraced names (`$h:refs`) | blocks (fail closed), logged |
 | `claude-guard read` | PreToolUse `Read` | Refuses key and certificate files, tools' credential files, and files that start a private key | blocks (fail closed) |
 | `claude-guard prompt` | UserPromptSubmit | Blocks prompts holding secrets or Malaysian IC numbers; warns on names from your list | allows with a warning (fail open) |
 | `claude-guard web pre` / `post` | PreToolUse / PostToolUse on fetch tools | `pre` denies canary, callback and cloud-metadata URLs and URLs carrying data; `post` flags hidden instructions in what came back | allows with a warning (fail open) |
@@ -157,6 +157,21 @@ Logs go to `~/.local/state/claude-guard/` (owner-only files; `husky.log` and `ba
    (`mcp__rust-anything__*`) too, so the CLI isn't the way round. A subcommand added later is blocked until it's
    listed. Found by path, behind wrappers (`timeout`, `nice -n`, `env -i`, `xargs`), in `$(…)` and backticks, and
    inside `bash -c '…'`.
+7. An unbraced `$name:` followed by a zsh history modifier (Rust only). Claude Code's Bash tool runs zsh, which reads
+   `$h:r` as `$h` with its extension removed, so `git push origin $h:refs/heads/main` pushes `<sha>efs/heads/main`.
+   The reason says to brace the name (`${h}:refs/heads/main`), or to write `${h:r}` when the modifier was meant.
+   Blocked after the colon: `a A c e h l P q Q r s t u`, `f`/`g`/`w` before one of them (`:gs/a/b/`), `F:…:`/`W:…:`
+   before one, and `&` inside double quotes, `${…}` and heredoc bodies. That holds for names, positional and special
+   parameters (`$1:h`, `"$@:t"`, `$#:h`, `$0:t`), flags (`$=h:r`, `$#h:r`) and subscripts (`$h[1]:r`). Allowed:
+   braces (`${h}:r`, `${h:r}`, `${h:-x}`); any other character after the colon (`$host:22`, `$host:/srv`,
+   `$PWD:/app`, `$a:$b`, `$h:p`, a space); single quotes, `$'…'`, `\$h:r` and quoted heredocs (`<<'EOF'`). Only
+   text zsh parses counts. That is the command itself, inside `$(…)`, backticks, double quotes, `${…}` words and
+   unquoted heredoc bodies, plus what zsh runs: `zsh -c '…'` (also behind `timeout`, `env`, `find -exec`),
+   `eval`, here-strings and heredocs fed to zsh, `echo … | zsh`, `cat … | zsh`, `source`/`.`, `zsh FILE` and
+   zsh-shebang scripts (on disk or written earlier in the command). What bash, sh, dash and ksh run (`bash -c '…'`,
+   bash scripts, `cat <<'EOF' | bash`), interpreter code and `ssh host '…'` aren't scanned, since `$h:r` is text
+   there. They are only searched for strings handed on to zsh (`bash -c 'zsh -c "…"'`). This rule runs last, after
+   the pip rule. A failure here can't change another rule's verdict, and a panic blocks.
 
 A newline outside quotes and heredoc bodies ends a command, as `;` does (`cd x⏎sudo ls` is caught; the Python guard
 read a newline as a space), and backslash-newline continues the line. The rules hold inside loops, `if` blocks and

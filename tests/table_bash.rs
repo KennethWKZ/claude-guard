@@ -279,6 +279,250 @@ fn rust_anything_rule() {
     );
 }
 
+/// zsh history modifiers on unbraced names (`$h:refs/heads/main` is `$h` without its extension, then
+/// `efs/heads/main`). Rust-only rule, so these cases stay out of guard_bash_cases.tsv. Each case follows a zsh 5.9
+/// probe (`/bin/zsh -f -c`, plain `zsh -c` and the Claude Code Bash tool agreed); the table is in
+/// src/bash/zsh_modifier.rs. `⏎` is a newline.
+#[test]
+fn zsh_modifier_rule() {
+    let dir = format!(
+        "{}/claude-guard-table-zsh-mod-{}",
+        tmpdir(),
+        std::process::id()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(format!("{dir}/scripts")).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(format!("{dir}/{name}"), text).unwrap();
+    write("scripts/z.zsh", "#!/bin/zsh\necho $h:r\n");
+    write("scripts/zenv", "#!/usr/bin/env zsh\necho $1:t\n");
+    write("scripts/b.sh", "#!/usr/bin/env bash\necho $h:r\n");
+    write("scripts/plain", "echo $h:r\n");
+    write("scripts/ok.zsh", "#!/bin/zsh\necho ${h}:r\n");
+    write("scripts/calls-zsh.sh", "#!/bin/bash\nzsh -c 'echo $h:r'\n");
+    let block = [
+        // The trap that started it, and every modifier letter zsh applies.
+        "git push origin $h:refs/heads/master",
+        "echo $h:r",
+        "echo \"$h:t\"",
+        "echo $h:e $h:h",
+        "echo $h:a",
+        "echo $h:A",
+        "echo $h:c",
+        "echo $h:l",
+        "echo $h:P",
+        "echo $h:q",
+        "echo $h:Q",
+        "echo $h:u",
+        "echo $h:s/a/b/",
+        "echo $h:gs/a/b/",
+        "echo $h:fr",
+        "echo $h:wr",
+        "echo $h:F:2:r",
+        "echo \"$h:&\"",
+        "docker pull $IMAGE:latest",
+        "echo \"see $file:line 3\"",
+        "x=$h:r",
+        "[[ $h:r == /tmp/x ]] && echo y",
+        // Positional and special parameters, flags, subscripts.
+        "echo $1:h",
+        "echo \"$@:t\"",
+        "echo $*:h",
+        "echo $#:h $?:h",
+        "echo $$:h",
+        "echo $!:h",
+        "echo $-:h",
+        "echo $0:t",
+        "echo $10:h",
+        "echo $_:t",
+        "echo $=h:r",
+        "echo $~h:r",
+        "echo $^h:r",
+        "echo $#h:r",
+        "echo $+h:r",
+        "echo $h[1,4]:r",
+        "echo $h2:r",
+        // Inside braces' words, and quotes that are text inside double quotes.
+        "echo ${x:-$h:r}",
+        "echo \"${x:-'$h:r'}\"",
+        "echo \"'$h:r'\"",
+        "echo a#$h:r",
+        // Substitutions, heredoc bodies and here-strings the shell expands.
+        "echo $(basename $h:r)",
+        "echo \"$(echo $h:t)\"",
+        "echo `echo $h:t`",
+        "cat <<EOF⏎$h:r⏎EOF",
+        "cat <<-EOF⏎\t$h:r⏎\tEOF",
+        "cat > notes.txt <<EOF⏎'$h:r'⏎EOF",
+        "cat <<'EOF'⏎ok⏎EOF⏎echo $h:t",
+        "cat <<< $h:r",
+        // Strings and scripts zsh runs.
+        "zsh -c 'echo $h:r'",
+        "zsh -c \"echo \\$h:r\"",
+        "zsh -fc 'git push origin $h:refs/heads/x'",
+        "/bin/zsh -lc 'echo $1:h' _ /a/b",
+        "timeout 9 zsh -c 'echo $h:r'",
+        "env zsh -c 'echo $h:r'",
+        "nice -n 5 zsh -c 'echo $h:r'",
+        "eval 'echo $h:r'",
+        "eval echo \\$h:r",
+        "zsh <<< 'echo $h:r'",
+        "zsh <<< \"echo \\$h:r\"",
+        "zsh <<'EOF'⏎echo $h:r⏎EOF",
+        "zsh <<EOF⏎echo \\$h:r⏎EOF",
+        "cat <<'EOF' | zsh⏎echo $h:r⏎EOF",
+        "cat <<'EOF' | sed s/a/b/ | zsh⏎echo $h:r⏎EOF",
+        "cat <<'EOF' |⏎echo $h:r⏎EOF⏎zsh",
+        "echo 'echo $h:r' | zsh",
+        "printf '%s\\n' 'echo $h:r' | zsh -s",
+        "source /dev/stdin <<< 'echo $h:r'",
+        "source <(echo 'echo $h:r')",
+        "eval \"$(cat <<'EOF'⏎echo $h:r⏎EOF⏎)\"",
+        "zsh -c \"zsh -c 'echo \\$h:r'\"",
+        "c='echo $h:r'; zsh -c \"$c\"",
+        "find . -name x -exec zsh -c 'echo $1:t' _ {} \\;",
+        "bash -c 'zsh -c \"echo \\$h:r\"'",
+        // The outer zsh expands a double-quoted string before bash sees it.
+        "bash -c \"echo $h:r\"",
+        // Script files zsh runs.
+        "zsh scripts/z.zsh",
+        "./scripts/z.zsh",
+        "./scripts/zenv a/b",
+        "zsh scripts/b.sh",
+        "source scripts/plain",
+        ". scripts/plain",
+        "zsh < scripts/plain",
+        "cat scripts/plain | zsh",
+        "cd scripts && zsh plain",
+        "bash -c 'zsh scripts/plain'",
+        "bash scripts/calls-zsh.sh",
+        "cat > run.zsh <<'EOF'⏎echo $h:r⏎EOF⏎zsh run.zsh",
+        "cat > run <<'EOF'⏎#!/bin/zsh⏎echo $h:r⏎EOF⏎chmod +x run && ./run",
+        "echo 'echo $h:r' > run.zsh; zsh run.zsh",
+    ];
+    let allow = [
+        // Braced names, modifiers inside braces.
+        "echo ${h}:r",
+        "git push origin ${h}:refs/heads/master",
+        "echo ${h:r} ${h:t} ${h:-default} ${h:+set}",
+        "echo ${h}x:r",
+        // Not a modifier after the colon.
+        "scp file $host:22",
+        "rsync -a dist/ $host:/srv/app",
+        "docker run -v $PWD:/app img",
+        "export PATH=$HOME/bin:$PATH",
+        "echo \"$a:$b\"",
+        "echo $h:R $h:x $h:p $h:b",
+        "echo $h:22 $h::r $h:-x $h:=x $h:/path",
+        "echo \"$h: done\"",
+        "echo $h:",
+        "echo $h:& wait",
+        "echo $h:fzz $h:gzz $h:Wzz",
+        "echo \"$h:;\"",
+        "echo $h.x:r $h-x:r",
+        "echo $(date):r `date`:r",
+        // Quoted or escaped.
+        "echo '$h:r'",
+        "echo $'$h:r'",
+        "echo \\$h:r",
+        "echo \"\\$h:r\"",
+        "echo $h:\\r $h:'r' $h:\"r\"",
+        "echo ${x:-'$h:r'}",
+        "echo x # $h:r",
+        "zsh -c 'echo \\$h:r'",
+        "cat <<'EOF'⏎$h:r⏎EOF",
+        "cat <<\"EOF\"⏎$h:r⏎EOF",
+        "cat <<\\EOF⏎$h:r⏎EOF",
+        "cat <<E'O'F⏎$h:r⏎EOF",
+        "cat <<EOF⏎\\$h:r⏎EOF",
+        "git commit -m \"$(cat <<'EOF'⏎fix $h:refs⏎EOF⏎)\"",
+        // No `$` at all.
+        "curl https://example.com:8443/path",
+        "open http://localhost:3000",
+        "echo x:r a:t",
+        // bash, sh, dash, ksh read `$h:r` as text.
+        "bash -c 'echo $h:r'",
+        "sh -c 'git push origin $h:refs/heads/x'",
+        "dash -c 'echo $1:h' _ /a/b",
+        "ksh -c 'echo $h:r'",
+        "bash <<'EOF'⏎echo $h:r⏎EOF",
+        "cat <<'EOF' | bash⏎echo $h:r⏎EOF",
+        "echo 'echo $h:r' | sh",
+        "bash -c 'eval \"echo \\$h:r\"'",
+        "sh -c '. /dev/stdin <<< \"echo \\$h:r\"'",
+        "c='echo $h:r'; bash -c \"$c\"",
+        "c='$h:r'; echo \"$c\"",
+        "ssh host 'echo $h:r'",
+        "find . -exec sh -c 'echo $1:t' _ {} \\;",
+        "python3 -c \"import os; os.system('echo \\$h:r')\"",
+        "emulate sh -c 'echo $h:r'",
+        "bash scripts/b.sh",
+        "./scripts/b.sh",
+        "./scripts/plain",
+        "cat scripts/plain | bash",
+        "zsh scripts/ok.zsh",
+        "cat > run.sh <<'EOF'⏎echo $h:r⏎EOF⏎bash run.sh",
+        // An open quote: zsh refuses the command, nothing runs.
+        "echo \"$h:r",
+    ];
+    let input = |cmd: &str| {
+        serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": dir})
+            .to_string()
+    };
+    let mut fails = Vec::new();
+    for c in &block {
+        let c = c.replace('⏎', "\n");
+        let o = run(&["bash"], &input(&c));
+        let ok = o.code == 0
+            && o.stdout.contains("\"permissionDecision\": \"deny\"")
+            && o.stdout.contains("guard-bash: zsh reads ")
+            && o.stdout.contains("Brace the name");
+        if !ok {
+            fails.push(format!(
+                "want=deny :: {c:?} -> {} {}",
+                o.code,
+                o.stdout.trim()
+            ));
+        }
+    }
+    for c in &allow {
+        let c = c.replace('⏎', "\n");
+        let o = run(&["bash"], &input(&c));
+        if (o.code, o.stdout.as_str()) != (0, "") {
+            fails.push(format!(
+                "want=allow :: {c:?} -> {} {}",
+                o.code,
+                o.stdout.trim()
+            ));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        fails.is_empty(),
+        "{} of {} failed:\n{}",
+        fails.len(),
+        block.len() + allow.len(),
+        fails.join("\n")
+    );
+    // The reason names the word and both fixes.
+    let o = run(
+        &["bash"],
+        &bash_input("git push origin $h:refs/heads/master"),
+    );
+    assert!(
+        o.stdout.contains("`$h:refs/heads/master`")
+            && o.stdout.contains("`${h}:refs/heads/master`")
+            && o.stdout.contains("`${h:r}`"),
+        "{}",
+        o.stdout
+    );
+    // Another rule's verdict comes first: sudo, and pip (exit 2), keep theirs.
+    let o = run(&["bash"], &bash_input("sudo echo $h:r"));
+    assert!(o.stdout.contains("sudo is blocked"), "{}", o.stdout);
+    let pip = format!("{} install x; echo $h:r", "pip"); // kept apart so this file's text doesn't trip the live pip hook
+    let o = run(&["bash"], &bash_input(&pip));
+    assert_eq!((o.code, o.stdout.as_str()), (2, ""), "{}", o.stdout);
+}
+
 /// Every rule also holds inside `bash -c STRING` (and sh, zsh, dash, ksh; `-lc`, `-ec`, options before `-c`),
 /// nested or not. Rust only: the Python guard read the string as one word, so these cases stay out of
 /// guard_bash_cases.tsv (the differential test lists them as a known difference).

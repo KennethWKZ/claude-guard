@@ -11,6 +11,11 @@
 //!   6. rust-anything subcommands other than the read-only ones (analyze, map, doctor, help): the rest build or
 //!      run the code being ported, or edit its sources, and its MCP tools for them are denied, so the CLI must not
 //!      be the way round. Rust only (the Python guard never had it); also through wrappers.
+//!   7. An unbraced `$name:` followed by a zsh history modifier (`$h:refs/heads/main` is `$h` without its extension,
+//!      then `efs/heads/main`): Claude Code's Bash tool runs zsh, which applies the modifier where bash reads text.
+//!      Only text a zsh parses counts: the command (also in `$(...)`, backticks, double quotes and unquoted heredoc
+//!      bodies) and what zsh runs (`zsh -c`, eval, heredocs and pipes into zsh, `source`, zsh-shebang scripts), never
+//!      what bash, sh, dash or ksh run. Rust only; checked last, after the pip rule (`zsh_modifier`).
 //!
 //! Every rule also holds inside strings run as commands, nested or not: `bash -c STRING` (sh, zsh, dash, ksh; `-lc`,
 //! `-ec` too; after env, timeout or xargs options), `eval ARG...`, here-strings fed to a shell, `source` or `.`, and
@@ -53,6 +58,7 @@ mod interp;
 mod scripts;
 mod values;
 mod wrappers;
+mod zsh_modifier;
 
 use crate::hookio::{self, py_truthy, py_type_name};
 use crate::{pyfs, shlex};
@@ -2609,6 +2615,8 @@ pub fn rule_of(reason: &str) -> &'static str {
         "secret-file"
     } else if r.starts_with("rust-anything ") {
         "rust-anything"
+    } else if r.starts_with("zsh reads ") {
+        "zsh-modifier"
     } else if r.starts_with("guard-bash crashed") {
         "crash"
     } else {
@@ -2678,14 +2686,7 @@ pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&c, &cwd, 0)))
                 {
                     Ok(r) => r,
-                    Err(p) => {
-                        let msg = p
-                            .downcast_ref::<&str>()
-                            .map(|s| s.to_string())
-                            .or_else(|| p.downcast_ref::<String>().cloned())
-                            .unwrap_or_default();
-                        Err(Crash(format!("panic: {msg}")))
-                    }
+                    Err(p) => Err(Crash(format!("panic: {}", panic_text(p.as_ref())))),
                 }
             }
             // A command that isn't text (Claude Code always sends text) can't hide a shell command: allow it with a
@@ -2719,8 +2720,39 @@ pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
         if PIP.is_match(c) || pip_in_nested(c, &cwd, 0) {
             return Verdict::Pip;
         }
+        // Last, so nothing here (a panic, a slow input) can cost another rule its verdict. A panic blocks.
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            zsh_modifier::reason(c, &cwd)
+        })) {
+            Ok(Some(reason)) => {
+                return Verdict::Deny {
+                    reason: format!("guard-bash: {reason}"),
+                    crash: false,
+                };
+            }
+            Ok(None) => {}
+            Err(p) => {
+                let e = format!(
+                    "panic in the zsh modifier check: {}",
+                    panic_text(p.as_ref())
+                );
+                log_crash(crash_log, c, &e);
+                return Verdict::Deny {
+                    reason: format!("guard-bash: {}", crash_reason(crash_log, &e)),
+                    crash: true,
+                };
+            }
+        }
     }
     Verdict::Allow
+}
+
+/// The message a caught panic carried, if it was text.
+fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_default()
 }
 
 /// Print the verdict the way the hooks did; returns the exit code.

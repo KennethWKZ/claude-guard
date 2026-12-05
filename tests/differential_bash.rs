@@ -237,6 +237,35 @@ const WRAPPED_TEMPLATES: &[&str] = &[
     "{ @@; }",
 ];
 
+/// zsh history modifiers on unbraced names, blocked by the Rust-only zsh modifier rule, and look-alikes it allows
+/// (braced, quoted, a port or path after the colon, text bash runs). known_difference: zsh-modifier-rule.
+const ZSH_MODIFIER_FORMS: &[&str] = &[
+    "git push origin $h:refs/heads/main",
+    "echo \"$f:t\"",
+    "echo $1:h",
+    "docker pull $IMAGE:latest",
+    "x=$h:r",
+    "echo $(basename $h:r)",
+    "cat <<EOF\n$h:r\nEOF\n",
+    "zsh -c 'echo $h:r'",
+    "zsh -c \"echo \\$h:r\"",
+    "eval 'echo $h:r'",
+    "cat <<'EOF' | zsh\necho $h:r\nEOF\n",
+    "echo 'echo $h:r' | zsh",
+    "bash -c 'zsh -c \"echo \\$h:r\"'",
+    "echo ${h}:r",
+    "git push origin ${h}:refs/heads/main",
+    "echo ${h:r}",
+    "scp x $host:22",
+    "rsync -a x $host:/srv/app",
+    "echo '$h:r'",
+    "echo \\$h:r",
+    "cat <<'EOF'\n$h:r\nEOF\n",
+    "bash -c 'echo $h:r'",
+    "cat <<'EOF' | bash\necho $h:r\nEOF\n",
+    "sh -c 'echo $1:h'",
+];
+
 fn generate(rng: &mut Rng, dir: &str) -> String {
     let p = "pip";
     let verbs = sv(&[
@@ -407,6 +436,10 @@ fn generate(rng: &mut Rng, dir: &str) -> String {
         "-",
         "--from-file",
         "x=.env",
+        "$h:r",
+        "\"$f:t\"",
+        "${h}:r",
+        "$host:22",
         "--opt=.env",
         "--opt=!x",
         "a,b",
@@ -502,6 +535,10 @@ fn generate(rng: &mut Rng, dir: &str) -> String {
         }
         if rng.chance(4) {
             out.push_str(NESTED_QUOTES[rng.below(NESTED_QUOTES.len())]);
+            continue;
+        }
+        if rng.chance(4) {
+            out.push_str(ZSH_MODIFIER_FORMS[rng.below(ZSH_MODIFIER_FORMS.len())]);
             continue;
         }
         if rng.chance(8) {
@@ -1309,6 +1346,7 @@ const KNOWN_KINDS: &[&str] = &[
     "both-crashed",
     "nested-quote-substitution",
     "rust-anything-rule",
+    "zsh-modifier-rule",
     "shell-c-string",
     "eval-string",
     "here-string",
@@ -1453,6 +1491,15 @@ fn known_difference(
         && (reference.stdout.is_empty() || reference.stdout.contains("\"deny\""))
     {
         return Some("rust-anything-rule");
+    }
+    // The zsh modifier rule is Rust only (added after the port) and runs last, once every other rule and block-pip
+    // let the command through, so the reference allowed it.
+    if reference.stdout.is_empty()
+        && reference.code == 0
+        && rust.code == 0
+        && rule(&rust.stdout).starts_with("zsh reads")
+    {
+        return Some("zsh-modifier-rule");
     }
     // Strings run as commands (`bash -c`, eval, here-strings, `source <(echo ...)`, `echo ... | bash`) are checked
     // with every rule in Rust (pip included); Python read each as one word. Rust checks them only after the rest
