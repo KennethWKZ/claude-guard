@@ -3029,7 +3029,8 @@ fn input_edges() {
     // Deep brace nesting is a crash (blocked), never a stack overflow that would let the command run.
     // It stays blocked (anyone can pad a command this way) and writes one record to the crash log it names.
     let _ = std::fs::remove_file(crash_log());
-    let deep = format!("cat {}{}", "{a,".repeat(5000), "}".repeat(5000));
+    let marker = ["crash", "log", "marker"].join("-");
+    let deep = format!("cat {marker} {}{}", "{a,".repeat(5000), "}".repeat(5000));
     let o = run(&["bash"], &bash_input(&deep));
     assert_eq!(o.code, 0);
     assert!(
@@ -3047,6 +3048,22 @@ fn input_edges() {
         1,
         "one record in the test crash log"
     );
+    // The record names the rule set and the error, never the command.
+    assert!(
+        logged.contains("\nrule: bash-rules\nRecursionError"),
+        "{logged}"
+    );
+    assert!(
+        !logged.contains(&marker) && !logged.contains("{a,"),
+        "{logged}"
+    );
+    // JSON too deep to read: the same, with the rule set `input`.
+    let _ = std::fs::remove_file(crash_log());
+    let o = run(&["bash"], &nested(994, &format!("echo {marker}")));
+    assert!(o.stdout.contains("deny"), "{}", o.stdout);
+    let logged = std::fs::read_to_string(crash_log()).unwrap_or_default();
+    assert!(logged.contains("\nrule: input\n"), "{logged}");
+    assert!(!logged.contains(&marker), "{logged}");
     let _ = std::fs::remove_file(crash_log());
 }
 

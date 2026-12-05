@@ -1,6 +1,5 @@
 //! Append-only logs (crash logs, the husky error log, the shadow log): one `write` per record, so records from
-//! parallel hooks never run together, and a size cap, so a crash loop can't grow a log (which may hold the start of
-//! a command) without limit. At the cap the log moves to `<path>.1` (replacing the previous one) and starts again.
+//! parallel hooks never run together, and a size cap, so a crash loop can't grow a log without limit. At the cap the log moves to `<path>.1` (replacing the previous one) and starts again.
 
 use std::fs;
 use std::io::Write;

@@ -800,10 +800,10 @@ pub fn decide(input: &[u8], opts: &Options) -> Verdict {
     if prompt.is_empty() {
         return Verdict::Allow;
     }
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&data, prompt, opts))) {
+    match crate::quiet_panic::guarded(|| run(&data, prompt, opts)) {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => failed(&e),
-        Err(_) => failed("panic"),
+        Err(()) => failed("panic"),
     }
 }
 

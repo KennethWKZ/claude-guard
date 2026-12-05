@@ -357,11 +357,11 @@ pub fn decide(input: &[u8], dry: bool) -> Outcome {
         .get("hook_event_name")
         .cloned()
         .unwrap_or(Value::String(String::new()));
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&data, dry))) {
+    match crate::quiet_panic::guarded(|| run(&data, dry)) {
         Ok(Ok(done)) if done.is_empty() => Outcome::Quiet,
         Ok(Ok(done)) => Outcome::Copied(message(&event, &done), done),
         Ok(Err(e)) => Outcome::Error(e),
-        Err(_) => Outcome::Error("panic".into()),
+        Err(()) => Outcome::Error("panic".into()),
     }
 }
 

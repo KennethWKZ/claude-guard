@@ -90,7 +90,7 @@ mod wrappers;
 mod zsh_modifier;
 
 use crate::hookio::{self, py_truthy, py_type_name};
-use crate::{pyfs, shlex};
+use crate::{pyfs, quiet_panic, shlex};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -2938,15 +2938,12 @@ pub fn default_crash_log() -> String {
     format!("{}/.local/state/claude-guard/bash-crash.log", home())
 }
 
-/// Append the error and the start of the command (it may hold secrets: cut to 500 characters, mode 600).
-fn log_crash(path: &str, command: &str, error: &str) {
-    let head: String = command.chars().take(500).collect();
+/// Append which rule set crashed and the error. Never the command: it can hold secrets.
+fn log_crash(path: &str, rule: &str, error: &str) {
     let record = format!(
-        "--- {} claude-guard {}\n{:?}\n{}\n",
+        "--- {} claude-guard {}\nrule: {rule}\n{error}\n",
         crate::now_utc(),
         env!("CARGO_PKG_VERSION"),
-        head,
-        error
     );
     crate::logfile::append(path, &record, crate::logfile::CRASH_CAP);
 }
@@ -2965,7 +2962,7 @@ pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
         // JSON nested too deep to read blocks, like a command too deep to check: anyone can pad input that way.
         Err(hookio::ParseError::TooDeep(kind)) => {
             let e = hookio::ParseError::too_deep_text(kind);
-            log_crash(crash_log, "", &e);
+            log_crash(crash_log, "input", &e);
             return Verdict::Deny {
                 reason: format!("guard-bash: {}", crash_reason(crash_log, &e)),
                 crash: true,
@@ -2992,11 +2989,8 @@ pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
         match &command {
             Value::String(c) => {
                 let c = c.clone();
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&c, &cwd, 0)))
-                {
-                    Ok(r) => r,
-                    Err(p) => Err(Crash(format!("panic: {}", panic_text(p.as_ref())))),
-                }
+                quiet_panic::guarded(|| check(&c, &cwd, 0))
+                    .unwrap_or_else(|()| Err(Crash(quiet_panic::panic_error())))
             }
             // A command that isn't text (Claude Code always sends text) can't hide a shell command: allow it with a
             // warning. Too-deep input still blocks (a crash): anyone can pad a command that way.
@@ -3011,12 +3005,7 @@ pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
             };
         }
         Err(Crash(e)) => {
-            let text = if let Value::String(c) = &command {
-                c.clone()
-            } else {
-                command.to_string()
-            };
-            log_crash(crash_log, &text, &e);
+            log_crash(crash_log, "bash-rules", &e);
             return Verdict::Deny {
                 reason: format!("guard-bash: {}", crash_reason(crash_log, &e)),
                 crash: true,
@@ -3030,9 +3019,7 @@ pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
             return Verdict::Pip;
         }
         // Last, so nothing here (a panic, a slow input) can cost another rule its verdict. A panic blocks.
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            zsh_modifier::reason(c, &cwd)
-        })) {
+        match quiet_panic::guarded(|| zsh_modifier::reason(c, &cwd)) {
             Ok(Some(reason)) => {
                 return Verdict::Deny {
                     reason: format!("guard-bash: {reason}"),
@@ -3040,12 +3027,9 @@ pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
                 };
             }
             Ok(None) => {}
-            Err(p) => {
-                let e = format!(
-                    "panic in the zsh modifier check: {}",
-                    panic_text(p.as_ref())
-                );
-                log_crash(crash_log, c, &e);
+            Err(()) => {
+                let e = format!("{} in the zsh modifier check", quiet_panic::panic_error());
+                log_crash(crash_log, "zsh-modifier", &e);
                 return Verdict::Deny {
                     reason: format!("guard-bash: {}", crash_reason(crash_log, &e)),
                     crash: true,
@@ -3060,14 +3044,6 @@ pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
         };
     }
     Verdict::Allow
-}
-
-/// The message a caught panic carried, if it was text.
-fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
-    p.downcast_ref::<&str>()
-        .map(|s| s.to_string())
-        .or_else(|| p.downcast_ref::<String>().cloned())
-        .unwrap_or_default()
 }
 
 /// Print the verdict the way the hooks did; returns the exit code.
@@ -3090,5 +3066,34 @@ pub fn emit(v: &Verdict) -> i32 {
             println!("{{\"systemMessage\": {}}}", hookio::py_str(msg));
             0
         }
+    }
+}
+
+#[cfg(test)]
+mod crash_log_tests {
+    use super::*;
+
+    #[test]
+    fn log_record_holds_rule_and_error_only() {
+        let log = std::env::temp_dir()
+            .join(format!(
+                "claude-guard-crash-unit-record-{}.log",
+                std::process::id()
+            ))
+            .to_string_lossy()
+            .into_owned();
+        let _ = std::fs::remove_file(&log);
+        log_crash(
+            &log,
+            "bash-rules",
+            "RecursionError: maximum recursion depth exceeded",
+        );
+        let text = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert!(lines[0].starts_with("--- ") && lines[0].contains(" claude-guard "));
+        assert_eq!(lines[1], "rule: bash-rules");
+        assert_eq!(lines[2], "RecursionError: maximum recursion depth exceeded");
+        let _ = std::fs::remove_file(&log);
     }
 }

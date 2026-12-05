@@ -839,10 +839,8 @@ fn compare_post_read(opts: &Options, input: &[u8]) {
     let mut rcfg = cfg.clone();
     rcfg.record_dir = rs_dir.clone();
     let t = Instant::now();
-    let rust = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        repo_read::run(input, &project, &rcfg)
-    }))
-    .unwrap_or_else(|_| Err("panic".into()));
+    let rust = crate::quiet_panic::guarded(|| repo_read::run(input, &project, &rcfg))
+        .unwrap_or_else(|()| Err("panic".into()));
     let rust_ms = ms(t);
     let t = Instant::now();
     let py = run(

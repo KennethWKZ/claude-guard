@@ -42,6 +42,7 @@ mod prompt;
 mod pwd;
 mod pyfs;
 mod pyre;
+mod quiet_panic;
 mod read;
 mod repo;
 mod repo_read;
@@ -90,7 +91,25 @@ fn usage() -> ! {
     std::process::exit(64);
 }
 
+/// Subcommands Claude Code runs as hooks: their panics print nothing (`quiet_panic::quiet_everywhere`).
+const HOOKS: [&str; 7] = [
+    "bash",
+    "read",
+    "husky",
+    "prompt",
+    "web",
+    "session-name",
+    "repo",
+];
+
 fn main() {
+    // Before anything that can panic, `std::env::args` included (it panics on an argument that isn't UTF-8).
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|c| c.to_str().is_some_and(|c| HOOKS.contains(&c)))
+    {
+        quiet_panic::quiet_everywhere();
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
         usage()
@@ -147,7 +166,7 @@ fn main() {
             usage();
         }
         let compare = args[2] == "--shadow-compare";
-        let _ = std::panic::catch_unwind(|| {
+        let _ = quiet_panic::guarded(|| {
             if compare {
                 shadow::compare(&opts)
             } else {
@@ -223,7 +242,7 @@ fn main() {
             }
         }
         // Shadow never blocks and never fails the hook: whatever happens, exit 0 with no output.
-        let _ = std::panic::catch_unwind(|| {
+        let _ = quiet_panic::guarded(|| {
             if mode == Some("--shadow") {
                 shadow::start(&opts)
             } else {

@@ -18,7 +18,7 @@
 //!   it stays off until the shadow week shows Rust and Python agree.
 //! - A missing or invalid config lets the command through with a `systemMessage` warning: the guard is off, and
 //!   the session should know.
-//! - Recursion is capped (three levels, as in Python), and `decide` runs under `catch_unwind`.
+//! - Recursion is capped (three levels, as in Python), and each rule set runs under `quiet_panic::guarded`.
 //!
 //! Overrides are arguments: `--crash-log F` (tests) replaces the config's error log.
 
@@ -542,13 +542,13 @@ pub fn decide(input: &[u8], crash_log: Option<&str>) -> Decision {
     let mut crashes = Vec::new();
     let mut block: Option<(String, String)> = None;
     let mut run = |name: &str, f: &dyn Fn() -> Result<Option<(String, String)>, String>| {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        match crate::quiet_panic::guarded(f) {
             Ok(Ok(Some(b))) => {
                 block.get_or_insert(b);
             }
             Ok(Ok(None)) => {}
             Ok(Err(e)) => crashes.push(format!("{name} {e}")),
-            Err(_) => crashes.push(format!("{name} panic")),
+            Err(()) => crashes.push(format!("{name} panic")),
         }
     };
     if let Some(l) = &cfg.logs {

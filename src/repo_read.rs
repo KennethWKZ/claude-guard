@@ -1340,9 +1340,8 @@ pub fn main(crash_log: Option<&str>) -> i32 {
         Err(e) => return warn(e),
     };
     let input = hookio::read_stdin();
-    let result =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&input, &project, &cfg)))
-            .unwrap_or_else(|_| Err("panic".into()));
+    let result = crate::quiet_panic::guarded(|| run(&input, &project, &cfg))
+        .unwrap_or_else(|()| Err("panic".into()));
     match result {
         Ok(Some(out)) => println!("{out}"),
         Ok(None) => {}

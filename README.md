@@ -120,7 +120,9 @@ Logs go to `~/.local/state/claude-guard/` (owner-only files; `husky.log` and `ba
 | `web.log` | scheme, host and path of URLs denied or warned about (never query strings or page text), and DNS responder hits |
 | `allow-name.log` | one line per prompt that went through with a watched name: time, session id, folder; never the name |
 | `husky.log` | errors while copying into worktrees |
-| `bash-crash.log` | the start of a command that crashed the Bash guard |
+| `bash-crash.log` | when the Bash guard crashed: which rule set, and the error (a panic gives only its source line); never the command |
+
+A hook prints nothing to stderr on a panic, since its message could quote the command or a file. A panic inside a hook's checks is caught and handled as that hook's error; one anywhere else (startup, reading stdin, printing the verdict) ends the hook with exit code 101.
 
 ## What each guard does
 

@@ -166,10 +166,10 @@ pub fn decide(input: &[u8]) -> Verdict {
     if path.is_empty() {
         return Verdict::Allow;
     }
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&data, path))) {
+    match crate::quiet_panic::guarded(|| check(&data, path)) {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => Verdict::Crash(e),
-        Err(_) => Verdict::Crash("panic".into()),
+        Err(()) => Verdict::Crash("panic".into()),
     }
 }
 

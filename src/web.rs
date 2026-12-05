@@ -971,10 +971,10 @@ pub fn decide(input: &[u8], opts: &Options) -> Outcome {
         Some("post") => post(&data, opts),
         _ => Ok(none(quiet)),
     };
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+    match crate::quiet_panic::guarded(run) {
         Ok(Ok(o)) => o,
         Ok(Err(e)) => failed(&e),
-        Err(_) => failed("panic"),
+        Err(()) => failed("panic"),
     }
 }
 
