@@ -27,12 +27,19 @@
 //!      token (`gh auth token`, `gcloud auth print-access-token`, `security find-generic-password -w`, `aws configure
 //!      get aws_secret_access_key`). Using a key stays allowed (`ssh -i`, `ssh-add`, `git`, `curl --key`), and so do
 //!      `ls`, `stat`, `chmod` and public keys and certificates. Rust only (`key_files`).
+//!  11. Redis and Valkey `FLUSHALL`/`FLUSHDB`, on any host: Rust only (`infra::flush_block`).
 //!
 //! Asks for approval instead (Claude Code shows a dialog), when no rule above blocks; Rust only:
 //!   - git commands that would lose work: discards and cleans only when `git status` shows something to lose,
 //!     `stash clear`, `reflog expire` and `gc --prune` to now always (`git_rules`);
 //!   - scripts downloaded and run in the same command (`curl … | sh`), and printing a secret-looking variable
-//!     (`fetch_env`).
+//!     (`fetch_env`);
+//!   - database commands that lose data: SQL `DROP`, `TRUNCATE`, `DELETE` with no or an always-true `WHERE` and
+//!     `ALTER TABLE … DROP COLUMN` read from a client's arguments, stdin and `.sql` files, Mongo `dropDatabase()` and
+//!     `deleteMany({})`, `dropdb`, `migrate:fresh`, `rails db:drop`, cloud database deletes; not
+//!     MySQL on the local test container (127.0.0.1:3307, a `_test` database) (`infra`);
+//!   - cloud resource deletes: `terraform destroy`, `apply -destroy` (also through `TF_CLI_ARGS`), `pulumi destroy`,
+//!     `aws … delete-*|terminate-*`, `gcloud|az … delete`; not plans, dry runs or help (`infra`).
 //!
 //! Every rule also holds inside strings run as commands, nested or not: `bash -c STRING` (sh, zsh, dash, ksh; `-lc`,
 //! `-ec` too; after env, timeout or xargs options), `eval ARG...`, here-strings fed to a shell, `source` or `.`, and
@@ -74,6 +81,7 @@ mod disk_wipe;
 mod fetch_env;
 mod filters;
 mod git_rules;
+mod infra;
 mod interp;
 mod key_files;
 mod scripts;
@@ -2717,6 +2725,24 @@ fn check_mode(
     {
         note_ask(r);
     }
+    // Database drops and cloud deletes ask; SQL files the command feeds a client are read as scripts are, or taken
+    // from a heredoc this command writes them with.
+    let mut read_sql = |f: &str| match written.iter().find(|(w, _)| same_path(w, f)) {
+        Some((_, body)) => scripts::Script::Text(body.clone(), std::path::PathBuf::from(f)),
+        None => read_script_cd(f, cwd, true, &cds),
+    };
+    if let Some(r) = infra::flush_block(&segs_seps, whole, &mut read_sql) {
+        return Ok(Some(r));
+    }
+    for r in [
+        infra::db_drop(&segs_seps, whole, &mut read_sql),
+        infra::cloud_delete(&segs_seps, &command),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        note_ask(r);
+    }
     // git runs in the folder the `cd`s before it lead to: after `cd X && ...` only X; after `cd X; ...` (the cd may
     // fail) X or the folder before. `GIT_DIR=` and the like name another repository: then it can't be checked.
     let env_repo = [
@@ -2870,12 +2896,18 @@ pub fn rule_of(reason: &str) -> &'static str {
         "git-stash-clear"
     } else if r.starts_with("lost commits would become unrecoverable") {
         "git-history"
+    } else if r.starts_with("drops or empties database data") {
+        "db-drop"
+    } else if r.starts_with("deletes cloud resources") {
+        "cloud-delete"
     } else if r.starts_with("runs a script it downloads") {
         "remote-script"
     } else if r.contains("wipes or reformats a disk") {
         "disk-wipe"
     } else if r.starts_with("a fork bomb") {
         "fork-bomb"
+    } else if r.starts_with("deletes every key in a Redis") {
+        "redis-flush"
     } else if r.contains("prints every environment variable") {
         "env-dump"
     } else if r.starts_with("prints a secret-looking variable") {

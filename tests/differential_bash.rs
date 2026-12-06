@@ -1388,6 +1388,7 @@ const KNOWN_KINDS: &[&str] = &[
     "git-fetch-env-rules",
     "disk-wipe-rule",
     "key-file-rule",
+    "infra-ask-rules",
 ];
 
 /// A `$(...)` or backticks with more of the same simple command after it: its closing `)` or backtick (glued to
@@ -1450,6 +1451,18 @@ fn known_difference(
         .any(|m| rust.stdout.contains(m))
     {
         return Some("key-file-rule");
+    }
+    // Database drops and cloud deletes: ask-level rules the Python guard never had, where it allowed the command.
+    if reference.stdout.trim().is_empty()
+        && [
+            "drops or empties database data",
+            "deletes cloud resources",
+            "deletes every key in a Redis",
+        ]
+        .iter()
+        .any(|m| rust.stdout.contains(m))
+    {
+        return Some("infra-ask-rules");
     }
     // Recursive deletes: Rust also blocks relative targets (`.`, `*`, `src`) and finds that delete, and its reason
     // names the Trash; where both block an rm, they name the same targets.

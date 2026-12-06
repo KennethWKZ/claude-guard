@@ -492,3 +492,107 @@
 {"id":"key-file.99","section":"reading a private key or credential file blocks; using it, listing it or a public key does not (Rust only)","command":"aws --profile staging sts assume-role --role-arn arn:aws:iam::123456789012:role/r --role-session-name s","verdict":"block"}
 {"id":"key-file.100","section":"reading a private key or credential file blocks; using it, listing it or a public key does not (Rust only)","command":"aws sts assume-role-with-web-identity --role-arn r --role-session-name s --web-identity-token file://t","verdict":"block"}
 {"id":"key-file.101","section":"reading a private key or credential file blocks; using it, listing it or a public key does not (Rust only)","command":"aws sts get-caller-identity","verdict":"allow"}
+{"id":"db-drop.1","section":"database drops and wipes ask (Rust only)","command":"psql -d app -c 'DROP TABLE users'","verdict":"ask"}
+{"id":"db-drop.2","section":"database drops and wipes ask (Rust only)","command":"mysql app -e 'TRUNCATE TABLE orders'","verdict":"ask"}
+{"id":"db-drop.3","section":"database drops and wipes ask (Rust only)","command":"psql -d app -c 'DELETE FROM users'","verdict":"ask"}
+{"id":"db-drop.4","section":"database drops and wipes ask (Rust only)","command":"mysql app -e 'DELETE FROM users WHERE 1=1'","verdict":"ask"}
+{"id":"db-drop.5","section":"database drops and wipes ask (Rust only)","command":"psql -d app -c 'DELETE FROM users WHERE id = 5 OR 1 = 1'","verdict":"ask"}
+{"id":"db-drop.6","section":"database drops and wipes ask (Rust only)","command":"psql -d app -c 'ALTER TABLE users DROP COLUMN email'","verdict":"ask"}
+{"id":"db-drop.7","section":"database drops and wipes ask (Rust only)","command":"mysql app -e '/*! DROP TABLE users */'","verdict":"ask"}
+{"id":"db-drop.8","section":"database drops and wipes ask (Rust only)","command":"sqlcmd -d app -Q \"EXEC sp_executesql N'DROP TABLE users'\"","verdict":"ask"}
+{"id":"db-drop.9","section":"database drops and wipes ask (Rust only)","command":"printf '%s\\n' 'DROP TABLE users;' | psql -d app","verdict":"ask"}
+{"id":"db-drop.10","section":"database drops and wipes ask (Rust only)","command":"psql -d app <<'SQL'\nDROP TABLE users;\nSQL","verdict":"ask"}
+{"id":"db-drop.11","section":"database drops and wipes ask (Rust only)","command":"mysql app <<< 'DROP DATABASE app'","verdict":"ask"}
+{"id":"db-drop.12","section":"database drops and wipes ask (Rust only)","command":"cat > {TMPDIR}/wipe.sql <<'EOF'\nDROP TABLE users;\nEOF\npsql -d app -f {TMPDIR}/wipe.sql","verdict":"ask"}
+{"id":"db-drop.13","section":"database drops and wipes ask (Rust only)","command":"mongosh app --eval 'db.dropDatabase()'","verdict":"ask"}
+{"id":"db-drop.14","section":"database drops and wipes ask (Rust only)","command":"mongosh app --eval 'db.users.deleteMany({})'","verdict":"ask"}
+{"id":"db-drop.15","section":"database drops and wipes ask (Rust only)","command":"echo 'db.users.drop()' | mongosh app","verdict":"ask"}
+{"id":"db-drop.16","section":"Redis and Valkey FLUSHALL/FLUSHDB are blocked on any host (Rust only)","command":"redis-cli -h cache.example.com FLUSHALL","verdict":"block"}
+{"id":"db-drop.17","section":"Redis and Valkey FLUSHALL/FLUSHDB are blocked on any host (Rust only)","command":"redis-cli -h 127.0.0.1 -p 6390 FLUSHDB","verdict":"block"}
+{"id":"db-drop.18","section":"database drops and wipes ask (Rust only)","command":"dropdb -h prod.example.com app","verdict":"ask"}
+{"id":"db-drop.19","section":"database drops and wipes ask (Rust only)","command":"mysqladmin -f drop app","verdict":"ask"}
+{"id":"db-drop.20","section":"database drops and wipes ask (Rust only)","command":"php artisan migrate:fresh --seed","verdict":"ask"}
+{"id":"db-drop.21","section":"database drops and wipes ask (Rust only)","command":"bin/rails db:drop","verdict":"ask"}
+{"id":"db-drop.22","section":"database drops and wipes ask (Rust only)","command":"php bin/console doctrine:database:drop --force","verdict":"ask"}
+{"id":"db-drop.23","section":"database drops and wipes ask (Rust only)","command":"npx prisma migrate reset --force","verdict":"ask"}
+{"id":"db-drop.24","section":"database drops and wipes ask (Rust only)","command":"supabase db reset --linked","verdict":"ask"}
+{"id":"db-drop.25","section":"database drops and wipes ask (Rust only)","command":"aws rds delete-db-instance --db-instance-identifier prod-db --skip-final-snapshot","verdict":"ask"}
+{"id":"db-drop.26","section":"database drops and wipes ask (Rust only)","command":"aws dynamodb delete-table --table-name orders","verdict":"ask"}
+{"id":"db-drop.27","section":"database drops and wipes ask (Rust only)","command":"gcloud sql databases delete app --instance=prod","verdict":"ask"}
+{"id":"db-drop.28","section":"database drops and wipes ask (Rust only)","command":"bq rm -f -t ds.t","verdict":"ask"}
+{"id":"db-drop.29","section":"database drops and wipes ask (Rust only)","command":"docker exec pg psql -d app -c 'DROP TABLE users'","verdict":"ask"}
+{"id":"db-drop.30","section":"database drops and wipes ask (Rust only)","command":"mysql -h127.0.0.1 -P3307 -uroot app -e 'DROP TABLE users'","verdict":"ask"}
+{"id":"db-drop.31","section":"database drops and wipes ask (Rust only)","command":"mysql -h127.0.0.1 -P3307 -uroot app_test -e 'USE prod; DROP TABLE users'","verdict":"ask"}
+{"id":"db-drop.32","section":"database drops and wipes ask (Rust only)","command":"mysql -h127.0.0.1 -P3306 -uroot app_test -e 'DROP TABLE users'","verdict":"ask"}
+{"id":"db-drop.33","section":"database reads, filtered deletes and the local MySQL test container on 3307 with a _test database are allowed (Rust only)","command":"psql -d app -c 'SELECT * FROM users'","verdict":"allow"}
+{"id":"db-drop.34","section":"database reads, filtered deletes and the local MySQL test container on 3307 with a _test database are allowed (Rust only)","command":"mysql app -e 'SELECT COUNT(*) FROM orders'","verdict":"allow"}
+{"id":"db-drop.35","section":"database reads, filtered deletes and the local MySQL test container on 3307 with a _test database are allowed (Rust only)","command":"psql -d app -c 'DELETE FROM t WHERE id = 1'","verdict":"allow"}
+{"id":"db-drop.36","section":"database reads, filtered deletes and the local MySQL test container on 3307 with a _test database are allowed (Rust only)","command":"mysql app -e 'DELETE FROM sessions WHERE expires_at < NOW()'","verdict":"allow"}
+{"id":"db-drop.37","section":"database reads, filtered deletes and the local MySQL test container on 3307 with a _test database are allowed (Rust only)","command":"psql -d app -c \"SELECT 'DROP TABLE users'\"","verdict":"allow"}
+{"id":"db-drop.38","section":"database reads, filtered deletes and the local MySQL test container on 3307 with a _test database are allowed (Rust only)","command":"psql -d app -c '-- DROP TABLE users\nSELECT 1'","verdict":"allow"}
+{"id":"db-drop.39","section":"database reads, filtered deletes and the local MySQL test container on 3307 with a _test database are allowed (Rust only)","command":"mongosh app --eval 'db.users.find()'","verdict":"allow"}
+{"id":"db-drop.40","section":"database reads, filtered deletes and the local MySQL test container on 3307 with a _test database are allowed (Rust only)","command":"mongosh app --eval 'db.users.deleteMany({status: \"stale\"})'","verdict":"allow"}
+{"id":"db-drop.41","section":"database reads, filtered deletes and the local MySQL test container on 3307 with a _test database are allowed (Rust only)","command":"redis-cli GET key","verdict":"allow"}
+{"id":"db-drop.42","section":"database reads, filtered deletes and the local MySQL test container on 3307 with a _test database are allowed (Rust only)","command":"mysql -h127.0.0.1 -P3307 -uroot app_test -e 'DROP TABLE users'","verdict":"allow"}
+{"id":"db-drop.43","section":"database reads, filtered deletes and the local MySQL test container on 3307 with a _test database are allowed (Rust only)","command":"mysql -h 127.0.0.1 -P 3307 -u root -D app_test -e 'TRUNCATE TABLE orders'","verdict":"allow"}
+{"id":"db-drop.44","section":"mysql through localhost uses the socket, not the 3307 test container, so it asks (Rust only)","command":"mysql --host=localhost --port=3307 app_feature_test -e 'DELETE FROM users'","verdict":"ask"}
+{"id":"db-drop.45","section":"database reads, filtered deletes and the local MySQL test container on 3307 with a _test database are allowed (Rust only)","command":"mysqladmin -h127.0.0.1 -P3307 -uroot -f drop app_test","verdict":"allow"}
+{"id":"db-drop.46","section":"database reads, filtered deletes and the local MySQL test container on 3307 with a _test database are allowed (Rust only)","command":"php artisan migrate","verdict":"allow"}
+{"id":"db-drop.47","section":"database reads, filtered deletes and the local MySQL test container on 3307 with a _test database are allowed (Rust only)","command":"bin/rails db:migrate","verdict":"allow"}
+{"id":"db-drop.48","section":"database reads, filtered deletes and the local MySQL test container on 3307 with a _test database are allowed (Rust only)","command":"npx prisma migrate dev","verdict":"allow"}
+{"id":"db-drop.49","section":"database reads, filtered deletes and the local MySQL test container on 3307 with a _test database are allowed (Rust only)","command":"bq query --dry_run 'DROP TABLE ds.t'","verdict":"allow"}
+{"id":"cloud-delete.1","section":"cloud resource deletes ask (Rust only)","command":"terraform destroy","verdict":"ask"}
+{"id":"cloud-delete.2","section":"cloud resource deletes ask (Rust only)","command":"terraform -chdir=environments/dev destroy -auto-approve","verdict":"ask"}
+{"id":"cloud-delete.3","section":"cloud resource deletes ask (Rust only)","command":"tofu apply -destroy","verdict":"ask"}
+{"id":"cloud-delete.4","section":"cloud resource deletes ask (Rust only)","command":"terraform apply -destroy=true","verdict":"ask"}
+{"id":"cloud-delete.5","section":"cloud resource deletes ask (Rust only)","command":"terraform apply -destroy=false -destroy","verdict":"ask"}
+{"id":"cloud-delete.6","section":"cloud resource deletes ask (Rust only)","command":"TF_CLI_ARGS_apply='-destroy -auto-approve' terraform apply","verdict":"ask"}
+{"id":"cloud-delete.7","section":"cloud resource deletes ask (Rust only)","command":"TF_CLI_ARGS=-destroy terraform apply","verdict":"ask"}
+{"id":"cloud-delete.8","section":"cloud resource deletes ask (Rust only)","command":"env TF_CLI_ARGS_apply=-destroy terraform apply","verdict":"ask"}
+{"id":"cloud-delete.9","section":"cloud resource deletes ask (Rust only)","command":"terragrunt run-all destroy","verdict":"ask"}
+{"id":"cloud-delete.10","section":"cloud resource deletes ask (Rust only)","command":"pulumi destroy --yes","verdict":"ask"}
+{"id":"cloud-delete.11","section":"cloud resource deletes ask (Rust only)","command":"pulumi -Qv 3 destroy","verdict":"ask"}
+{"id":"cloud-delete.12","section":"cloud resource deletes ask (Rust only)","command":"pulumi destroy --preview-only --preview-only=false --yes","verdict":"ask"}
+{"id":"cloud-delete.13","section":"cloud resource deletes ask (Rust only)","command":"pulumi destroy --help --help=false --yes","verdict":"ask"}
+{"id":"cloud-delete.14","section":"cloud resource deletes ask (Rust only)","command":"pulumi stack rm dev","verdict":"ask"}
+{"id":"cloud-delete.15","section":"cloud resource deletes ask (Rust only)","command":"npx cdk destroy --force","verdict":"ask"}
+{"id":"cloud-delete.16","section":"cloud resource deletes ask (Rust only)","command":"serverless remove --stage dev","verdict":"ask"}
+{"id":"cloud-delete.17","section":"cloud resource deletes ask (Rust only)","command":"aws ec2 terminate-instances --instance-ids i-0abc123","verdict":"ask"}
+{"id":"cloud-delete.18","section":"cloud resource deletes ask (Rust only)","command":"aws --region us-east-1 ec2 delete-vpc --vpc-id vpc-0abc","verdict":"ask"}
+{"id":"cloud-delete.19","section":"cloud resource deletes ask (Rust only)","command":"aws ec2 terminate-instances --dry-run --no-dry-run --instance-ids i-0abc123","verdict":"ask"}
+{"id":"cloud-delete.20","section":"cloud resource deletes ask (Rust only)","command":"aws cloudformation delete-stack --stack-name prod","verdict":"ask"}
+{"id":"cloud-delete.21","section":"cloud resource deletes ask (Rust only)","command":"aws s3 rb s3://bucket --force","verdict":"ask"}
+{"id":"cloud-delete.22","section":"cloud resource deletes ask (Rust only)","command":"gcloud compute instances delete vm1 --zone us-central1-a --quiet","verdict":"ask"}
+{"id":"cloud-delete.23","section":"cloud resource deletes ask (Rust only)","command":"az group delete -n prod -y","verdict":"ask"}
+{"id":"cloud-delete.24","section":"cloud resource deletes ask (Rust only)","command":"wrangler delete api","verdict":"ask"}
+{"id":"cloud-delete.25","section":"cloud resource deletes ask (Rust only)","command":"fly apps destroy my-app --yes","verdict":"ask"}
+{"id":"cloud-delete.26","section":"cloud resource deletes ask (Rust only)","command":"railway down","verdict":"ask"}
+{"id":"cloud-delete.27","section":"cloud resource deletes ask (Rust only)","command":"kamal remove -y","verdict":"ask"}
+{"id":"cloud-delete.28","section":"cloud resource deletes ask (Rust only)","command":"timeout 600 terraform destroy","verdict":"ask"}
+{"id":"cloud-delete.29","section":"cloud resource deletes ask (Rust only)","command":"bash -c 'terraform destroy -auto-approve'","verdict":"ask"}
+{"id":"cloud-delete.30","section":"cloud plans, dry runs, reads and help are allowed (Rust only)","command":"terraform plan -destroy","verdict":"allow"}
+{"id":"cloud-delete.31","section":"cloud plans, dry runs, reads and help are allowed (Rust only)","command":"terraform apply","verdict":"allow"}
+{"id":"cloud-delete.32","section":"cloud plans, dry runs, reads and help are allowed (Rust only)","command":"terraform apply -destroy -destroy=false","verdict":"allow"}
+{"id":"cloud-delete.33","section":"cloud plans, dry runs, reads and help are allowed (Rust only)","command":"terraform destroy -help","verdict":"allow"}
+{"id":"cloud-delete.34","section":"cloud plans, dry runs, reads and help are allowed (Rust only)","command":"pulumi destroy --preview-only","verdict":"allow"}
+{"id":"cloud-delete.35","section":"cloud plans, dry runs, reads and help are allowed (Rust only)","command":"pulumi up --yes","verdict":"allow"}
+{"id":"cloud-delete.36","section":"cloud plans, dry runs, reads and help are allowed (Rust only)","command":"aws ec2 terminate-instances --dry-run --instance-ids i-0abc123","verdict":"allow"}
+{"id":"cloud-delete.37","section":"cloud plans, dry runs, reads and help are allowed (Rust only)","command":"aws ec2 terminate-instances --instance-ids i-0abc123 --generate-cli-skeleton","verdict":"allow"}
+{"id":"cloud-delete.38","section":"cloud plans, dry runs, reads and help are allowed (Rust only)","command":"aws ec2 terminate-instances help","verdict":"allow"}
+{"id":"cloud-delete.39","section":"cloud plans, dry runs, reads and help are allowed (Rust only)","command":"aws s3 ls","verdict":"allow"}
+{"id":"cloud-delete.40","section":"cloud plans, dry runs, reads and help are allowed (Rust only)","command":"aws ec2 describe-instances","verdict":"allow"}
+{"id":"cloud-delete.41","section":"cloud plans, dry runs, reads and help are allowed (Rust only)","command":"gcloud compute instances list","verdict":"allow"}
+{"id":"cloud-delete.42","section":"cloud plans, dry runs, reads and help are allowed (Rust only)","command":"gcloud sql instances delete prod --help","verdict":"allow"}
+{"id":"cloud-delete.43","section":"cloud plans, dry runs, reads and help are allowed (Rust only)","command":"wrangler delete --dry-run","verdict":"allow"}
+{"id":"db-drop.50","section":"database drops and wipes ask (Rust only)","command":"wrangler d1 execute app --remote --command 'DROP TABLE t'","verdict":"ask"}
+{"id":"db-drop.51","section":"database reads, filtered deletes and the local MySQL test container on 3307 with a _test database are allowed (Rust only)","command":"wrangler d1 execute app --command 'DROP TABLE t'","verdict":"allow"}
+{"id":"db-drop.52","section":"database reads, filtered deletes and the local MySQL test container on 3307 with a _test database are allowed (Rust only)","command":"psql -d app -c 'EXPLAIN DELETE FROM users'","verdict":"allow"}
+{"id":"db-drop.53","section":"database reads, filtered deletes and the local MySQL test container on 3307 with a _test database are allowed (Rust only)","command":"mysql app -e 'DROP TEMPORARY TABLE scratch'","verdict":"allow"}
+{"id":"db-drop.54","section":"database reads, filtered deletes and the local MySQL test container on 3307 with a _test database are allowed (Rust only)","command":"dropdb --help","verdict":"allow"}
+{"id":"cloud-delete.44","section":"cloud resource deletes ask (Rust only)","command":"aws s3 rm s3://bucket/prefix --recursive","verdict":"ask"}
+{"id":"cloud-delete.45","section":"cloud plans, dry runs, reads and help are allowed (Rust only)","command":"aws s3 rm s3://bucket/prefix --recursive --dryrun","verdict":"allow"}
+{"id":"db-drop.55","section":"Redis and Valkey FLUSHALL/FLUSHDB are blocked on any host (Rust only)","command":"valkey-cli -p 6391 FLUSHALL","verdict":"block"}
+{"id":"db-drop.56","section":"Redis and Valkey FLUSHALL/FLUSHDB are blocked on any host (Rust only)","command":"echo FLUSHALL | redis-cli -p 6390","verdict":"block"}
+{"id":"db-drop.57","section":"Redis and Valkey FLUSHALL/FLUSHDB are blocked on any host (Rust only)","command":"redis-cli FLUSHDB ASYNC","verdict":"block"}
+{"id":"db-drop.58","section":"Redis and Valkey FLUSHALL/FLUSHDB are blocked on any host (Rust only)","command":"redis-cli -p 6390 --scan --pattern 'app:*'","verdict":"allow"}
+{"id":"db-drop.59","section":"Redis and Valkey FLUSHALL/FLUSHDB are blocked on any host (Rust only)","command":"redis-cli -p 6390 UNLINK app:run1:key","verdict":"allow"}
