@@ -10,70 +10,21 @@
 
 use crate::hookio::{self, py_truthy};
 use crate::pyfs;
-use regex::Regex;
 use regex::bytes::Regex as BytesRegex;
 use serde_json::Value;
 use std::io::Read;
 use std::sync::LazyLock;
 
-const KEY_SUFFIXES: &[&str] = &[
-    ".pem",
-    ".key",
-    ".p12",
-    ".pfx",
-    ".jks",
-    ".keystore",
-    "_deploy_key",
-    "_private_key",
-];
-const KEY_PREFIXES: &[&str] = &["private_key_"];
-const KEY_NAMES: &[&str] = &[
-    "id_rsa",
-    "id_dsa",
-    "id_ecdsa",
-    "id_ed25519",
-    "id_ecdsa_sk",
-    "id_ed25519_sk",
-    "private_key",
-];
-const KEY_PATH_ENDINGS: &[&str] = &["/.lima/_config/user", "/_lima/_config/user"];
-const SNIFF_BYTES: u64 = 4096;
-const HOME_CREDENTIALS: &[&str] = &[
-    ".npmrc",
-    ".yarnrc.yml",
-    ".pypirc",
-    ".netrc",
-    ".git-credentials",
-    ".pgpass",
-    ".my.cnf",
-    ".vault-token",
-    ".docker/config.json",
-    ".kube/config",
-    ".config/gh/hosts.yml",
-    ".claude/.credentials.json",
-    ".codex/auth.json",
-    ".local/share/opencode/auth.json",
-    ".graphmind/config.json",
-    ".config/stripe/config.toml",
-    ".config/auth0/config.json",
-    ".config/configstore/firebase-tools.json",
-    ".terraform.d/credentials.tfrc.json",
-    ".composer/auth.json",
-    ".config/composer/auth.json",
-    ".cargo/credentials.toml",
-    ".cargo/credentials",
-    ".gem/credentials",
-    ".gnupg/private-keys-v1.d/",
-];
+use crate::keyfiles::{HOME_CREDENTIALS, is_key_file};
 
-static KEY_NAME_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^id_(?:rsa|dsa|ecdsa|ed25519|ecdsa_sk|ed25519_sk)[-_.]").unwrap()
-});
+const SNIFF_BYTES: u64 = 4096;
+
 static KEY_HEADER: LazyLock<BytesRegex> = LazyLock::new(|| {
+    // INFALLIBLE: a literal pattern, compiled by the differential tests on every run.
     BytesRegex::new(
         r"(?m-u)^(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|PuTTY-User-Key-File-)",
     )
-    .unwrap()
+    .expect("key header regex")
 });
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,16 +59,6 @@ pub fn rule_of(stderr: &str) -> &'static str {
     } else {
         "other"
     }
-}
-
-fn is_key_file(path: &str) -> bool {
-    let path = path.to_lowercase();
-    let name = pyfs::basename(&path);
-    KEY_SUFFIXES.iter().any(|s| name.ends_with(s))
-        || KEY_PREFIXES.iter().any(|p| name.starts_with(p))
-        || KEY_NAMES.contains(&name)
-        || (KEY_NAME_PATTERN.is_match(name) && !name.ends_with(".pub"))
-        || KEY_PATH_ENDINGS.iter().any(|e| path.ends_with(e))
 }
 
 /// The real home folder (user database), not $HOME, which a caller can override.

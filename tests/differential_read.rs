@@ -97,6 +97,8 @@ fn generate(rng: &mut Rng, d: &str, user: &str) -> String {
         ".docker/",
         ".cargo/",
         "vm/.vagrant/machines/default/vb/",
+        // A folder that doesn't exist, so neither guard opens a real credential file.
+        ".config/gcloud/legacy_credentials/nobody@example.invalid/",
     ];
     let names = [
         "openssh",
@@ -330,6 +332,13 @@ fn rust_matches_python() {
             && r.stderr.contains("crashed, so the read is blocked")
         {
             *known.entry("both-crashed").or_default() += 1;
+        } else if (pc == 0 || pc == 2)
+            && r.code == 2
+            && r.stderr.contains("is a credential file")
+            && inputs[i].contains(".config/gcloud/legacy_credentials/")
+        {
+            // Cloud credential files (gcloud, ~/.aws/credentials, Azure token caches): Rust only.
+            *known.entry("cloud-credential-file").or_default() += 1;
         } else if inputs[i].contains("\\ud800") && pc == r.code {
             *known.entry("lone-surrogate-text").or_default() += 1;
         } else {

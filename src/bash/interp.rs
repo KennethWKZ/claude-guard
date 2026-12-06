@@ -173,13 +173,20 @@ pub(super) fn source(seg: &[String]) -> Option<(Lang, Source)> {
 }
 
 /// The commands an interpreter command runs, for its inline code, or for `input` when it reads its code from stdin
-/// and the input is known (a heredoc or `echo` feeding it).
+/// and the input is known (a heredoc or `echo` feeding it); also a `cat` of each key or credential file the code
+/// names (`key_files::code_reads`).
 pub(super) fn commands(seg: &[String], input: Option<&str>) -> Vec<String> {
-    match source(seg) {
-        Some((lang, Source::Inline(code))) => code_commands(lang, &code),
-        Some((lang, Source::Stdin)) => input.map(|c| code_commands(lang, c)).unwrap_or_default(),
-        _ => Vec::new(),
-    }
+    let (lang, code) = match source(seg) {
+        Some((lang, Source::Inline(code))) => (lang, code),
+        Some((lang, Source::Stdin)) => match input {
+            Some(c) => (lang, c.to_string()),
+            None => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+    let mut out = code_commands(lang, &code);
+    out.extend(super::key_files::code_reads(&code));
+    out
 }
 
 /// How a call's argument becomes a command line.

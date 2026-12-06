@@ -159,6 +159,14 @@ fn guard_read_keys_cases() {
         format!("{h}/.graphmind/config.json"),
         format!("{h}/.gnupg/private-keys-v1.d/0A1B2C3D"),
         "~/.netrc".into(),
+        // Refused by name before any read, so the real files are never opened.
+        format!("{h}/.aws/credentials"),
+        format!("{h}/.config/gcloud/application_default_credentials.json"),
+        format!("{h}/.config/gcloud/credentials.db"),
+        format!("{h}/.config/gcloud/access_tokens.db"),
+        format!("{h}/.config/gcloud/legacy_credentials/someone@example.invalid/adc.json"),
+        format!("{h}/.azure/msal_token_cache.json"),
+        "~/.aws/credentials".into(),
     ] {
         t(2, j(&p, &h), &p);
     }
@@ -174,6 +182,8 @@ fn guard_read_keys_cases() {
         format!("{h}/.config/gh/config.yml"),
         format!("{h}/.docker/daemon.json"),
         format!("{h}/.gnupg/pubring.kbx"),
+        format!("{h}/.aws/config.example-not-there"),
+        format!("{h}/.config/gcloud/configurations/config-not-there"),
         "/tmp/.npmrc".into(),
     ] {
         t(0, j(&p, &h), &p);
@@ -188,7 +198,7 @@ fn guard_read_keys_cases() {
         t(0, input.to_string(), label);
     }
     let _ = std::fs::remove_dir_all(&d);
-    assert_eq!(n, 70, "case count");
+    assert_eq!(n, 79, "case count");
     assert!(
         fails.is_empty(),
         "{} of {n} failed:\n{}",

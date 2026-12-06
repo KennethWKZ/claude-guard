@@ -22,6 +22,11 @@
 //!      only (`fetch_env`).
 //!   9. Wiping a disk, partition or volume (`mkfs`, `diskutil erase*`, `dd of=/dev/…`, `zpool destroy`, ...) and fork
 //!      bombs: Rust only (`disk_wipe`).
+//!  10. Reading a private key or credential file (`cat ~/.ssh/id_rsa`, `base64 server.pem`, `cat ~/.aws/credentials`,
+//!      `tar czf k.tgz ~/.ssh`, `open("~/.ssh/id_rsa")` in inline or stdin interpreter code), and printing an auth
+//!      token (`gh auth token`, `gcloud auth print-access-token`, `security find-generic-password -w`, `aws configure
+//!      get aws_secret_access_key`). Using a key stays allowed (`ssh -i`, `ssh-add`, `git`, `curl --key`), and so do
+//!      `ls`, `stat`, `chmod` and public keys and certificates. Rust only (`key_files`).
 //!
 //! Asks for approval instead (Claude Code shows a dialog), when no rule above blocks; Rust only:
 //!   - git commands that would lose work: discards and cleans only when `git status` shows something to lose,
@@ -70,6 +75,7 @@ mod fetch_env;
 mod filters;
 mod git_rules;
 mod interp;
+mod key_files;
 mod scripts;
 mod values;
 mod wrappers;
@@ -1358,6 +1364,30 @@ fn piped_scripts(segs: &[(Vec<String>, String)]) -> Vec<String> {
     out
 }
 
+/// Arguments of a simple command that aren't files it reads: write redirect targets, a jq/yq filter, search
+/// patterns (`rg 'process\.env' src`; Rust only), and what follows a case arm's end (Rust only).
+fn not_read_indices(verb: &str, args: &[String]) -> HashSet<usize> {
+    let mut written: HashSet<usize> = args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| contains(WRITE_REDIRECTS, a))
+        .map(|(i, _)| i + 1)
+        .collect();
+    if let Some(f) = jq_filter_index(verb, args) {
+        written.insert(f);
+    }
+    written.extend(search_pattern_indices(verb, args));
+    // The first pass reads a case arm's end (`;;`) as a word: what follows it, up to the `)`, is the next arm's
+    // pattern.
+    if let Some(end) = args
+        .iter()
+        .position(|a| matches!(a.as_str(), ";;" | ";&" | ";;&"))
+    {
+        written.extend(end..args.len());
+    }
+    written
+}
+
 fn is_secret_env(token: &str) -> bool {
     let path = if token.starts_with("--") && token.contains('=') {
         token.split_once('=').unwrap().1
@@ -2630,25 +2660,7 @@ fn check_mode(
         // `case WORD in PATTERN)`: the word and patterns are matched as text, not read; `for NAME in WORDS` (and
         // select) only names them, and what the body does with NAME is checked through `expand_vars` (Rust only).
         if !contains(ENV_SAFE_VERBS, &verb) && !matches!(verb.as_str(), "case" | "for" | "select") {
-            let mut written: HashSet<usize> = args
-                .iter()
-                .enumerate()
-                .filter(|(_, a)| contains(WRITE_REDIRECTS, a))
-                .map(|(i, _)| i + 1)
-                .collect();
-            if let Some(f) = jq_filter_index(&verb, args) {
-                written.insert(f);
-            }
-            // Search patterns (`rg 'process\.env' src`) aren't files (Rust only).
-            written.extend(search_pattern_indices(&verb, args));
-            // The first pass reads a case arm's end (`;;`) as a word: what follows it, up to the `)`, is the next
-            // arm's pattern (Rust only).
-            if let Some(end) = args
-                .iter()
-                .position(|a| matches!(a.as_str(), ";;" | ";&" | ";;&"))
-            {
-                written.extend(end..args.len());
-            }
+            let written = not_read_indices(&verb, args);
             let mut secret: Vec<String> = Vec::new();
             for (i, a) in args.iter().enumerate() {
                 if written.contains(&i) {
@@ -2680,6 +2692,13 @@ fn check_mode(
                 )));
             }
         }
+    }
+    // Rust only: key and credential files, and commands that print an auth token (`key_files`).
+    if let Some(r) = key_files::key_file_reason(&segs_seps, cwd, &cds, depth)? {
+        return Ok(Some(r));
+    }
+    if let Some(r) = key_files::token_print(&segs_seps) {
+        return Ok(Some(r));
     }
     // Rust only: environment dumps block; downloaded scripts, secret-looking prints and git commands that would lose
     // work ask, unless another rule blocks.
@@ -2867,6 +2886,10 @@ pub fn rule_of(reason: &str) -> &'static str {
         "rg-hidden"
     } else if r.starts_with("reading a secrets file") {
         "secret-file"
+    } else if r.starts_with(key_files::KEY_REASON) {
+        "key-file"
+    } else if r.starts_with(key_files::TOKEN_REASON) {
+        "token-print"
     } else if r.starts_with("rust-anything ") {
         "rust-anything"
     } else if r.starts_with("zsh reads ") {

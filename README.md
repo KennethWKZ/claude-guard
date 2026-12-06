@@ -23,8 +23,8 @@ Claude Code's sandbox and permission rules, not instead of them. See [What it do
 
 | Subcommand | Hook | What it does | On an internal error |
 | --- | --- | --- | --- |
-| `claude-guard bash` | PreToolUse `Bash` | Blocks `rm -rf` and deleting `find`s outside temp (relative paths such as `.`, `*` and `src` included; rebuildable folders such as `node_modules` and `dist` allowed), reading `.env` files, recursive `grep`, `rg --hidden`, `git push --force`, `sudo`, `pip install`, rust-anything's code-running subcommands, zsh modifiers on unbraced names (`$h:refs`), `--mirror` and `+ref` pushes, environment dumps (`env`, `printenv`), commands that wipe a disk or volume (`mkfs`, `diskutil erase*`, `dd of=/dev/…`, `zpool destroy`) and fork bombs. Asks for approval for git discards and cleans that would lose work (it checks `git status` first), `stash clear`, `reflog expire`/`gc --prune` to now, `curl … \| sh`, and printing a secret-looking variable | blocks (fail closed), logged |
-| `claude-guard read` | PreToolUse `Read` | Refuses key and certificate files, tools' credential files, and files that start a private key | blocks (fail closed) |
+| `claude-guard bash` | PreToolUse `Bash` | Blocks `rm -rf` and deleting `find`s outside temp (relative paths such as `.`, `*` and `src` included; rebuildable folders such as `node_modules` and `dist` allowed), reading `.env` files, recursive `grep`, `rg --hidden`, `git push --force`, `sudo`, `pip install`, rust-anything's code-running subcommands, zsh modifiers on unbraced names (`$h:refs`), `--mirror` and `+ref` pushes, environment dumps (`env`, `printenv`), commands that wipe a disk or volume (`mkfs`, `diskutil erase*`, `dd of=/dev/…`, `zpool destroy`), fork bombs, reading private keys and credential files (`~/.ssh/id_rsa`, `*.pem`, `~/.aws/credentials`, `~/.kube/config`; `ssh -i`, `ssh-add`, `ls` and public keys stay allowed), and printing auth tokens (`gh auth token`, `gcloud auth print-access-token`, `security find-generic-password -w`). Asks for approval for git discards and cleans that would lose work (it checks `git status` first), `stash clear`, `reflog expire`/`gc --prune` to now, `curl … \| sh`, and printing a secret-looking variable | blocks (fail closed), logged |
+| `claude-guard read` | PreToolUse `Read` | Refuses key and certificate files, tools' credential files (including `~/.aws/credentials`, gcloud's and Azure's), and files that start a private key | blocks (fail closed) |
 | `claude-guard prompt` | UserPromptSubmit | Blocks prompts holding secrets or Malaysian IC numbers; warns on names from your list | allows with a warning (fail open) |
 | `claude-guard web pre` / `post` | PreToolUse / PostToolUse on fetch tools | `pre` denies canary, callback and cloud-metadata URLs and URLs carrying data; `post` flags hidden instructions in what came back | allows with a warning (fail open) |
 | `claude-guard husky` | PostToolUse `Bash\|EnterWorktree`, SessionStart | Copies husky's `.husky/_` (and GraphMind's git hooks) into new git worktrees | nothing more copied, logged; never blocks |
@@ -172,6 +172,22 @@ Logs go to `~/.local/state/claude-guard/` (owner-only files; `husky.log` and `ba
    bash scripts, `cat <<'EOF' | bash`), interpreter code and `ssh host '…'` aren't scanned, since `$h:r` is text
    there. They are only searched for strings handed on to zsh (`bash -c 'zsh -c "…"'`). This rule runs last, after
    the pip rule. A failure here can't change another rule's verdict, and a panic blocks.
+8. Reading a private key or credential file, and printing an auth token (Rust only). Keys: ssh keys (`id_rsa`,
+   `id_ed25519-work`, any other file in a `.ssh` folder except `*.pub`, `known_hosts`, `config` and
+   `authorized_keys`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*_deploy_key` and `private_key_*`
+   anywhere; credential files: the Read guard's list plus `~/.aws/credentials` and gcloud's credential files (a
+   dotfile such as `.npmrc` only in a home folder). Globs and braces count by what they could match (`~/.ssh/*`,
+   `*.pem`), a bare name by the folders the command `cd`s to or names with `-C`; copying or archiving a key folder
+   whole (`tar czf k.tgz ~/.ssh`, `cp -r ~/.aws x`) and `find` running a command on keys count too, and so do string
+   literals in inline or stdin interpreter code (`open("/home/me/.ssh/id_rsa")`). Allowed: `ls`, `stat`, `test`,
+   `chmod`, `cd`, `file` and the other verbs that only name a file; `ssh -i KEY`, `scp -i`, `ssh-add`, `ssh-keygen`;
+   option values a tool uses (`curl --key`, `--cacert`, `kubectl --kubeconfig`, `git -c http.sslKey=`,
+   `GIT_SSH_COMMAND='ssh -i KEY'`); the file a command writes (`openssl genrsa -out server.key`, `cp new-key
+   ~/.ssh/id_ed25519`); public keys and certificates (`*.pub`, `*.crt`, `*.cer`, `*.csr`). Tokens: `gh auth token`,
+   `gh auth status --show-token`, `gcloud auth print-access-token` / `print-identity-token`, `security
+   find-generic-password -w` (and `find-internet-password`), `aws configure get aws_secret_access_key` /
+   `aws_session_token`, `aws configure export-credentials`, `az account get-access-token`, `kubectl config view
+   --raw`. `gh auth status`, `gcloud auth list`, `aws configure list` and `aws sts get-caller-identity` stay allowed.
 
 A newline outside quotes and heredoc bodies ends a command, as `;` does (`cd x⏎sudo ls` is caught; the Python guard
 read a newline as a space), and backslash-newline continues the line. The rules hold inside loops, `if` blocks and

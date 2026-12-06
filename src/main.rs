@@ -36,6 +36,7 @@ mod dns_blocklist;
 mod hookio;
 mod husky;
 mod jqlite;
+mod keyfiles;
 mod logfile;
 mod prompt;
 mod pwd;
