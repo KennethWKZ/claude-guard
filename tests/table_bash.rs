@@ -1,5 +1,5 @@
-//! Table tests for `claude-guard bash`: guard-bash's own cases (tests/fixtures/guard_bash_cases.tsv), the pip
-//! rule from block-pip.sh, and the input edge cases (bad JSON, non-string fields, crashes, shadow mode).
+//! Table tests for `claude-guard bash`: the pip rule from block-pip.sh, and the input edge cases (bad JSON, non-string
+//! fields, crashes, shadow mode). guard-bash's own cases are in tests/fixtures/corpus/own, run by tests/corpus.rs.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -64,39 +64,6 @@ fn tmpdir() -> String {
 }
 
 #[test]
-fn guard_bash_cases() {
-    let table = include_str!("fixtures/guard_bash_cases.tsv");
-    let t = tmpdir();
-    let mut fails = Vec::new();
-    let mut n = 0;
-    for line in table.lines() {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (want, cmd) = line.split_once('\t').unwrap();
-        let cmd = cmd.replace("{TMPDIR}", &t).replace('⏎', "\n");
-        let o = run(&["bash"], &bash_input(&cmd));
-        let got = if o.stdout.trim().is_empty() {
-            "allow"
-        } else {
-            "deny"
-        };
-        assert_eq!(o.code, 0, "exit code for {cmd:?}");
-        if got != want {
-            fails.push(format!("want={want} got={got} :: {cmd}"));
-        }
-        n += 1;
-    }
-    assert!(n > 150, "fixture has {n} cases");
-    assert!(
-        fails.is_empty(),
-        "{} of {n} failed:\n{}",
-        fails.len(),
-        fails.join("\n")
-    );
-}
-
-#[test]
 fn pip_rule() {
     let p = "pip"; // kept apart so this file's text doesn't trip the live pip hook
     let block = [
@@ -150,8 +117,8 @@ fn pip_rule() {
 }
 
 /// rust-anything: only the read-only subcommands run; every other one (and any added later) is blocked, as its
-/// MCP tools are. Rust-only rule, so these cases stay out of guard_bash_cases.tsv (the differential test replays
-/// that file against the Python guard).
+/// MCP tools are. Rust-only rule, so these cases stay out of tests/fixtures/corpus/own/cases.jsonl (the differential
+/// test replays that file against the Python guard).
 #[test]
 fn rust_anything_rule() {
     let block = [
@@ -280,8 +247,8 @@ fn rust_anything_rule() {
 }
 
 /// zsh history modifiers on unbraced names (`$h:refs/heads/main` is `$h` without its extension, then
-/// `efs/heads/main`). Rust-only rule, so these cases stay out of guard_bash_cases.tsv. Each case follows a zsh 5.9
-/// probe (`/bin/zsh -f -c`, plain `zsh -c` and the Claude Code Bash tool agreed); the table is in
+/// `efs/heads/main`). Rust-only rule, so these cases stay out of tests/fixtures/corpus/own/cases.jsonl. Each case
+/// follows a zsh 5.9 probe (`/bin/zsh -f -c`, plain `zsh -c` and the Claude Code Bash tool agreed); the table is in
 /// src/bash/zsh_modifier.rs. `⏎` is a newline.
 #[test]
 fn zsh_modifier_rule() {
@@ -525,7 +492,7 @@ fn zsh_modifier_rule() {
 
 /// Every rule also holds inside `bash -c STRING` (and sh, zsh, dash, ksh; `-lc`, `-ec`, options before `-c`),
 /// nested or not. Rust only: the Python guard read the string as one word, so these cases stay out of
-/// guard_bash_cases.tsv (the differential test lists them as a known difference).
+/// tests/fixtures/corpus/own/cases.jsonl (the differential test lists them as a known difference).
 #[test]
 fn shell_c_strings_every_rule() {
     let p = "pip"; // kept apart so this file's text doesn't trip the live pip hook

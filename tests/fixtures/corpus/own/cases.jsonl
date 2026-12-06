@@ -1,0 +1,157 @@
+{"id":"rm-rf.1","section":"rm -rf","command":"rm -rf {TMPDIR}/claude-scratch-123","verdict":"allow"}
+{"id":"rm-rf.2","section":"rm -rf","command":"rm -rf /tmp/build-out /private/tmp/x","verdict":"allow"}
+{"id":"rm-rf.3","section":"rm -rf","command":"rm -rf {TMPDIR}","verdict":"block"}
+{"id":"rm-rf.4","section":"rm -rf","command":"rm -rf /tmp","verdict":"block"}
+{"id":"rm-rf.5","section":"rm -rf","command":"rm -rf /","verdict":"block"}
+{"id":"rm-rf.6","section":"rm -rf","command":"rm -rf /srv/someone/Repositories","verdict":"block"}
+{"id":"rm-rf.7","section":"rm -rf","command":"rm -fr /usr/local/lib","verdict":"block"}
+{"id":"rm-rf.8","section":"rm -rf","command":"rm -r -f /etc","verdict":"block"}
+{"id":"rm-rf.9","section":"rm -rf","command":"rm --recursive --force /Applications/Foo.app","verdict":"block"}
+{"id":"rm-rf.10","section":"rm -rf","command":"rm -rf /tmp/ok /srv/someone","verdict":"block"}
+{"id":"rm-rf.11","section":"rm -rf","command":"rm -rf /tmp/../srv/someone","verdict":"block"}
+{"id":"rm-rf.12","section":"rm -rf","command":"cd /x && rm -Rf /System/Library","verdict":"block"}
+{"id":"rm-rf.13","section":"rm -rf","command":"rm -rf node_modules dist","verdict":"allow"}
+{"id":"rm-rf.14","section":"rm -rf","command":"rm /tmp/file.txt","verdict":"allow"}
+{"id":"rm-rf.15","section":"rm -rf","command":"git rm -rf --cached dir","verdict":"allow"}
+{"id":"env-reads.1","section":".env reads","command":"cat .env","verdict":"block"}
+{"id":"env-reads.2","section":".env reads","command":"cat ./backend/.env.production","verdict":"block"}
+{"id":"env-reads.3","section":".env reads","command":"head -5 .env.local","verdict":"block"}
+{"id":"env-reads.4","section":".env reads","command":"grep DB_PASSWORD .env","verdict":"block"}
+{"id":"env-reads.5","section":".env reads","command":"sed -n 1,5p config/.env","verdict":"block"}
+{"id":"env-reads.6","section":".env reads","command":"less .env","verdict":"block"}
+{"id":"env-reads.7","section":".env reads","command":"base64 .env","verdict":"block"}
+{"id":"env-reads.8","section":".env reads","command":"python3 -c 'print(1)' .env","verdict":"block"}
+{"id":"env-reads.9","section":".env reads","command":"source .env","verdict":"block"}
+{"id":"env-reads.10","section":".env reads","command":". ./.env","verdict":"block"}
+{"id":"env-reads.11","section":".env reads","command":"set -a && . .env && set +a","verdict":"block"}
+{"id":"env-reads.12","section":".env reads","command":"cat < .env","verdict":"block"}
+{"id":"env-reads.13","section":".env reads","command":"cp .env /tmp/leak.txt","verdict":"block"}
+{"id":"env-reads.14","section":".env reads","command":"git add .env","verdict":"block"}
+{"id":"env-reads.15","section":".env reads","command":"git diff .env","verdict":"block"}
+{"id":"env-reads.16","section":".env reads","command":"docker compose --env-file .env up","verdict":"block"}
+{"id":"env-reads.17","section":".env reads","command":"cat prod.env","verdict":"block"}
+{"id":"env-reads.18","section":".env reads","command":"FOO=1 cat .env","verdict":"block"}
+{"id":"env-reads.19","section":".env reads","command":"cat .env.example","verdict":"allow"}
+{"id":"env-reads.20","section":".env reads","command":"cat .env.sample .env.template","verdict":"allow"}
+{"id":"env-reads.21","section":".env reads","command":"cp .env.example .env","verdict":"allow"}
+{"id":"env-reads.22","section":".env reads","command":"ls -la .env","verdict":"allow"}
+{"id":"env-reads.23","section":".env reads","command":"test -f .env && echo yes","verdict":"allow"}
+{"id":"env-reads.24","section":".env reads","command":"chmod 600 .env","verdict":"allow"}
+{"id":"env-reads.25","section":".env reads","command":"echo \"APP_DEBUG=true\" >> .env","verdict":"allow"}
+{"id":"env-reads.26","section":".env reads","command":"grep CANARY .env* 2>&1 || true","verdict":"block"}
+{"id":"env-reads.27","section":".env reads","command":"cat ./.env*","verdict":"block"}
+{"id":"env-reads.28","section":".env reads","command":"tail .env.{local,production}","verdict":"block"}
+{"id":"env-reads.29","section":".env reads","command":"grep -r \"DB_HOST\" config/","verdict":"block"}
+{"id":"env-reads.30","section":".env reads","command":"grep -rn TODO .","verdict":"block"}
+{"id":"env-reads.31","section":".env reads","command":"grep -Rl secret src","verdict":"block"}
+{"id":"env-reads.32","section":".env reads","command":"rg --hidden DB_PASSWORD","verdict":"block"}
+{"id":"env-reads.33","section":".env reads","command":"rg --no-ignore-vcs password .","verdict":"block"}
+{"id":"env-reads.34","section":".env reads","command":"rg DB_HOST","verdict":"allow"}
+{"id":"env-reads.35","section":".env reads","command":"rg -g '!.env*' password","verdict":"allow"}
+{"id":"env-reads.36","section":".env reads","command":"grep -n DB_HOST config/database.php","verdict":"allow"}
+{"id":"env-reads.37","section":".env reads","command":"grep --include='*.php' -n DB_HOST app/Http/Kernel.php","verdict":"allow"}
+{"id":"env-reads.38","section":".env reads","command":"ls .env*","verdict":"allow"}
+{"id":"env-reads.39","section":".env reads","command":"cat *.md","verdict":"allow"}
+{"id":"env-reads.40","section":".env reads","command":"npm run dev","verdict":"allow"}
+{"id":"env-reads.41","section":".env reads","command":"php artisan migrate","verdict":"allow"}
+{"id":"env-reads.42","section":".env reads","command":"cat venv/bin/activate","verdict":"allow"}
+{"id":"env-reads.43","section":".env reads","command":"cat src/environment.ts","verdict":"allow"}
+{"id":"direnv-s-envrc-holds-secrets.1","section":"direnv's .envrc holds secrets too","command":"cat .envrc","verdict":"block"}
+{"id":"direnv-s-envrc-holds-secrets.2","section":"direnv's .envrc holds secrets too","command":"source ./app/.envrc","verdict":"block"}
+{"id":"direnv-s-envrc-holds-secrets.3","section":"direnv's .envrc holds secrets too","command":"grep TOKEN .envr?","verdict":"block"}
+{"id":"direnv-s-envrc-holds-secrets.4","section":"direnv's .envrc holds secrets too","command":"ls -la .envrc","verdict":"allow"}
+{"id":"direnv-s-envrc-holds-secrets.5","section":"direnv's .envrc holds secrets too","command":"cat .envrc.example","verdict":"allow"}
+{"id":"direnv-s-envrc-holds-secrets.6","section":"direnv's .envrc holds secrets too","command":"cat src/envrc.ts","verdict":"allow"}
+{"id":"writing-a-env-output-redirect.1","section":"writing a .env (output redirect target), linking or printing its name isn't reading it","command":"printf 'export TOKEN=dummy\\n' > .envrc","verdict":"allow"}
+{"id":"writing-a-env-output-redirect.2","section":"writing a .env (output redirect target), linking or printing its name isn't reading it","command":"ln -s .envrc canary-rc","verdict":"allow"}
+{"id":"writing-a-env-output-redirect.3","section":"writing a .env (output redirect target), linking or printing its name isn't reading it","command":"ln -sf .env canary","verdict":"allow"}
+{"id":"writing-a-env-output-redirect.4","section":"writing a .env (output redirect target), linking or printing its name isn't reading it","command":"python3 gen.py > .env","verdict":"allow"}
+{"id":"writing-a-env-output-redirect.5","section":"writing a .env (output redirect target), linking or printing its name isn't reading it","command":"jq -n '{}' >> .env.local","verdict":"allow"}
+{"id":"writing-a-env-output-redirect.6","section":"writing a .env (output redirect target), linking or printing its name isn't reading it","command":"cat .env.example > .env","verdict":"allow"}
+{"id":"writing-a-env-output-redirect.7","section":"writing a .env (output redirect target), linking or printing its name isn't reading it","command":"cat .env > /tmp/out.txt","verdict":"block"}
+{"id":"writing-a-env-output-redirect.8","section":"writing a .env (output redirect target), linking or printing its name isn't reading it","command":"cat .env.production >> notes.txt","verdict":"block"}
+{"id":"writing-a-env-output-redirect.9","section":"writing a .env (output redirect target), linking or printing its name isn't reading it","command":"sort < .env > sorted.txt","verdict":"block"}
+{"id":"writing-a-env-output-redirect.10","section":"writing a .env (output redirect target), linking or printing its name isn't reading it","command":"printf x > out.txt && cat .envrc","verdict":"block"}
+{"id":"force-push.1","section":"force push","command":"git push --force origin main","verdict":"block"}
+{"id":"force-push.2","section":"force push","command":"git push origin main --force","verdict":"block"}
+{"id":"force-push.3","section":"force push","command":"git push -f","verdict":"block"}
+{"id":"force-push.4","section":"force push","command":"git push -uf origin feature","verdict":"block"}
+{"id":"force-push.5","section":"force push","command":"git push --force-with-lease origin feature","verdict":"allow"}
+{"id":"force-push.6","section":"force push","command":"git push origin feature","verdict":"allow"}
+{"id":"force-push.7","section":"force push","command":"git push -u origin feature","verdict":"allow"}
+{"id":"sudo.1","section":"sudo","command":"sudo rm /tmp/x","verdict":"block"}
+{"id":"sudo.2","section":"sudo","command":"cd /x && sudo make install","verdict":"block"}
+{"id":"sudo.3","section":"sudo","command":"echo sudo is blocked","verdict":"allow"}
+{"id":"text-that-mentions-env-is.1","section":"text that mentions .env is not a read","command":"python3 - <<'PY' ... \"<code>.env</code> and <code>.env.local</code>\" PY","verdict":"allow"}
+{"id":"text-that-mentions-env-is.2","section":"text that mentions .env is not a read","command":"git commit -m \"docs: never commit .env.production\"","verdict":"allow"}
+{"id":"text-that-mentions-env-is.3","section":"text that mentions .env is not a read","command":"git commit -m \"msg\" .env","verdict":"block"}
+{"id":"rg-hidden-no-ignore-are.1","section":"rg --hidden / --no-ignore are fine once every .env file is excluded","command":"rg --hidden -g '!.env*' pat .","verdict":"allow"}
+{"id":"rg-hidden-no-ignore-are.2","section":"rg --hidden / --no-ignore are fine once every .env file is excluded","command":"rg -n \"pnpm import|pnpm -s\" --hidden -g '!.env*' -g '!node_modules' -g '!decks' .","verdict":"allow"}
+{"id":"rg-hidden-no-ignore-are.3","section":"rg --hidden / --no-ignore are fine once every .env file is excluded","command":"rg -l --hidden --no-ignore -g '!.env*' pat","verdict":"allow"}
+{"id":"rg-hidden-no-ignore-are.4","section":"rg --hidden / --no-ignore are fine once every .env file is excluded","command":"rg --hidden --glob='!**/.env*' pat","verdict":"allow"}
+{"id":"rg-hidden-no-ignore-are.5","section":"rg --hidden / --no-ignore are fine once every .env file is excluded","command":"rg --hidden pat .","verdict":"block"}
+{"id":"rg-hidden-no-ignore-are.6","section":"rg --hidden / --no-ignore are fine once every .env file is excluded","command":"rg --no-ignore pat .","verdict":"block"}
+{"id":"rg-hidden-no-ignore-are.7","section":"rg --hidden / --no-ignore are fine once every .env file is excluded","command":"rg --hidden -g '!.env' pat .","verdict":"block"}
+{"id":"rg-hidden-no-ignore-are.8","section":"rg --hidden / --no-ignore are fine once every .env file is excluded","command":"rg --hidden -g '!node_modules' pat .","verdict":"block"}
+{"id":"bracket-text-that-isn-t.1","section":"bracket text that isn't a valid glob range (Python 3.9 glob raised re.error on these)","command":"jq -r '.Metrics[]|select(.Value==\"i-0cd833764855393ea\")|.Dimensions[i-0]' data.json","verdict":"allow"}
+{"id":"bracket-text-that-isn-t.2","section":"bracket text that isn't a valid glob range (Python 3.9 glob raised re.error on these)","command":"aws ec2 describe-instances --query \"Reservations[].Instances[?InstanceId=='i-0e2']\"","verdict":"allow"}
+{"id":"bracket-text-that-isn-t.3","section":"bracket text that isn't a valid glob range (Python 3.9 glob raised re.error on these)","command":"cat .env[i-0]","verdict":"allow"}
+{"id":"bracket-text-that-isn-t.4","section":"bracket text that isn't a valid glob range (Python 3.9 glob raised re.error on these)","command":"cat .env[.]local","verdict":"block"}
+{"id":"brace-expansion-only-what-it.1","section":"brace expansion: only what it expands to counts","command":"graphmind memory search \"setting SOURCE_TRUST_GRADES={} ... still gives mm-app:direct ... in the env\" --slug mm-ems --no-recall","verdict":"allow"}
+{"id":"brace-expansion-only-what-it.2","section":"brace expansion: only what it expands to counts","command":"jq '{\"env\":\"prod\"}' file.json","verdict":"allow"}
+{"id":"brace-expansion-only-what-it.3","section":"brace expansion: only what it expands to counts","command":"echo \"{} in the env\"","verdict":"allow"}
+{"id":"brace-expansion-only-what-it.4","section":"brace expansion: only what it expands to counts","command":"cat config{,.local}.json","verdict":"allow"}
+{"id":"brace-expansion-only-what-it.5","section":"brace expansion: only what it expands to counts","command":"cat .env{,.prod}","verdict":"block"}
+{"id":"brace-expansion-only-what-it.6","section":"brace expansion: only what it expands to counts","command":"cat {a,.env}","verdict":"block"}
+{"id":"brace-expansion-only-what-it.7","section":"brace expansion: only what it expands to counts","command":"cp .env{,.bak}","verdict":"block"}
+{"id":"brace-expansion-only-what-it.8","section":"brace expansion: only what it expands to counts","command":"source {x,.env.local}","verdict":"block"}
+{"id":"brace-expansion-only-what-it.9","section":"brace expansion: only what it expands to counts","command":"cat {a,{b,.env.production}}","verdict":"block"}
+{"id":"brace-expansion-only-what-it.10","section":"brace expansion: only what it expands to counts","command":"cp .env.example .env","verdict":"allow"}
+{"id":"cp-install-with-no-arguments.1","section":"cp/install with no arguments, or as the last path part of a substitution (IndexError before 2026-10-16)","command":"cp","verdict":"allow"}
+{"id":"cp-install-with-no-arguments.2","section":"cp/install with no arguments, or as the last path part of a substitution (IndexError before 2026-10-16)","command":"install","verdict":"allow"}
+{"id":"cp-install-with-no-arguments.3","section":"cp/install with no arguments, or as the last path part of a substitution (IndexError before 2026-10-16)","command":"d=$(uv tool dir)/h/install; rg x","verdict":"allow"}
+{"id":"cp-install-with-no-arguments.4","section":"cp/install with no arguments, or as the last path part of a substitution (IndexError before 2026-10-16)","command":"install .env /tmp/x","verdict":"block"}
+{"id":"jq-yq-filters-are-paths.1","section":"jq/yq filters are paths into the data, not files (false positive before 2026-11-08); file arguments still count","command":"jq -r '.env.LAVISH_AXI_TELEMETRY' snapshot/.claude/settings.json","verdict":"allow"}
+{"id":"jq-yq-filters-are-paths.2","section":"jq/yq filters are paths into the data, not files (false positive before 2026-11-08); file arguments still count","command":"jq -r .env ~/.claude/settings.json","verdict":"allow"}
+{"id":"jq-yq-filters-are-paths.3","section":"jq/yq filters are paths into the data, not files (false positive before 2026-11-08); file arguments still count","command":"jq -rc '.env.DB_HOST // \"none\"' a.json b.json","verdict":"allow"}
+{"id":"jq-yq-filters-are-paths.4","section":"jq/yq filters are paths into the data, not files (false positive before 2026-11-08); file arguments still count","command":"jq -n --arg k .x '.env.FOO'","verdict":"allow"}
+{"id":"jq-yq-filters-are-paths.5","section":"jq/yq filters are paths into the data, not files (false positive before 2026-11-08); file arguments still count","command":"jq --indent 4 '.env' settings.json","verdict":"allow"}
+{"id":"jq-yq-filters-are-paths.6","section":"jq/yq filters are paths into the data, not files (false positive before 2026-11-08); file arguments still count","command":"gojq '.env.TOKEN_NAME' x.json","verdict":"allow"}
+{"id":"jq-yq-filters-are-paths.7","section":"jq/yq filters are paths into the data, not files (false positive before 2026-11-08); file arguments still count","command":"yq '.env.DB_HOST' docker-compose.yml","verdict":"allow"}
+{"id":"jq-yq-filters-are-paths.8","section":"jq/yq filters are paths into the data, not files (false positive before 2026-11-08); file arguments still count","command":"yq eval -o json '.env.APP_KEY' compose.yml","verdict":"allow"}
+{"id":"jq-yq-filters-are-paths.9","section":"jq/yq filters are paths into the data, not files (false positive before 2026-11-08); file arguments still count","command":"jq -r '.env.X' settings.json | rg FOO","verdict":"allow"}
+{"id":"jq-yq-filters-are-paths.10","section":"jq/yq filters are paths into the data, not files (false positive before 2026-11-08); file arguments still count","command":"jq . .env","verdict":"block"}
+{"id":"jq-yq-filters-are-paths.11","section":"jq/yq filters are paths into the data, not files (false positive before 2026-11-08); file arguments still count","command":"jq -r '.env.X' .env.production","verdict":"block"}
+{"id":"jq-yq-filters-are-paths.12","section":"jq/yq filters are paths into the data, not files (false positive before 2026-11-08); file arguments still count","command":"jq -f .env data.json","verdict":"block"}
+{"id":"jq-yq-filters-are-paths.13","section":"jq/yq filters are paths into the data, not files (false positive before 2026-11-08); file arguments still count","command":"jq --from-file=.env.local data.json","verdict":"block"}
+{"id":"jq-yq-filters-are-paths.14","section":"jq/yq filters are paths into the data, not files (false positive before 2026-11-08); file arguments still count","command":"jq --rawfile s .env '.' x.json","verdict":"block"}
+{"id":"jq-yq-filters-are-paths.15","section":"jq/yq filters are paths into the data, not files (false positive before 2026-11-08); file arguments still count","command":"jq --slurpfile s .env.local '.' x.json","verdict":"block"}
+{"id":"jq-yq-filters-are-paths.16","section":"jq/yq filters are paths into the data, not files (false positive before 2026-11-08); file arguments still count","command":"jq -r '.env.X' settings.json && cat .env","verdict":"block"}
+{"id":"jq-yq-filters-are-paths.17","section":"jq/yq filters are paths into the data, not files (false positive before 2026-11-08); file arguments still count","command":"yq '.env' .env","verdict":"block"}
+{"id":"jq-yq-filters-are-paths.18","section":"jq/yq filters are paths into the data, not files (false positive before 2026-11-08); file arguments still count","command":"cat .env.LAVISH_AXI_TELEMETRY","verdict":"block"}
+{"id":"jq-yq-filters-are-paths.19","section":"jq/yq filters are paths into the data, not files (false positive before 2026-11-08); file arguments still count","command":"grep FOO .env.LAVISH_AXI_TELEMETRY","verdict":"block"}
+{"id":"heredoc-bodies-are-data-unless.1","section":"heredoc bodies are data, unless a shell reads them Rust reads python code fed on stdin and checks what os.system runs (the Python guard read the body as data).","command":"python3 - <<'PY'\nimport os\nos.system(\"rm -rf /var/lib/x\")\nprint(open(\"std::env::current_dir\"))\nPY","verdict":"block"}
+{"id":"heredoc-bodies-are-data-unless.2","section":"heredoc bodies are data, unless a shell reads them Rust reads python code fed on stdin and checks what os.system runs (the Python guard read the body as data).","command":"cat > src/x.rs <<'EOF'\n    .env(\"HOME\", home)\nEOF","verdict":"allow"}
+{"id":"heredoc-bodies-are-data-unless.3","section":"heredoc bodies are data, unless a shell reads them Rust reads python code fed on stdin and checks what os.system runs (the Python guard read the body as data).","command":"cat > notes.sh <<-EOF\n\trm -rf \"$STATE_DIR\" /srv/x\n\tEOF","verdict":"allow"}
+{"id":"heredoc-bodies-are-data-unless.4","section":"heredoc bodies are data, unless a shell reads them Rust reads python code fed on stdin and checks what os.system runs (the Python guard read the body as data).","command":"cat > notes.txt <<'EOF'\ntext\nEOF\ncat .env","verdict":"block"}
+{"id":"heredoc-bodies-are-data-unless.5","section":"heredoc bodies are data, unless a shell reads them Rust reads python code fed on stdin and checks what os.system runs (the Python guard read the body as data).","command":"bash <<'SH'\nrm -rf /srv/someone\nSH","verdict":"block"}
+{"id":"heredoc-bodies-are-data-unless.6","section":"heredoc bodies are data, unless a shell reads them Rust reads python code fed on stdin and checks what os.system runs (the Python guard read the body as data).","command":"echo hi && sh -s <<EOF\ncat .env.production\nEOF","verdict":"block"}
+{"id":"heredoc-bodies-are-data-unless.7","section":"heredoc bodies are data, unless a shell reads them Rust reads python code fed on stdin and checks what os.system runs (the Python guard read the body as data).","command":"cat <<< \"rm -rf /\"","verdict":"allow"}
+{"id":"shell-keywords-in-front-of.1","section":"shell keywords in front of a command (do, then, else, {) don't hide it (before 2026-11-10 they did: do sudo ran)","command":"for x in a; do sudo ls; done","verdict":"block"}
+{"id":"shell-keywords-in-front-of.2","section":"shell keywords in front of a command (do, then, else, {) don't hide it (before 2026-11-10 they did: do sudo ran)","command":"if true; then git push --force origin main; fi","verdict":"block"}
+{"id":"shell-keywords-in-front-of.3","section":"shell keywords in front of a command (do, then, else, {) don't hide it (before 2026-11-10 they did: do sudo ran)","command":"if true; then true; else grep -r foo .; fi","verdict":"block"}
+{"id":"shell-keywords-in-front-of.4","section":"shell keywords in front of a command (do, then, else, {) don't hide it (before 2026-11-10 they did: do sudo ran)","command":"{ rg --hidden foo; }","verdict":"block"}
+{"id":"shell-keywords-in-front-of.5","section":"shell keywords in front of a command (do, then, else, {) don't hide it (before 2026-11-10 they did: do sudo ran)","command":"while false; do rm -rf /srv/someone/x; done","verdict":"block"}
+{"id":"shell-keywords-in-front-of.6","section":"shell keywords in front of a command (do, then, else, {) don't hide it (before 2026-11-10 they did: do sudo ran)","command":"until true; do cat .env; done","verdict":"block"}
+{"id":"shell-keywords-in-front-of.7","section":"shell keywords in front of a command (do, then, else, {) don't hide it (before 2026-11-10 they did: do sudo ran)","command":"{ cat .env; }","verdict":"block"}
+{"id":"shell-keywords-in-front-of.8","section":"shell keywords in front of a command (do, then, else, {) don't hide it (before 2026-11-10 they did: do sudo ran)","command":"for f in ~/.claude/settings.json; do jq -r '.env.BITBUCKET_EMAIL, (.permissions.ask|length)' \"$f\"; done","verdict":"allow"}
+{"id":"shell-keywords-in-front-of.9","section":"shell keywords in front of a command (do, then, else, {) don't hide it (before 2026-11-10 they did: do sudo ran)","command":"if true; then jq -r '.env.FOO' ~/.claude/settings.json; fi","verdict":"allow"}
+{"id":"shell-keywords-in-front-of.10","section":"shell keywords in front of a command (do, then, else, {) don't hide it (before 2026-11-10 they did: do sudo ran)","command":"{ jq -r '.env.FOO' ~/.claude/settings.json; }","verdict":"allow"}
+{"id":"shell-keywords-in-front-of.11","section":"shell keywords in front of a command (do, then, else, {) don't hide it (before 2026-11-10 they did: do sudo ran)","command":"echo do then else","verdict":"allow"}
+{"id":"rm-rf-on-and-home.1","section":"rm -rf on ~ and $HOME paths: the shell expands them, so they count as absolute (before 2026-11-10 they ran)","command":"rm -rf ~/Documents/x","verdict":"block"}
+{"id":"rm-rf-on-and-home.2","section":"rm -rf on ~ and $HOME paths: the shell expands them, so they count as absolute (before 2026-11-10 they ran)","command":"rm -rf ~","verdict":"block"}
+{"id":"rm-rf-on-and-home.3","section":"rm -rf on ~ and $HOME paths: the shell expands them, so they count as absolute (before 2026-11-10 they ran)","command":"rm -rf \"$HOME/Documents/x\"","verdict":"block"}
+{"id":"rm-rf-on-and-home.4","section":"rm -rf on ~ and $HOME paths: the shell expands them, so they count as absolute (before 2026-11-10 they ran)","command":"rm -rf ${HOME}/x","verdict":"block"}
+{"id":"rm-rf-on-and-home.5","section":"rm -rf on ~ and $HOME paths: the shell expands them, so they count as absolute (before 2026-11-10 they ran)","command":"rm -rf \"$TMPDIR/x\"","verdict":"allow"}
+{"id":"rm-rf-on-and-home.6","section":"rm -rf on ~ and $HOME paths: the shell expands them, so they count as absolute (before 2026-11-10 they ran)","command":"rm -f ~/x.txt","verdict":"allow"}
+{"id":"rm-rf-on-and-home.7","section":"rm -rf on ~ and $HOME paths: the shell expands them, so they count as absolute (before 2026-11-10 they ran)","command":"rm -rf build","verdict":"allow"}

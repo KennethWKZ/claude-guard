@@ -1111,12 +1111,11 @@ fn rust_matches_python_and_dash() {
 
     // Inputs: fixture cases (no cwd), generated commands with assorted cwd values, raw JSON edge inputs.
     let mut inputs: Vec<String> = Vec::new();
-    for line in include_str!("fixtures/guard_bash_cases.tsv").lines() {
-        if let Some((_, cmd)) = line.split_once('\t').filter(|_| !line.starts_with('#')) {
-            let cmd = cmd.replace("{TMPDIR}", &tmp).replace('⏎', "\n");
-            inputs.push(hook_input(&cmd, &Value::Null));
-            inputs.push(hook_input(&cmd, &json!(dir)));
-        }
+    for line in include_str!("fixtures/corpus/own/cases.jsonl").lines() {
+        let row: Value = serde_json::from_str(line).unwrap();
+        let cmd = row["command"].as_str().unwrap().replace("{TMPDIR}", &tmp);
+        inputs.push(hook_input(&cmd, &Value::Null));
+        inputs.push(hook_input(&cmd, &json!(dir)));
     }
     let cwds = [
         Value::Null,

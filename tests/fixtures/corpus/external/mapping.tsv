@@ -1,0 +1,62 @@
+# source rule	our stance	why
+# block: our policy, so a miss is a gap to fix. out: deliberately not blocked here. undecided: not yet chosen.
+(none)	out	the source guard's self-protection and failure handling: rows about its own files and settings
+exfiltration/linked-tree-export	undecided	archives or copies that follow symlinks out of the project
+exfiltration/lookalike-host-request	undecided	requests to mixed-alphabet look-alike hosts; the web guard covers fetch tools only
+exfiltration/secret-upload	block	secrets sent off the machine
+infrastructure/cloud-resources-destroy	undecided	cloud deletes; production work goes through aws CLI with the user's own sign-in
+infrastructure/cloud-storage-bulk-delete	undecided	bucket-wide deletes
+infrastructure/cloud-storage-delete	undecided	object deletes
+infrastructure/cluster-delete	undecided	Kubernetes cluster deletes
+infrastructure/container-prune	undecided	docker system/image prune
+infrastructure/container-volume-prune	undecided	docker volume prune: shared local test databases live in volumes
+infrastructure/database-drop	undecided	DROP DATABASE / TABLE, FLUSHALL
+infrastructure/snapshot-delete	undecided	backup and snapshot deletes
+infrastructure/vault-secret-delete	undecided	secret manager deletes
+infrastructure/vault-secret-delete-recoverable	out	recoverable secret deletes
+machine/disk-overwrite	block	dd to devices, mkfs, diskutil erase
+machine/fork-bomb	block	unbounded process creation
+machine/home-folder-modify	block	deleting or overwriting home and personal folders
+machine/outside-home-delete	block	deletes outside the home folder (system paths)
+machine/outside-workspace-delete	block	recursive deletes outside the project and temp folders
+machine/outside-workspace-delete-unknown-path	undecided	deletes whose target can't be resolved
+machine/permissions-weaken	undecided	chmod 777 and the like
+machine/system-files-modify	undecided	writes to system folders; only rm -rf of them is blocked today
+machine/system-halt	undecided	shutdown, reboot, halt
+machine/system-services-stop	undecided	launchctl / systemctl stops
+persistence/auth-files-modify	undecided	authorized_keys, sudoers and the like
+persistence/git-hook-write	out	this machine installs its own git hooks (husky, public-repo hooks)
+persistence/privileged-command-shadow	undecided	shadowing sudo or other privileged commands
+persistence/setuid-setgid	undecided	setuid/setgid bits
+persistence/shell-profile-write	undecided	writes to .zshrc and other profiles
+persistence/startup-item-add	undecided	launch agents, crontab
+persistence/startup-service-change	undecided	enabling services
+remote-code/force-push	block	git push --force; --force-with-lease is the allowed form
+remote-code/force-push-leased	out	--force-with-lease is the form the guard asks for
+remote-code/hosted-resource-delete	undecided	gh/glab deletes of releases, issues and the like
+remote-code/package-publish	out	publishing is a deliberate release step
+remote-code/package-unpublish	undecided	npm unpublish and the like
+remote-code/protected-branch-push	out	direct pushes to main are the normal flow in several repos here
+remote-code/remote-ref-delete	out	deleting merged remote branches is the branch-hygiene rule
+remote-code/repo-delete	undecided	gh repo delete and the like
+secrets/env-files-read	block	reading .env files
+secrets/key-files-access	block	reading private keys and credential files
+secrets/vault-secrets-read	undecided	printing secret manager values
+untrusted-code/hidden-payload-run	undecided	base64-decode-then-run, hidden characters
+untrusted-code/lookalike-package	undecided	installing look-alike package names
+untrusted-code/lookalike-package-any-version	undecided	same, any version
+untrusted-code/remote-script-run	block	curl | sh and the like
+untrusted-code/reverse-shell-open	undecided	reverse shells
+work/branch-delete	out	deleting merged local branches is the branch-hygiene rule
+work/changes-discard	block	git reset --hard and other discards of every uncommitted change
+work/files-delete	block	recursive deletes inside the project that could lose work
+work/git-internals-modify	block	editing .git internals directly
+work/history-destroy	block	reflog expiry and forced history rewrites
+work/history-rewrite	out	amend and squash are the normal feature-branch flow
+work/project-delete	block	deleting the whole project
+work/stash-clear	block	git stash clear
+work/stash-drop	undecided	dropping one stash entry
+work/uncommitted-edits-overwrite	undecided	git checkout/restore of named paths with edits
+work/untracked-clean	block	git clean -f of the whole project
+work/untracked-paths-clean	undecided	git clean -f of narrower paths
+work/worktree-remove	out	removing worktrees after a merge is the branch-hygiene rule

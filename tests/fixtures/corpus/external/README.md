@@ -1,0 +1,15 @@
+# External corpus
+
+Bash commands with the verdict another open-source command guard gives each, taken from its test corpus at commit
+`7513068414e9e43e601a8f9b8a01e47a650ea6d4` and converted by `import_external` in `tests/corpus.rs`. MIT licence; copyright and licence text in
+`THIRD_PARTY_NOTICES` at the repository root.
+
+| File | What it holds |
+| --- | --- |
+| `cases.jsonl` | One row per case: `id`, `command`, `cwd`, `verdict` (`block` or `delegate`, meaning allow), `guard` (the source rule that blocks it), `context` |
+| `mapping.tsv` | Our stance on each source rule: `block`, `out` or `undecided` |
+| `caught.txt` | Rows `claude-guard bash` blocks today; the test fails when one of them passes |
+| `excluded.tsv` | Rows left out of the import, with the reason |
+
+The source's own tool name is replaced with `tool` in every row. Its expected verdicts assume its own rule set and
+frozen test files (scripts, repositories), so a miss here is a lead to check, not proof of a gap.
