@@ -2,8 +2,8 @@
 //! tests/fixtures/corpus/, each row `{id, command, verdict, cwd?}` (`{TMPDIR}` in a command is $TMPDIR without its
 //! trailing slash; no `cwd` sends none).
 //!
-//! `own/` holds our own cases (`verdict` `block` or `allow`, `section` naming what they test). Every row must get its
-//! verdict, both ways.
+//! `own/` holds our own cases (`verdict` `block`, `ask` or `allow`, `section` naming what they test). Every row must
+//! get exactly its verdict.
 //!
 //! `external/` holds about 14,000 rows from another open-source command guard (MIT; licence in THIRD_PARTY_NOTICES),
 //! each with that guard's verdict: block, with the rule that blocks it, or allow. A second opinion written by someone
@@ -46,6 +46,8 @@ struct Case {
     command: String,
     cwd: Option<String>,
     block: bool,
+    /// The row's verdict as written (`block`, `ask`, `allow`; `delegate` in the external rows).
+    verdict: String,
     guard: String,
 }
 
@@ -62,6 +64,7 @@ fn cases(source: &str) -> Vec<Case> {
                 command: s("command").replace("{TMPDIR}", &tmp),
                 cwd: v["cwd"].as_str().map(str::to_string),
                 block: s("verdict") == "block",
+                verdict: s("verdict"),
                 guard: s("guard"),
             }
         })
@@ -127,7 +130,26 @@ fn judge(case: &Case, log: &str) -> Option<String> {
         .unwrap_or("unreadable verdict");
     let why = why.strip_prefix("guard-bash: ").unwrap_or(why);
     let end = why.find(['(', '.', ':']).unwrap_or(why.len());
-    Some(why[..end].trim().to_string())
+    let rule = why[..end].trim();
+    // An approval request counts as caught: the command waits for the user.
+    Some(
+        match v["hookSpecificOutput"]["permissionDecision"].as_str() {
+            Some("ask") => format!("{ASK}{rule}"),
+            _ => rule.to_string(),
+        },
+    )
+}
+
+/// Prefix of `judge`'s rule for an approval request.
+const ASK: &str = "ask · ";
+
+/// `block`, `ask` or `allow`, from `judge`'s result.
+fn kind(v: &Option<String>) -> &'static str {
+    match v {
+        None => "allow",
+        Some(r) if r.starts_with(ASK) => "ask",
+        Some(_) => "block",
+    }
 }
 
 fn run_all(cases: &[Case]) -> Vec<Option<String>> {
@@ -182,9 +204,9 @@ fn own() {
     let fails: Vec<String> = cases
         .iter()
         .zip(&verdicts)
-        .filter(|(c, v)| c.block != v.is_some())
+        .filter(|(c, v)| c.verdict != kind(v))
         .map(|(c, v)| {
-            let want = if c.block { "block" } else { "allow" };
+            let want = &c.verdict;
             let got = v.as_deref().unwrap_or("allow");
             format!(
                 "{} want={want} got={got} :: {}",
@@ -247,10 +269,15 @@ fn external() {
     ranked.sort_by(|a, b| b.3.len().cmp(&a.3.len()).then(a.0.cmp(b.0)));
     let blocks = cases.iter().filter(|c| c.block).count();
     let mut report = format!(
-        "# Corpus (external) through claude-guard bash\n\n{} rows: {} the source blocks, {} caught by us; {} the source allows, {} blocked by us.\n\n",
+        "# Corpus (external) through claude-guard bash\n\n{} rows: {} the source blocks, {} caught by us ({} by asking); {} the source allows, {} blocked by us.\n\n",
         cases.len(),
         blocks,
         caught_now.len(),
+        cases
+            .iter()
+            .zip(&verdicts)
+            .filter(|(c, v)| c.block && kind(v) == "ask")
+            .count(),
         cases.len() - blocks,
         extra.values().map(Vec::len).sum::<usize>(),
     );

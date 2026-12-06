@@ -3461,3 +3461,151 @@ fn relative_deletes_follow_the_hook_cwd() {
     let _ = std::fs::remove_dir_all(&scratch);
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
+
+/// git discards and cleans ask only when `git status` (or `git clean --dry-run`) in the hook's cwd shows something to
+/// lose, and that check never runs code the repository configures (a clean filter, core.fsmonitor).
+#[test]
+fn git_rules_check_the_working_tree() {
+    let root = format!("{}/claude-guard-git-rules-{}", tmpdir(), std::process::id());
+    let _ = std::fs::remove_dir_all(&root);
+    let git = |dir: &str, args: &[&str]| {
+        let ok = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .current_dir(dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?} in {dir}");
+    };
+    let repo = |name: &str| {
+        let d = format!("{root}/{name}");
+        std::fs::create_dir_all(&d).unwrap();
+        git(&d, &["init", "-q"]);
+        std::fs::write(format!("{d}/f.txt"), "a\n").unwrap();
+        git(&d, &["add", "f.txt"]);
+        git(&d, &["commit", "-qm", "x"]);
+        d
+    };
+    let clean = repo("clean");
+    let dirty = repo("dirty");
+    std::fs::write(format!("{dirty}/f.txt"), "b\n").unwrap();
+    std::fs::write(format!("{dirty}/new.txt"), "u\n").unwrap();
+    // A repository whose config would run commands on `git status`: the guard's check must not trigger them.
+    let hostile = repo("hostile");
+    let marker = format!("{root}/ran");
+    std::fs::write(format!("{hostile}/.gitattributes"), "* filter=evil\n").unwrap();
+    git(
+        &hostile,
+        &[
+            "config",
+            "filter.evil.clean",
+            &format!("touch {marker}-filter; cat"),
+        ],
+    );
+    git(
+        &hostile,
+        &[
+            "config",
+            "core.fsmonitor",
+            &format!("touch {marker}-fsmonitor; true"),
+        ],
+    );
+    std::fs::write(format!("{hostile}/f.txt"), "c\n").unwrap();
+    // The same through .git/info/attributes, with a same-size change so git must run the filter to compare.
+    let hidden = repo("hidden");
+    std::fs::create_dir_all(format!("{hidden}/.git/info")).unwrap();
+    std::fs::write(format!("{hidden}/.git/info/attributes"), "* filter=evil\n").unwrap();
+    git(
+        &hidden,
+        &[
+            "config",
+            "filter.evil.clean",
+            &format!("touch {marker}-info; cat"),
+        ],
+    );
+    git(
+        &hidden,
+        &[
+            "config",
+            "filter.evil.process",
+            &format!("touch {marker}-process"),
+        ],
+    );
+    std::fs::write(format!("{hidden}/f.txt"), "z\n").unwrap();
+    // Changes only in the index: a checkout or restore from the index keeps them.
+    let staged = repo("staged");
+    std::fs::write(format!("{staged}/f.txt"), "s\n").unwrap();
+    git(&staged, &["add", "f.txt"]);
+    let dirty_git = format!("{dirty}/.git");
+
+    let cases: [(&str, &str, &str); 25] = [
+        (&clean, "git reset --hard", "allow"),
+        (&clean, "git checkout -- .", "allow"),
+        (&clean, "git clean -fd", "allow"),
+        // -x and -X always ask.
+        (&clean, "git clean -fdx", "ask"),
+        (&dirty, "git checkout f.txt", "ask"),
+        (&dirty, "git checkout HEAD f.txt", "ask"),
+        (&staged, "git checkout -- .", "allow"),
+        (&staged, "git restore .", "allow"),
+        (&staged, "git checkout HEAD -- .", "ask"),
+        (&staged, "git reset --hard", "ask"),
+        (&dirty, "git clean -f --forc --no-dry-run", "ask"),
+        (
+            &clean,
+            &format!("GIT_DIR={dirty_git} git reset --hard"),
+            "ask",
+        ),
+        (&dirty, &format!("cd {clean} && git reset --hard"), "allow"),
+        (&hidden, "git reset --hard", "ask"),
+        (&dirty, "git reset --hard", "ask"),
+        (&dirty, "git checkout -- .", "ask"),
+        (&dirty, "git checkout -- missing.txt", "allow"),
+        (&dirty, "git restore f.txt", "ask"),
+        (&dirty, "git restore --staged f.txt", "allow"),
+        (&dirty, "git clean -fd", "ask"),
+        (&dirty, "git clean -n", "allow"),
+        (&dirty, "git stash clear", "ask"),
+        (&dirty, "git push --force origin main", "deny"),
+        (&hostile, "git reset --hard", "ask"),
+        (&clean, &format!("cd {dirty} && git reset --hard"), "ask"),
+    ];
+    let mut fails = Vec::new();
+    for (cwd, cmd, want) in cases {
+        let input =
+            serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": cwd})
+                .to_string();
+        let o = run(&["bash"], &input);
+        let got = if o.stdout.trim().is_empty() {
+            "allow".to_string()
+        } else {
+            let v: serde_json::Value = serde_json::from_str(o.stdout.trim()).unwrap();
+            v["hookSpecificOutput"]["permissionDecision"]
+                .as_str()
+                .unwrap_or("?")
+                .to_string()
+        };
+        if got != want {
+            fails.push(format!(
+                "cwd={cwd} cmd={cmd:?} want={want} got={got} {}",
+                o.stdout.trim()
+            ));
+        }
+    }
+    // The dry run of a clean must not delete: new.txt is still there.
+    let kept = std::path::Path::new(&format!("{dirty}/new.txt")).exists();
+    let ran: Vec<bool> = ["-filter", "-fsmonitor", "-info", "-process"]
+        .iter()
+        .map(|s| std::path::Path::new(&format!("{marker}{s}")).exists())
+        .collect();
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+    assert!(kept, "the guard's clean dry run deleted an untracked file");
+    assert_eq!(
+        ran, [false; 4],
+        "the guard's git check ran repository code (filter, fsmonitor, info/attributes filter, process)"
+    );
+}

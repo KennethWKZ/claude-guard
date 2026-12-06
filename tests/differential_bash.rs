@@ -1385,6 +1385,7 @@ const KNOWN_KINDS: &[&str] = &[
     "printed-path",
     "for-word-list",
     "delete-safer-way",
+    "git-fetch-env-rules",
 ];
 
 /// A `$(...)` or backticks with more of the same simple command after it: its closing `)` or backtick (glued to
@@ -1408,6 +1409,25 @@ fn known_difference(
     if reference.stdout.contains("guard-bash crashed") && rust.stdout.contains("guard-bash crashed")
     {
         return Some("both-crashed");
+    }
+    // git discards, force and mirror pushes, downloaded scripts and environment prints: rules the Python guard
+    // never had, where it allowed the command.
+    if reference.stdout.trim().is_empty()
+        && [
+            "uncommitted changes would be lost",
+            "untracked files would be deleted",
+            "git stash clear deletes",
+            "lost commits would become unrecoverable",
+            "git push --mirror",
+            "git push --force is blocked",
+            "runs a script it downloads",
+            "prints every environment variable",
+            "prints a secret-looking variable",
+        ]
+        .iter()
+        .any(|m| rust.stdout.contains(m))
+    {
+        return Some("git-fetch-env-rules");
     }
     // Recursive deletes: Rust also blocks relative targets (`.`, `*`, `src`) and finds that delete, and its reason
     // names the Trash; where both block an rm, they name the same targets.

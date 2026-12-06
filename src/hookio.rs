@@ -272,6 +272,14 @@ pub fn deny_line(reason: &str) -> String {
     )
 }
 
+/// Claude Code's "ask the user" verdict for a PreToolUse hook, in `deny_line`'s format.
+pub fn ask_line(reason: &str) -> String {
+    format!(
+        "{{\"hookSpecificOutput\": {{\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"ask\", \"permissionDecisionReason\": {}}}}}",
+        py_str(reason)
+    )
+}
+
 /// Python's name for a JSON value's type once loaded (`type(x).__name__`).
 pub fn py_type_name(v: &Value) -> &'static str {
     match v {

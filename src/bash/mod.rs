@@ -7,7 +7,7 @@
 //!   2. Commands that name a secrets env file (.env, .env.local, .env.production, prod.env, direnv's .envrc, ...)
 //!      directly or through a glob or brace expansion; recursive grep; rg --hidden/--no-ignore without
 //!      excluding .env files. Templates (.env.example, ...) stay readable; jq/yq filters are not files.
-//!   3. git push with --force or -f.
+//!   3. git push with --force or -f (also a `+` refspec, a prefix of --force, --mirror; Rust only for those).
 //!   4. sudo.
 //!   5. `pip install` (from block-pip.sh): exit 2 with a message on stderr, after the rules above.
 //!   6. rust-anything subcommands other than the read-only ones (analyze, map, doctor, help): the rest build or
@@ -18,6 +18,14 @@
 //!      Only text a zsh parses counts: the command (also in `$(...)`, backticks, double quotes and unquoted heredoc
 //!      bodies) and what zsh runs (`zsh -c`, eval, heredocs and pipes into zsh, `source`, zsh-shebang scripts), never
 //!      what bash, sh, dash or ksh run. Rust only; checked last, after the pip rule (`zsh_modifier`).
+//!   8. Printing every environment variable (`env`, `printenv`, `export -p`, `set`, `print(os.environ)`, ...): Rust
+//!      only (`fetch_env`).
+//!
+//! Asks for approval instead (Claude Code shows a dialog), when no rule above blocks; Rust only:
+//!   - git commands that would lose work: discards and cleans only when `git status` shows something to lose,
+//!     `stash clear`, `reflog expire` and `gc --prune` to now always (`git_rules`);
+//!   - scripts downloaded and run in the same command (`curl … | sh`), and printing a secret-looking variable
+//!     (`fetch_env`).
 //!
 //! Every rule also holds inside strings run as commands, nested or not: `bash -c STRING` (sh, zsh, dash, ksh; `-lc`,
 //! `-ec` too; after env, timeout or xargs options), `eval ARG...`, here-strings fed to a shell, `source` or `.`, and
@@ -55,7 +63,9 @@
 //! script files the command runs (see `scripts`).
 
 mod context;
+mod fetch_env;
 mod filters;
+mod git_rules;
 mod interp;
 mod scripts;
 mod values;
@@ -216,6 +226,8 @@ const MAX_DEPTH: usize = 400;
 const MAX_CHECKS: usize = 20_000;
 
 thread_local! {
+    /// The first approval reason a rule noted in this hook call (`note_ask`): the verdict is "ask" when no rule blocks.
+    static ASK: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -2355,6 +2367,8 @@ fn substitution_spans(chars: &[char]) -> Vec<SubSpan> {
 pub fn check(command: &str, cwd: &Cwd, depth: usize) -> Result<Option<String>, Crash> {
     if depth == 0 {
         CHECKS.with(|c| c.set(0));
+        ASK.with(|a| a.borrow_mut().take());
+        git_rules::reset();
     }
     if let Some(r) = check_mode(command, cwd, depth, false, true)? {
         return Ok(Some(r));
@@ -2389,6 +2403,8 @@ fn check_mode(
     }
     // What interpreter code in this command can read: its variables, the cwd, files it writes.
     let _frame = context::push(command, cwd_str(cwd));
+    // The text with its heredoc bodies, for rules that read code fed to an interpreter (`python3 - <<EOF`).
+    let whole = command;
     let (command, shell_bodies, mut written) = split_heredocs(command, lines);
     context::add_written(&written);
     for body in shell_bodies {
@@ -2503,6 +2519,7 @@ fn check_mode(
             );
         }
     }
+    let segs_seps = segs.clone();
     for (k, (seg, _)) in segs.into_iter().enumerate() {
         let h = seg_homes.get(k).cloned().flatten();
         nested.extend(
@@ -2582,17 +2599,8 @@ fn check_mode(
                 }
             }
         }
-        if verb == "git"
-            && args.iter().any(|a| a == "push")
-            && (args.iter().any(|a| a == "--force" || a == "-f")
-                || args
-                    .iter()
-                    .filter(|a| !a.starts_with("--"))
-                    .any(|a| dash_letters_contain(a, &['f'])))
-        {
-            return Ok(Some(
-                "git push --force is blocked. Use --force-with-lease, or run it yourself.".into(),
-            ));
+        if let Some(r) = git_rules::push_block(&seg) {
+            return Ok(Some(r));
         }
         if ["grep", "egrep", "fgrep"].contains(&verb.as_str())
             && args
@@ -2670,6 +2678,57 @@ fn check_mode(
             }
         }
     }
+    // Rust only: environment dumps block; downloaded scripts, secret-looking prints and git commands that would lose
+    // work ask, unless another rule blocks.
+    if let Some(r) = fetch_env::env_dump(&segs_seps, &raw_segs, whole) {
+        return Ok(Some(r));
+    }
+    for r in [
+        fetch_env::remote_script(&segs_seps, &command),
+        fetch_env::secret_print(&segs_seps),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        note_ask(r);
+    }
+    // git runs in the folder the `cd`s before it lead to: after `cd X && ...` only X; after `cd X; ...` (the cd may
+    // fail) X or the folder before. `GIT_DIR=` and the like name another repository: then it can't be checked.
+    let env_repo = [
+        "GIT_DIR=",
+        "GIT_WORK_TREE=",
+        "GIT_INDEX_FILE=",
+        "GIT_COMMON_DIR=",
+    ]
+    .iter()
+    .any(|v| command.contains(v));
+    let mut here: Vec<String> = cwd_str(cwd).map(str::to_string).into_iter().collect();
+    for (seg, sep) in &segs_seps {
+        if let Some(r) = git_rules::ask(seg, &here, env_repo) {
+            note_ask(r);
+        }
+        if matches!(seg.first().map(String::as_str), Some("cd" | "pushd")) {
+            if let Some(dir) = seg[1..].iter().find(|a| !a.starts_with('-')) {
+                let p = home_path(dir);
+                let to: Vec<String> = here
+                    .iter()
+                    .map(|h| {
+                        if p.starts_with('/') {
+                            p.clone()
+                        } else {
+                            format!("{}/{p}", h.trim_end_matches('/'))
+                        }
+                    })
+                    .collect();
+                if sep == "&&" {
+                    here = to;
+                } else {
+                    here.extend(to);
+                    here.dedup();
+                }
+            }
+        }
+    }
     // A string that doesn't parse is allowed, as the whole command is.
     for (inner, home) in nested {
         // `~` and `$HOME` in it mean the home its simple command set; a rebuilt wrapper line hands it on.
@@ -2738,6 +2797,20 @@ pub enum Verdict {
     Pip,
     /// Allowed with a warning (a command that isn't text).
     Warn(&'static str),
+    /// Claude Code asks the user to approve (JSON on stdout, exit 0). Rust only.
+    Ask {
+        reason: String,
+    },
+}
+
+/// Note an approval reason; the first one noted in a hook call is the one shown.
+fn note_ask(reason: String) {
+    ASK.with(|a| {
+        let mut a = a.borrow_mut();
+        if a.is_none() {
+            *a = Some(reason);
+        }
+    });
 }
 
 impl Verdict {
@@ -2748,7 +2821,7 @@ impl Verdict {
             Verdict::Pip => "pip",
             Verdict::Warn(_) => "warn-not-text",
             Verdict::Deny { crash: true, .. } => "crash",
-            Verdict::Deny { reason, .. } => rule_of(reason),
+            Verdict::Deny { reason, .. } | Verdict::Ask { reason } => rule_of(reason),
         }
     }
 }
@@ -2762,6 +2835,22 @@ pub fn rule_of(reason: &str) -> &'static str {
         "rm-rf"
     } else if r.starts_with("git push --force") {
         "git-force-push"
+    } else if r.starts_with("git push --mirror") {
+        "git-mirror-push"
+    } else if r.starts_with("uncommitted changes would be lost") {
+        "git-discard"
+    } else if r.starts_with("untracked files would be deleted") {
+        "git-clean"
+    } else if r.starts_with("git stash clear") {
+        "git-stash-clear"
+    } else if r.starts_with("lost commits would become unrecoverable") {
+        "git-history"
+    } else if r.starts_with("runs a script it downloads") {
+        "remote-script"
+    } else if r.contains("prints every environment variable") {
+        "env-dump"
+    } else if r.starts_with("prints a secret-looking variable") {
+        "secret-print"
     } else if r.starts_with("recursive grep") {
         "grep-recursive"
     } else if r.starts_with("rg with --hidden") {
@@ -2899,6 +2988,12 @@ pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
             }
         }
     }
+    // No rule blocked: a noted approval reason makes Claude Code ask.
+    if let Some(reason) = ASK.with(|a| a.borrow_mut().take()) {
+        return Verdict::Ask {
+            reason: format!("guard-bash: {reason}"),
+        };
+    }
     Verdict::Allow
 }
 
@@ -2916,6 +3011,10 @@ pub fn emit(v: &Verdict) -> i32 {
         Verdict::Allow => 0,
         Verdict::Deny { reason, .. } => {
             println!("{}", hookio::deny_line(reason));
+            0
+        }
+        Verdict::Ask { reason } => {
+            println!("{}", hookio::ask_line(reason));
             0
         }
         Verdict::Pip => {
