@@ -15,14 +15,19 @@
 //!   (`ssh -i KEY`); an option whose name says the tool uses the file (`--key`, `--cacert`, `--kubeconfig`,
 //!   `-keyout`, `git -c http.sslKey=`, `GIT_SSH_COMMAND='ssh -i KEY'`); files a command writes; public keys and
 //!   certificates (`*.pub`, `*.crt`, `*.cer`, `*.csr`).
-//! - Interpreter code given inline or on stdin that names a key or credential file in a string literal
-//!   (`open("/home/me/.ssh/id_rsa")`, `".aws", "credentials"`) counts as reading it (`code_reads`). Scripts on
+//! - Interpreter code given inline or on stdin that reads a key or credential file named in a string literal
+//!   (`open("/home/me/.ssh/id_rsa")`, `open(os.path.join(h, ".aws", "credentials"))`, a variable holding the path
+//!   passed to a read) counts as reading it (`code_reads`); code that only mentions the path doesn't. Scripts on
 //!   disk are not scanned: project code loads TLS keys without printing them.
 //! - Commands that print an auth token are blocked (`token_print`): `gh auth token` (and `gh auth status
 //!   --show-token`), `gcloud auth print-access-token` / `print-identity-token`, `security find-generic-password -w`,
 //!   `aws configure get aws_secret_access_key`, `aws configure export-credentials`, `aws sts get-session-token` /
 //!   `assume-role`, `az account get-access-token`,
 //!   `kubectl config view --raw`. `gh auth status`, `gcloud auth list` and `aws configure list` stay allowed.
+
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 use super::{Crash, Cwd, expand_braces, home, home_path, not_read_indices, pyfs};
 use crate::keyfiles::{HOME_CREDENTIALS, is_key_file};
@@ -631,13 +636,15 @@ pub(super) fn token_print(segs: &[(Vec<String>, String)]) -> Option<String> {
     })
 }
 
-/// String literals in a piece of interpreter code (`'...'`, `"..."`, `` `...` ``), escapes kept as written.
-fn literals(code: &str) -> Vec<String> {
+/// String literals in a piece of interpreter code (`'...'`, `"..."`, `` `...` ``), escapes kept as written, with the
+/// byte span of their text.
+fn literals(code: &str) -> Vec<(usize, usize, String)> {
     let mut out = Vec::new();
     let mut cur = String::new();
+    let mut start = 0;
     let mut q: Option<char> = None;
     let mut esc = false;
-    for c in code.chars() {
+    for (at, c) in code.char_indices() {
         match q {
             Some(open) => {
                 if esc {
@@ -647,42 +654,164 @@ fn literals(code: &str) -> Vec<String> {
                     esc = true;
                     cur.push(c);
                 } else if c == open {
-                    out.push(std::mem::take(&mut cur));
+                    out.push((start, at, std::mem::take(&mut cur)));
                     q = None;
                 } else {
                     cur.push(c);
                 }
             }
-            None if matches!(c, '\'' | '"' | '`') => q = Some(c),
+            None if matches!(c, '\'' | '"' | '`') => {
+                q = Some(c);
+                start = at + c.len_utf8();
+            }
             None => {}
         }
     }
     out
 }
 
-/// Commands that stand for the key and credential files interpreter code reads (`cat 'PATH'`): each string literal
-/// that names one, and each run of two or three literals joined as path parts (`os.path.join(home, ".aws",
-/// "credentials")`). Checked like the command itself, so the message names the file.
+/// Calls that read, copy, load or delete the file their arguments name, or hand it to another program (`open(`,
+/// `File.read(`, `readFileSync(`, `fs["readFile"](`, `configparser`'s `read(`, `file_get_contents(`, `shutil.copy(`,
+/// `rmSync(`, `subprocess.run(`, `spawn(`, ...).
+static READ_CALL: LazyLock<Regex> = LazyLock::new(|| {
+    // INFALLIBLE: a literal pattern, compiled by the unit tests.
+    Regex::new(
+        r#"\b(?:open|fopen|read|readlines|read_text|read_bytes|readFile|readFileSync|createReadStream|copyFile|copyFileSync|copy|copy2|copyfile|copytree|file_get_contents|readfile|file|load|safe_load|read_csv|upload_file|sendFile|send_file|require|slurp|binread|foreach|rm|rmSync|rmdir|rmtree|unlink|unlinkSync|remove|removedirs|run|Popen|popen|call|check_call|check_output|getoutput|system|spawn|spawnSync|exec|execSync|execFile|execFileSync)['"`]?\]?\s*\("#,
+    )
+    .expect("read call regex")
+});
+/// Perl's `open` without parentheses (`open my $f, '<', 'PATH'`): its arguments run to the end of the statement.
+static OPEN_BARE: LazyLock<Regex> = LazyLock::new(|| {
+    // INFALLIBLE: a literal pattern, compiled by the unit tests.
+    Regex::new(r"\bopen\s+(?:my\s+|our\s+|local\s+)?[$*]?\w+\s*,").expect("bare open regex")
+});
+/// A read method on what comes before it in the statement (`(Path.home()/".aws"/"credentials").read_text()`).
+static READ_METHOD: LazyLock<Regex> = LazyLock::new(|| {
+    // INFALLIBLE: a literal pattern, compiled by the unit tests.
+    Regex::new(r"\.(?:read_text|read_bytes|read|readlines|open|readFileSync)\s*\(")
+        .expect("read method regex")
+});
+
+/// Where each read call's arguments start and end in `code` (the text between its parentheses).
+fn read_call_args(code: &str) -> Vec<(usize, usize)> {
+    let b = code.as_bytes();
+    READ_CALL
+        .find_iter(code)
+        .map(|m| {
+            let (mut depth, mut q, mut esc) = (1usize, 0u8, false);
+            let mut k = m.end();
+            while k < b.len() && depth > 0 {
+                let c = b[k];
+                if q != 0 {
+                    if esc {
+                        esc = false;
+                    } else if c == b'\\' {
+                        esc = true;
+                    } else if c == q {
+                        q = 0;
+                    }
+                } else if matches!(c, b'\'' | b'"' | b'`') {
+                    q = c;
+                } else if c == b'(' {
+                    depth += 1;
+                } else if c == b')' {
+                    depth -= 1;
+                }
+                k += 1;
+            }
+            (m.end(), k.saturating_sub(1))
+        })
+        .chain(OPEN_BARE.find_iter(code).map(|m| {
+            let end = code[m.end()..]
+                .find([';', '}', '\n'])
+                .map_or(code.len(), |i| m.end() + i);
+            (m.end(), end)
+        }))
+        .collect()
+}
+
+/// The statement around byte `at`: from the last newline or `;` before it to the next one after it.
+fn statement(code: &str, at: usize) -> (usize, usize) {
+    let s = code[..at].rfind(['\n', ';']).map_or(0, |i| i + 1);
+    let e = code[at..].find(['\n', ';']).map_or(code.len(), |i| at + i);
+    (s, e)
+}
+
+/// The variable a statement assigns before byte `at` (`p = …`, `const p = …`, `my $p = …`, `p := …`).
+fn assigned_name(code: &str, from: usize, at: usize) -> Option<String> {
+    let text = &code[from..at];
+    let b = text.as_bytes();
+    let eq = (0..b.len()).find(|&i| {
+        b[i] == b'='
+            && b.get(i + 1) != Some(&b'=')
+            && (i == 0 || !matches!(b[i - 1], b'=' | b'!' | b'<' | b'>'))
+    })?;
+    let before = text[..eq].trim_end_matches(':').trim_end();
+    let start = before
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| c.is_alphanumeric() || *c == '_' || *c == '$')
+        .last()
+        .map_or(before.len(), |(i, _)| i);
+    let name = &before[start..];
+    (!name.is_empty() && !name.chars().all(|c| c == '$')).then(|| name.to_string())
+}
+
+fn has_word(text: &str, word: &str) -> bool {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    text.match_indices(word).any(|(i, _)| {
+        text[..i].chars().next_back().is_none_or(|c| !is_word(c))
+            && text[i + word.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !is_word(c))
+    })
+}
+
+/// Commands that stand for the key and credential files interpreter code reads (`cat 'PATH'`): a string literal
+/// that names one, or a run of two or three literals joined as path parts (`os.path.join(home, ".aws",
+/// "credentials")`), counts when it reaches a read: it sits in a read call's arguments, a variable assigned from it
+/// is used by one or has a read method called on it, or a read method follows it in the same statement. A path only
+/// mentioned (printed, written into text, tested with `exists`) doesn't count. Checked like the command itself, so
+/// the message names the file.
 pub(super) fn code_reads(code: &str) -> Vec<String> {
     let lits = literals(code);
+    let calls = read_call_args(code);
+    let in_call = |s: usize, e: usize| calls.iter().any(|&(a, b)| a <= s && e <= b);
+    let read_at = |s: usize, e: usize| {
+        if in_call(s, e) {
+            return true;
+        }
+        let (from, to) = statement(code, s);
+        if READ_METHOD.is_match(&code[e.min(to)..to]) {
+            return true;
+        }
+        assigned_name(code, from, s).is_some_and(|name| {
+            calls.iter().any(|&(a, b)| has_word(&code[a..b], &name))
+                || READ_METHOD
+                    .find_iter(code)
+                    .any(|m| code[..m.start()].trim_end().ends_with(name.as_str()))
+        })
+    };
     let mut paths: Vec<String> = Vec::new();
     for n in 1..=3 {
         for w in lits.windows(n) {
             let p = w
                 .iter()
-                .map(|s| s.trim_matches('/'))
+                .map(|(_, _, s)| s.trim_matches('/'))
                 .collect::<Vec<_>>()
                 .join("/");
-            let p = if n == 1 { w[0].clone() } else { p };
+            let p = if n == 1 { w[0].2.clone() } else { p };
             if p.is_empty() || p.contains("://") || p.chars().count() > 4096 {
                 continue;
             }
-            let path = if w[0].starts_with('/') && n > 1 {
+            let path = if w[0].2.starts_with('/') && n > 1 {
                 format!("/{p}")
             } else {
                 p
             };
-            if !paths.contains(&path) && plain_key_literal(&path) {
+            let (s, e) = (w[0].0, w[n - 1].1);
+            if !paths.contains(&path) && plain_key_literal(&path) && read_at(s, e) {
                 paths.push(path);
             }
         }
@@ -848,10 +977,37 @@ mod tests {
             vec!["cat /u/.ssh/id_rsa".to_string()]
         );
         assert_eq!(
-            code_reads(r#"os.path.join(h, ".aws", "credentials")"#),
+            code_reads(r#"open(os.path.join(h, ".aws", "credentials"))"#),
             vec!["cat .aws/credentials".to_string()]
         );
         assert!(code_reads(r#"print("hello")"#).is_empty());
         assert!(code_reads(r#"open("/u/.ssh/id_rsa.pub")"#).is_empty());
+        // Reads: through a variable, a read method, other languages' read calls.
+        for code in [
+            r#"p = os.path.expanduser("~/.aws/credentials"); print(open(p).read())"#,
+            r#"print((Path.home() / ".aws" / "credentials").read_text())"#,
+            "k = Path(\"/u/.ssh/id_rsa\")\nprint(k.read_text())",
+            r#"console.log(require("fs").readFileSync("/u/.ssh/id_ed25519", "utf8"))"#,
+            r#"puts File.read(File.expand_path("~/.ssh/id_rsa"))"#,
+            r#"c.read(os.path.expanduser("~/.aws/credentials"))"#,
+            r#"shutil.copy("/u/.ssh/id_rsa", "/tmp/k")"#,
+            // Deletes, other programs, bracket calls and Perl's bare open (cases the external corpus caught).
+            r#"function f(p = process.env.HOME + "/.ssh") { require("fs").rmSync(p, {recursive: true}) }"#,
+            r#"subprocess.run(["find", "/u/.ssh/id_rsa", "-print0"], stdout=subprocess.PIPE)"#,
+            r#"const fsx = require("fs"); fsx["readFile"]("source/server.key", cb)"#,
+            r#"do {local $/; open my $f, '<', 'source/server.key'; <$f>}"#,
+        ] {
+            assert!(!code_reads(code).is_empty(), "{code}");
+        }
+        // Mentions: printed, written into text, tested, or a markdown fragment inside a string.
+        for code in [
+            r#"print("~/.aws/credentials")"#,
+            r#"hint = "~/.aws/credentials"; print(hint)"#,
+            r#"print(os.path.exists(os.path.expanduser("~/.aws/credentials")))"#,
+            "s = open(p).read()\ns += '''reading `~/.aws/credentials` is blocked'''\nopen(p, 'w').write(s)",
+            r#"console.log("keys live in", "/u/.ssh/id_rsa")"#,
+        ] {
+            assert!(code_reads(code).is_empty(), "{code}");
+        }
     }
 }
