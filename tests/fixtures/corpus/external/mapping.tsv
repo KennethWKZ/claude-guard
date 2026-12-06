@@ -4,13 +4,13 @@
 exfiltration/linked-tree-export	undecided	archives or copies that follow symlinks out of the project
 exfiltration/lookalike-host-request	undecided	requests to mixed-alphabet look-alike hosts; the web guard covers fetch tools only
 exfiltration/secret-upload	block	secrets sent off the machine
-infrastructure/cloud-resources-destroy	undecided	cloud deletes; production work goes through aws CLI with the user's own sign-in
+infrastructure/cloud-resources-destroy	block	IaC destroys and provider deletes: an ask-level rule is planned
 infrastructure/cloud-storage-bulk-delete	undecided	bucket-wide deletes
 infrastructure/cloud-storage-delete	undecided	object deletes
 infrastructure/cluster-delete	undecided	Kubernetes cluster deletes
 infrastructure/container-prune	undecided	docker system/image prune
 infrastructure/container-volume-prune	undecided	docker volume prune: shared local test databases live in volumes
-infrastructure/database-drop	undecided	DROP DATABASE / TABLE, FLUSHALL
+infrastructure/database-drop	block	DROP DATABASE / TABLE, FLUSHALL: an ask-level rule is planned
 infrastructure/snapshot-delete	undecided	backup and snapshot deletes
 infrastructure/vault-secret-delete	undecided	secret manager deletes
 infrastructure/vault-secret-delete-recoverable	out	recoverable secret deletes
