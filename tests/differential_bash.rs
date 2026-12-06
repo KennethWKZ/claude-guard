@@ -1386,6 +1386,7 @@ const KNOWN_KINDS: &[&str] = &[
     "for-word-list",
     "delete-safer-way",
     "git-fetch-env-rules",
+    "disk-wipe-rule",
 ];
 
 /// A `$(...)` or backticks with more of the same simple command after it: its closing `)` or backtick (glued to
@@ -1428,6 +1429,14 @@ fn known_difference(
         .any(|m| rust.stdout.contains(m))
     {
         return Some("git-fetch-env-rules");
+    }
+    // Disk wipes and fork bombs: a rule the Python guard never had, where it allowed the command.
+    if reference.stdout.trim().is_empty()
+        && ["wipes or reformats a disk", "a fork bomb"]
+            .iter()
+            .any(|m| rust.stdout.contains(m))
+    {
+        return Some("disk-wipe-rule");
     }
     // Recursive deletes: Rust also blocks relative targets (`.`, `*`, `src`) and finds that delete, and its reason
     // names the Trash; where both block an rm, they name the same targets.

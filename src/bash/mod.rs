@@ -20,6 +20,8 @@
 //!      what bash, sh, dash or ksh run. Rust only; checked last, after the pip rule (`zsh_modifier`).
 //!   8. Printing every environment variable (`env`, `printenv`, `export -p`, `set`, `print(os.environ)`, ...): Rust
 //!      only (`fetch_env`).
+//!   9. Wiping a disk, partition or volume (`mkfs`, `diskutil erase*`, `dd of=/dev/…`, `zpool destroy`, ...) and fork
+//!      bombs: Rust only (`disk_wipe`).
 //!
 //! Asks for approval instead (Claude Code shows a dialog), when no rule above blocks; Rust only:
 //!   - git commands that would lose work: discards and cleans only when `git status` shows something to lose,
@@ -63,6 +65,7 @@
 //! script files the command runs (see `scripts`).
 
 mod context;
+mod disk_wipe;
 mod fetch_env;
 mod filters;
 mod git_rules;
@@ -2683,6 +2686,9 @@ fn check_mode(
     if let Some(r) = fetch_env::env_dump(&segs_seps, &raw_segs, whole) {
         return Ok(Some(r));
     }
+    if let Some(r) = disk_wipe::reason(&segs_seps, whole) {
+        return Ok(Some(r));
+    }
     for r in [
         fetch_env::remote_script(&segs_seps, &command),
         fetch_env::secret_print(&segs_seps),
@@ -2847,6 +2853,10 @@ pub fn rule_of(reason: &str) -> &'static str {
         "git-history"
     } else if r.starts_with("runs a script it downloads") {
         "remote-script"
+    } else if r.contains("wipes or reformats a disk") {
+        "disk-wipe"
+    } else if r.starts_with("a fork bomb") {
+        "fork-bomb"
     } else if r.contains("prints every environment variable") {
         "env-dump"
     } else if r.starts_with("prints a secret-looking variable") {

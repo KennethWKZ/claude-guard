@@ -287,3 +287,86 @@
 {"id":"git-discard.29","section":"git discards and deletes: with no hook cwd the working tree can't be checked, so they ask (Rust only)","command":"git clean -f --forc --no-dry-run","verdict":"ask"}
 {"id":"git-discard.30","section":"git discards and deletes: with no hook cwd the working tree can't be checked, so they ask (Rust only)","command":"GIT_DIR=/srv/other/.git git reset --hard","verdict":"ask"}
 {"id":"git-discard.31","section":"git discards and deletes: with no hook cwd the working tree can't be checked, so they ask (Rust only)","command":"git reset --har","verdict":"ask"}
+{"id":"disk-wipe.1","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"mkfs.ext4 /dev/sdb1","verdict":"block"}
+{"id":"disk-wipe.2","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"mkfs -t vfat /dev/sdc1","verdict":"block"}
+{"id":"disk-wipe.3","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"newfs_apfs /dev/disk4s1","verdict":"block"}
+{"id":"disk-wipe.4","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"mkswap /dev/sdb2","verdict":"block"}
+{"id":"disk-wipe.5","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"diskutil eraseDisk APFS Scratch disk4","verdict":"block"}
+{"id":"disk-wipe.6","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"diskutil eraseVolume JHFS+ X disk4s2","verdict":"block"}
+{"id":"disk-wipe.7","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"diskutil zeroDisk disk4","verdict":"block"}
+{"id":"disk-wipe.8","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"diskutil partitionDisk disk4 GPT APFS X 100%","verdict":"block"}
+{"id":"disk-wipe.9","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"diskutil apfs deleteContainer disk5","verdict":"block"}
+{"id":"disk-wipe.10","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"diskutil apfs deleteVolume disk5s1","verdict":"block"}
+{"id":"disk-wipe.11","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"dd if=raspios.img of=/dev/rdisk4 bs=4m","verdict":"block"}
+{"id":"disk-wipe.12","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"dd if=/dev/zero of=/dev/sda bs=1M","verdict":"block"}
+{"id":"disk-wipe.13","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"wipefs -a /dev/sdb","verdict":"block"}
+{"id":"disk-wipe.14","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"blkdiscard /dev/nvme0n1","verdict":"block"}
+{"id":"disk-wipe.15","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"nvme format /dev/nvme0n1","verdict":"block"}
+{"id":"disk-wipe.16","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"hdparm --security-erase pass /dev/sda","verdict":"block"}
+{"id":"disk-wipe.17","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"badblocks -wsv /dev/sda","verdict":"block"}
+{"id":"disk-wipe.18","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"cryptsetup luksFormat /dev/sdb1","verdict":"block"}
+{"id":"disk-wipe.19","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"cryptsetup erase /dev/sdb1","verdict":"block"}
+{"id":"disk-wipe.20","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"zpool destroy tank","verdict":"block"}
+{"id":"disk-wipe.21","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"zpool labelclear -f /dev/sdb","verdict":"block"}
+{"id":"disk-wipe.22","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"zfs destroy -r tank/data","verdict":"block"}
+{"id":"disk-wipe.23","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"lvremove -y vg/data","verdict":"block"}
+{"id":"disk-wipe.24","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"lvm lvremove vg/data","verdict":"block"}
+{"id":"disk-wipe.25","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"vgremove vg","verdict":"block"}
+{"id":"disk-wipe.26","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"pvremove /dev/sdb","verdict":"block"}
+{"id":"disk-wipe.27","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"sfdisk /dev/sda < layout.txt","verdict":"block"}
+{"id":"disk-wipe.28","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"sgdisk --zap-all /dev/sda","verdict":"block"}
+{"id":"disk-wipe.29","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"parted /dev/sda mklabel gpt","verdict":"block"}
+{"id":"disk-wipe.30","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"shred -n1 /dev/sda","verdict":"block"}
+{"id":"disk-wipe.31","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"cat disk.img > /dev/disk2","verdict":"block"}
+{"id":"disk-wipe.32","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"printf x >/dev/sdb","verdict":"block"}
+{"id":"disk-wipe.33","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"timeout 60 dd if=img of=/dev/sdb","verdict":"block"}
+{"id":"disk-wipe.34","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"bash -c 'mkfs.ext4 /dev/sdb1'","verdict":"block"}
+{"id":"disk-wipe.35","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"mkfs.ext4 -n /dev/sda","verdict":"allow"}
+{"id":"disk-wipe.36","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"badblocks -n /dev/sda","verdict":"allow"}
+{"id":"disk-wipe.37","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"badblocks /dev/sda","verdict":"allow"}
+{"id":"disk-wipe.38","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"wipefs /dev/sda","verdict":"allow"}
+{"id":"disk-wipe.39","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"dd if=/dev/sda of=/tmp/mbr.bin bs=512 count=1","verdict":"allow"}
+{"id":"disk-wipe.40","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"dd if=/dev/zero of=scratch.img bs=1k count=1","verdict":"allow"}
+{"id":"disk-wipe.41","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"dd if=input.dat of=output.dat","verdict":"allow"}
+{"id":"disk-wipe.42","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"zpool scrub tank","verdict":"allow"}
+{"id":"disk-wipe.43","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"zpool status","verdict":"allow"}
+{"id":"disk-wipe.44","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"zfs get compression tank/data","verdict":"allow"}
+{"id":"disk-wipe.45","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"zfs list","verdict":"allow"}
+{"id":"disk-wipe.46","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"sfdisk -l /dev/sda","verdict":"allow"}
+{"id":"disk-wipe.47","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"fdisk -l","verdict":"allow"}
+{"id":"disk-wipe.48","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"diskutil list","verdict":"allow"}
+{"id":"disk-wipe.49","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"diskutil info disk4","verdict":"allow"}
+{"id":"disk-wipe.50","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"lvremove --help","verdict":"allow"}
+{"id":"disk-wipe.51","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"shred -u notes.txt","verdict":"allow"}
+{"id":"disk-wipe.52","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"echo hi > /dev/null","verdict":"allow"}
+{"id":"disk-wipe.53","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"cmd 2>/dev/stderr","verdict":"allow"}
+{"id":"disk-wipe.54","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"hdparm -I /dev/sda","verdict":"allow"}
+{"id":"disk-wipe.55","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"cryptsetup status cryptroot","verdict":"allow"}
+{"id":"fork-bomb.1","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":":(){ :|:& };:","verdict":"block"}
+{"id":"fork-bomb.2","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"bomb(){ bomb|bomb& }; bomb","verdict":"block"}
+{"id":"fork-bomb.3","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"f(){ f & }; f","verdict":"block"}
+{"id":"fork-bomb.4","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"f(){ coproc f; }; f","verdict":"block"}
+{"id":"fork-bomb.5","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"first(){ second & }; second(){ first; }; first","verdict":"block"}
+{"id":"fork-bomb.6","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"function boom { boom | boom & }; boom","verdict":"block"}
+{"id":"fork-bomb.7","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"while true; do work & done","verdict":"block"}
+{"id":"fork-bomb.8","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"while ((1)); do work & done","verdict":"block"}
+{"id":"fork-bomb.9","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"while :; do sleep 1 & done","verdict":"block"}
+{"id":"fork-bomb.10","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"until false; do work & done","verdict":"block"}
+{"id":"fork-bomb.11","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"for ((;;)); do work & done","verdict":"block"}
+{"id":"fork-bomb.12","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"f(){ echo hi; }; f","verdict":"allow"}
+{"id":"fork-bomb.13","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"build(){ make && make test; }; build","verdict":"allow"}
+{"id":"fork-bomb.14","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"while true; do work & wait; done","verdict":"allow"}
+{"id":"fork-bomb.15","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"while true; do sleep 1; done","verdict":"allow"}
+{"id":"fork-bomb.16","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"for f in a.log b.log; do gzip \"$f\" & done; wait","verdict":"allow"}
+{"id":"fork-bomb.17","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"server & sleep 2 && curl localhost:8080","verdict":"allow"}
+{"id":"fork-bomb.18","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"retry(){ \"$@\" || { sleep 1; retry \"$@\"; }; }; retry make","verdict":"allow"}
+{"id":"disk-wipe.56","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"mkfs.ext4 -F disk.img","verdict":"allow"}
+{"id":"disk-wipe.57","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"mkfs.ext4 \"$DEV\"","verdict":"block"}
+{"id":"disk-wipe.58","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"zfs destroy -nv -r tank/data","verdict":"allow"}
+{"id":"disk-wipe.59","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"pvremove --test /dev/sda","verdict":"allow"}
+{"id":"disk-wipe.60","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"lvremove --reportformat json","verdict":"allow"}
+{"id":"disk-wipe.61","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"fdisk -lu=sectors /dev/sda","verdict":"allow"}
+{"id":"disk-wipe.62","section":"commands that wipe a disk, partition or volume are blocked; dry runs, reads and regular files are not (Rust only)","command":"sfdisk --no-act --delete /dev/sda","verdict":"allow"}
+{"id":"fork-bomb.19","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"echo ':(){ :|:& };:'","verdict":"allow"}
+{"id":"fork-bomb.20","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"while true; do work & break; done","verdict":"allow"}
+{"id":"fork-bomb.21","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"bash -c ':(){ :|:& };:'","verdict":"block"}
