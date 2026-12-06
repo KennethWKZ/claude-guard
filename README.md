@@ -23,7 +23,7 @@ Claude Code's sandbox and permission rules, not instead of them. See [What it do
 
 | Subcommand | Hook | What it does | On an internal error |
 | --- | --- | --- | --- |
-| `claude-guard bash` | PreToolUse `Bash` | Blocks `rm -rf` outside temp, reading `.env` files, recursive `grep`, `rg --hidden`, `git push --force`, `sudo`, `pip install`, rust-anything's code-running subcommands, zsh modifiers on unbraced names (`$h:refs`) | blocks (fail closed), logged |
+| `claude-guard bash` | PreToolUse `Bash` | Blocks `rm -rf` and deleting `find`s outside temp (relative paths such as `.`, `*` and `src` included; rebuildable folders such as `node_modules` and `dist` allowed), reading `.env` files, recursive `grep`, `rg --hidden`, `git push --force`, `sudo`, `pip install`, rust-anything's code-running subcommands, zsh modifiers on unbraced names (`$h:refs`) | blocks (fail closed), logged |
 | `claude-guard read` | PreToolUse `Read` | Refuses key and certificate files, tools' credential files, and files that start a private key | blocks (fail closed) |
 | `claude-guard prompt` | UserPromptSubmit | Blocks prompts holding secrets or Malaysian IC numbers; warns on names from your list | allows with a warning (fail open) |
 | `claude-guard web pre` / `post` | PreToolUse / PostToolUse on fetch tools | `pre` denies canary, callback and cloud-metadata URLs and URLs carrying data; `post` flags hidden instructions in what came back | allows with a warning (fail open) |

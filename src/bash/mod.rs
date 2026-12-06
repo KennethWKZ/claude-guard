@@ -1,7 +1,9 @@
 //! `claude-guard bash`: the PreToolUse guard for Bash commands, ported from guard-bash.py (and block-pip.sh).
 //!
 //! Blocks, before the command runs:
-//!   1. rm with recursive+force flags on an absolute path, unless the target is inside $TMPDIR or /tmp.
+//!   1. rm with recursive+force flags, or a find that deletes (`-delete`, `-exec rm -rf`), on any path not inside
+//!      $TMPDIR or /tmp: absolute, `~`, or relative to the hook's cwd and the command's `cd`s (`.`, `*`, `../..`,
+//!      `src`). Rebuildable folders under the cwd (`node_modules`, `dist`, `build`, ...) stay allowed.
 //!   2. Commands that name a secrets env file (.env, .env.local, .env.production, prod.env, direnv's .envrc, ...)
 //!      directly or through a glob or brace expansion; recursive grep; rg --hidden/--no-ignore without
 //!      excluding .env files. Templates (.env.example, ...) stay readable; jq/yq filters are not files.
@@ -1501,6 +1503,136 @@ fn is_redirect_op(t: &str) -> bool {
     )
 }
 
+/// A redirect written as one word (`2>/dev/null`, `>out.log`, `2>&1`, `&>log`): not an rm operand.
+fn is_redirect_word(t: &str) -> bool {
+    let rest = t.trim_start_matches(|c: char| c.is_ascii_digit());
+    rest.starts_with('>') || rest.starts_with('<') || rest.starts_with("&>")
+}
+
+/// Build output and caches a build recreates: a plain relative path ending in one of these may be deleted.
+const REBUILDABLE: [&str; 9] = [
+    "node_modules",
+    "dist",
+    "build",
+    "target",
+    "coverage",
+    ".next",
+    ".turbo",
+    "__pycache__",
+    ".pytest_cache",
+];
+
+/// Whether deleting `arg` recursively could lose work: true unless it resolves inside $TMPDIR or /tmp, or is a
+/// rebuildable folder (`REBUILDABLE`) under the folder it runs in. A relative path is resolved against the hook's
+/// `cwd` and every folder the command `cd`s to (which `cd` ran first isn't tracked), and must be safe from each; with
+/// none to resolve against it is unsafe. Unexpanded variables (`"$dir"`), substitutions (`$(mktemp -d)/x`) and
+/// find's `{}` stay unchecked, as before.
+fn delete_target_unsafe(arg: &str, cwd: &Cwd, cds: &[String]) -> Result<bool, Crash> {
+    let p = home_path(arg);
+    if p.starts_with('/') {
+        return Ok(!TEMP_ITEM.is_match(&pyfs::realpath(&p).map_err(Crash)?));
+    }
+    if p.starts_with('$') || p.starts_with('`') || p.starts_with("__substitution__") || p == "{}" {
+        return Ok(false);
+    }
+    let bases: Vec<&str> = cwd_str(cwd)
+        .into_iter()
+        .chain(cds.iter().map(String::as_str))
+        .collect();
+    let rel = p.trim_end_matches('/');
+    let rebuildable = !rel.is_empty()
+        && rel
+            .split('/')
+            .all(|c| !c.is_empty() && c != ".." && !c.contains(['*', '?', '[', '{']))
+        && rel
+            .rsplit('/')
+            .next()
+            .is_some_and(|last| REBUILDABLE.contains(&last));
+    for base in &bases {
+        let base = base.trim_end_matches('/');
+        let real = pyfs::realpath(&format!("{base}/{rel}")).map_err(Crash)?;
+        if TEMP_ITEM.is_match(&real) {
+            continue;
+        }
+        let root = pyfs::realpath(base).map_err(Crash)?;
+        // A rebuildable name must stay under the folder after symlinks (`build -> ~/Documents` is not build output).
+        if rebuildable && real.starts_with(&format!("{}/", root.trim_end_matches('/'))) {
+            continue;
+        }
+        return Ok(true);
+    }
+    Ok(bases.is_empty() && !rebuildable)
+}
+
+/// The starting folders of a `find` that deletes what it matches (`-delete`, or `-exec`/`-execdir`/`-ok`/`-okdir`
+/// running `rm` with recursive and force flags); `.` when it names none. None for a find that deletes nothing.
+fn find_delete_starts(args: &[String]) -> Option<Vec<String>> {
+    let mut i = 0;
+    // Options before the starting points: -H, -L, -P, -E, -X, -d, -s, -x, -f PATH (BSD), -D DEBUG, -O LEVEL (GNU).
+    let mut starts = Vec::new();
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-H" | "-L" | "-P" | "-E" | "-X" | "-d" | "-s" | "-x" => i += 1,
+            "-D" => i += 2,
+            "-f" => {
+                if let Some(s) = args.get(i + 1) {
+                    starts.push(s.clone());
+                }
+                i += 2;
+            }
+            _ if a.starts_with("-O") && a.len() > 2 => i += 1,
+            _ => break,
+        }
+    }
+    while i < args.len() {
+        let a = args[i].as_str();
+        let fd = a.bytes().all(|b| b.is_ascii_digit())
+            && args.get(i + 1).is_some_and(|n| is_redirect_op(n));
+        if a.starts_with('-')
+            || a == "("
+            || a == "!"
+            || a == ")"
+            || is_redirect_word(a)
+            || is_redirect_op(a)
+            || fd
+        {
+            break;
+        }
+        starts.push(args[i].clone());
+        i += 1;
+    }
+    let expr = &args[i.min(args.len())..];
+    let deletes = expr.iter().enumerate().any(|(k, a)| {
+        a == "-delete"
+            || (matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
+                && expr.get(k + 1).is_some_and(|c| pyfs::basename(c) == "rm")
+                && {
+                    let flags: String = expr[k + 2..]
+                        .iter()
+                        .take_while(|f| *f != ";" && *f != "+" && *f != "\\;")
+                        .filter(|f| f.starts_with('-') && !f.starts_with("--"))
+                        .map(|f| f[1..].to_string())
+                        .collect();
+                    let long = |l: &str| {
+                        expr[k + 2..]
+                            .iter()
+                            .take_while(|f| *f != ";" && *f != "+")
+                            .any(|f| f == l)
+                    };
+                    (flags.contains('r') || flags.contains('R') || long("--recursive"))
+                        && (flags.contains('f') || long("--force"))
+                })
+    });
+    if !deletes {
+        return None;
+    }
+    if starts.is_empty() {
+        starts.push(".".into());
+    }
+    Some(starts)
+}
+
 /// arg with a leading ~, $HOME or ${HOME} replaced by the home folder; other args unchanged.
 fn home_path(arg: &str) -> String {
     for start in ["~", "$HOME", "${HOME}"] {
@@ -2402,26 +2534,49 @@ fn check_mode(
             {
                 let mut seen = HashSet::new();
                 let mut bad = Vec::new();
+                let mut operands = false;
                 for (i, a) in args.iter().enumerate() {
                     // A redirect's target (`2>/dev/null`, `> out.log`) is a file the shell opens, not one rm
                     // deletes (Rust only: the Python guard listed it as a path).
                     if i > 0 && is_redirect_op(&args[i - 1]) {
                         continue;
                     }
+                    if !operands && a == "--" {
+                        operands = true;
+                        continue;
+                    }
+                    // `2>/dev/null` splits into `2`, `>`, `/dev/null`: the `2` is the redirect's fd.
+                    let fd = a.bytes().all(|b| b.is_ascii_digit())
+                        && args.get(i + 1).is_some_and(|n| is_redirect_op(n));
+                    if (!operands && a.starts_with('-')) || is_redirect_word(a) || fd {
+                        continue;
+                    }
                     if !seen.insert(a.clone()) {
                         continue;
                     }
-                    let p = home_path(a);
-                    if p.starts_with('/') {
-                        let real = pyfs::realpath(&p).map_err(Crash)?;
-                        if !TEMP_ITEM.is_match(&real) {
-                            bad.push(a.clone());
-                        }
+                    if delete_target_unsafe(a, cwd, &cds)? {
+                        bad.push(a.clone());
                     }
                 }
                 if !bad.is_empty() {
                     return Ok(Some(format!(
-                        "recursive force delete outside temp dirs ({}). Only items inside $TMPDIR or /tmp are allowed; run it yourself after checking the path.",
+                        "recursive force delete outside temp dirs ({}). Move it to the Trash instead (`trash <path>`, recoverable), or use an absolute path inside $TMPDIR or /tmp. If it must be deleted for good, ask the user to run it after checking the path.",
+                        bad.join(", ")
+                    )));
+                }
+            }
+        }
+        if verb == "find" {
+            if let Some(starts) = find_delete_starts(args) {
+                let mut bad = Vec::new();
+                for s in &starts {
+                    if delete_target_unsafe(s, cwd, &cds)? && !bad.contains(s) {
+                        bad.push(s.clone());
+                    }
+                }
+                if !bad.is_empty() {
+                    return Ok(Some(format!(
+                        "recursive force delete by find outside temp dirs (from {}). Use `-exec trash {{}} +` instead of deleting (recoverable), or start from an absolute path inside $TMPDIR or /tmp. If it must be deleted for good, ask the user to run it after checking what it matches.",
                         bad.join(", ")
                     )));
                 }

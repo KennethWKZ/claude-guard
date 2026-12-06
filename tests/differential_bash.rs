@@ -1384,6 +1384,7 @@ const KNOWN_KINDS: &[&str] = &[
     "path-only-verb",
     "printed-path",
     "for-word-list",
+    "delete-safer-way",
 ];
 
 /// A `$(...)` or backticks with more of the same simple command after it: its closing `)` or backtick (glued to
@@ -1407,6 +1408,21 @@ fn known_difference(
     if reference.stdout.contains("guard-bash crashed") && rust.stdout.contains("guard-bash crashed")
     {
         return Some("both-crashed");
+    }
+    // Recursive deletes: Rust also blocks relative targets (`.`, `*`, `src`) and finds that delete, and its reason
+    // names the Trash; where both block an rm, they name the same targets.
+    if rust.stdout.contains("recursive force delete") {
+        let targets = |o: &Out| {
+            rx(r"recursive force delete outside temp dirs \(([^)]*)\)")
+                .captures(&o.stdout)
+                .map(|c| c[1].to_string())
+        };
+        if reference.stdout.trim().is_empty()
+            || (reference.stdout.contains("recursive force delete")
+                && targets(reference) == targets(rust))
+        {
+            return Some("delete-safer-way");
+        }
     }
     // A double-quoted substitution holding its own double-quoted string with an apostrophe (`"$(grep "it's" f)"`):
     // Rust reads it as bash does; the Python guard's shlex ended the string at the inner `"`, so the `'` either hid

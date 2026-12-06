@@ -1808,7 +1808,7 @@ fn find_exec_every_rule() {
             "find . -exec bash -c 'C' _ {} +",
         ],
         &[
-            "find . -name '*.tmp' -exec rm -rf {} +",
+            "find . -name '*.tmp' -exec trash {} +",
             "find /tmp/x -exec rm -rf {} +",
             "find . -exec ls -la {} +",
             "find . -name x -print",
@@ -2897,8 +2897,8 @@ fn rm_redirect_targets_are_not_paths() {
         "rm -rf build >/dev/null 2>&1",
         "rm -rf dist &>/dev/null",
         "rm -rf node_modules > /var/log/clean.log",
-        "rm -rf x >| /srv/out.txt",
-        "rm -rf x >> /srv/out.log",
+        "rm -rf target >| /srv/out.txt",
+        "rm -rf .next >> /srv/out.log",
         "rm -rf coverage 2> /srv/err.log",
         "bash -c 'rm -rf \"$d\" 2>/dev/null'",
         "if ! rm -rf \"$snap\" \"$lists\" 2>/dev/null; then echo failed; fi",
@@ -3402,4 +3402,62 @@ fn for_word_lists_and_zx_template_literals() {
         fails.len(),
         fails.join("\n")
     );
+}
+
+/// Relative `rm -rf` targets and deleting finds resolve against the hook's `cwd`: inside $TMPDIR they pass, in a
+/// project only rebuildable folders do, and the reason names the safer way.
+#[test]
+fn relative_deletes_follow_the_hook_cwd() {
+    let project = env!("CARGO_MANIFEST_DIR");
+    let scratch = format!(
+        "{}/claude-guard-rm-relative-{}",
+        tmpdir(),
+        std::process::id()
+    );
+    std::fs::create_dir_all(format!("{scratch}/src")).unwrap();
+    let link = format!("{scratch}/build");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(project, &link).unwrap();
+    let cases: [(&str, &str, &str); 14] = [
+        (project, "rm -rf src", "Trash"),
+        (project, "rm -rf .", "Trash"),
+        (project, "rm -rf ./*", "Trash"),
+        (project, "rm -rf ../..", "Trash"),
+        (project, "rm -rf target node_modules", ""),
+        (project, "find . -delete", "-exec trash"),
+        (project, "find tests -name '*.tmp' -delete", "-exec trash"),
+        (
+            project,
+            &format!("cd {scratch} && rm -rf src"),
+            "absolute path",
+        ),
+        (project, &format!("rm -rf {scratch}/src"), ""),
+        (&scratch, "rm -rf src", ""),
+        (&scratch, "rm -rf .", ""),
+        (&scratch, "find . -delete", ""),
+        (&scratch, "rm -rf ..", "Trash"),
+        // A rebuildable name that is a symlink out of the folder is not build output.
+        (&scratch, "rm -rf build", "Trash"),
+    ];
+    let mut fails = Vec::new();
+    for (cwd, cmd, want) in cases {
+        let input =
+            serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": cwd})
+                .to_string();
+        let o = run(&["bash"], &input);
+        let ok = if want.is_empty() {
+            o.stdout.trim().is_empty()
+        } else {
+            o.stdout.contains("\"deny\"") && o.stdout.contains(want)
+        };
+        if !ok {
+            fails.push(format!(
+                "cwd={cwd} cmd={cmd:?} want={want:?} got={}",
+                o.stdout.trim()
+            ));
+        }
+    }
+    let _ = std::fs::remove_file(&link);
+    let _ = std::fs::remove_dir_all(&scratch);
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
