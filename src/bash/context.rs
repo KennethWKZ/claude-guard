@@ -140,24 +140,28 @@ pub(super) fn var(name: &str) -> Option<String> {
     })
 }
 
-/// The text of file `path`: written earlier in the command, else read from disk under the script rules (project
-/// or temp folder, not third-party, at most 256 KiB, text).
-pub(super) fn file(path: &str) -> Option<String> {
-    let (written, cwd) = FRAMES.with(|f| {
-        let f = f.borrow();
-        let w = f.iter().rev().find_map(|fr| {
+/// The text this command, or one around it, writes to `path` (`echo ... > f` before `bash run.sh`, whose `run.sh`
+/// reads `f`), innermost frame and latest write first.
+pub(super) fn written(path: &str) -> Option<String> {
+    let path = path.trim_start_matches("./");
+    FRAMES.with(|f| {
+        f.borrow().iter().rev().find_map(|fr| {
             fr.written
                 .iter()
                 .rev()
-                .find(|(p, _)| p.trim_start_matches("./") == path.trim_start_matches("./"))
+                .find(|(p, _)| p.trim_start_matches("./") == path)
                 .map(|(_, t)| t.clone())
-        });
-        let cwd = f.iter().rev().find_map(|fr| fr.cwd.clone());
-        (w, cwd)
-    });
-    if written.is_some() {
-        return written;
+        })
+    })
+}
+
+/// The text of file `path`: written earlier in the command, else read from disk under the script rules (project
+/// or temp folder, not third-party, at most 256 KiB, text).
+pub(super) fn file(path: &str) -> Option<String> {
+    if let Some(w) = written(path) {
+        return Some(w);
     }
+    let cwd = FRAMES.with(|f| f.borrow().iter().rev().find_map(|fr| fr.cwd.clone()));
     match super::scripts::read_script(path, cwd.as_deref(), true) {
         super::scripts::Script::Text(t, _) => Some(t),
         _ => None,

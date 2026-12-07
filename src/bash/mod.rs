@@ -1952,12 +1952,17 @@ fn pip_in_nested_mode(command: &str, cwd: &Cwd, depth: usize, expand: bool) -> b
     more.extend(interp_file_commands(&raw_segs, cwd));
     let segs = segments_with_seps(raw);
     let mut disk = files_run(&raw_segs, &[], &segs, &[], &written);
-    disk.extend(
-        scripts::built_from_files(&command)
-            .into_iter()
-            .filter(|f| !written.iter().any(|(w, _)| same_path(w, f)))
-            .map(|f| (f, true, Vec::new(), None)),
-    );
+    for f in scripts::built_from_files(&command) {
+        let body = written
+            .iter()
+            .find(|(w, _)| same_path(w, &f))
+            .map(|(_, body)| body.clone())
+            .or_else(|| context::written(&f));
+        match body {
+            Some(body) => more.push(body),
+            None => disk.push((f, true, Vec::new(), None)),
+        }
+    }
     // Each simple command with its keywords, wrappers and assignments dropped (`then pip install`, `X=1 pip
     // install`, `{ pip install`): block-pip's pattern only matched at a line start or after ; & |.
     if segs.iter().any(|(s, _)| PIP.is_match(&s.join(" "))) {
@@ -1974,7 +1979,11 @@ fn pip_in_nested_mode(command: &str, cwd: &Cwd, depth: usize, expand: bool) -> b
     }
     let cds = cd_targets(&segs, cwd);
     disk.iter().any(|(file, explicit, chain, _)| {
-        let scripts::Script::Text(text, canon) = read_script_cd(file, cwd, *explicit, &cds) else {
+        let script = match context::written(file) {
+            Some(text) => scripts::Script::Text(text, std::path::PathBuf::from(file)),
+            None => read_script_cd(file, cwd, *explicit, &cds),
+        };
+        let scripts::Script::Text(text, canon) = script else {
             return false;
         };
         if !scripts::enter(&canon) {
@@ -2868,8 +2877,13 @@ fn check_mode(
         // Scripts built at run time from a file (`bash -c "$(cat f)"`, `source <(cat f)`): read `f` the same way,
         // from the text this command writes to it when it does.
         for f in scripts::built_from_files(&command) {
-            match written.iter().find(|(w, _)| same_path(w, &f)) {
-                Some((_, body)) => nested.push((body.clone(), None)),
+            let body = written
+                .iter()
+                .find(|(w, _)| same_path(w, &f))
+                .map(|(_, body)| body.clone())
+                .or_else(|| context::written(&f));
+            match body {
+                Some(body) => nested.push((body, None)),
                 None => disk.push((f, true, Vec::new(), None)),
             }
         }
@@ -3319,7 +3333,13 @@ fn check_mode(
     }
     for (file, explicit, chain, home) in disk {
         let _home = home.map(context::push_home);
-        match read_script_cd(&file, cwd, explicit, &cds) {
+        // A file the command around this one wrote is run as that text (`echo … > f; bash run.sh`, where run.sh
+        // runs `bash f`), not as what is on disk.
+        let script = match context::written(&file) {
+            Some(text) => scripts::Script::Text(text, std::path::PathBuf::from(&file)),
+            None => read_script_cd(&file, cwd, explicit, &cds),
+        };
+        match script {
             scripts::Script::Text(text, canon) => {
                 if !scripts::enter(&canon) {
                     continue; // already being checked

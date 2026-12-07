@@ -2739,6 +2739,44 @@ fn interpreter_env_files_and_indirect_calls_every_rule() {
 }
 
 #[test]
+fn script_runs_a_file_the_outer_command_wrote() {
+    // A script on disk that runs a file (`sh -c "$(cat f)"`, `bash f`) gets the text the command around it wrote to
+    // that file, not what is on disk.
+    let dir = format!(
+        "{}/claude-guard-table-outer-written-{}",
+        tmpdir(),
+        std::process::id()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(format!("{dir}/built.sh"), "sh -c \"$(cat cmd.txt)\"\n").unwrap();
+    std::fs::write(format!("{dir}/runs.sh"), "bash cmd.sh\n").unwrap();
+    std::fs::write(format!("{dir}/cmd.txt"), "ls\n").unwrap();
+    let verdict = |cmd: &str| {
+        let input =
+            serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": dir})
+                .to_string();
+        run(&["bash"], &input).stdout
+    };
+    for cmd in [
+        "echo 'sudo ls' > cmd.txt; bash built.sh",
+        "bash built.sh; echo 'sudo ls' > cmd.txt; bash built.sh",
+        "printf 'sudo ls\\n' > cmd.sh; bash runs.sh",
+        "cat > cmd.sh <<'EOF'\nsudo ls\nEOF\nbash runs.sh",
+    ] {
+        assert!(verdict(cmd).contains("sudo is blocked"), "{cmd}");
+    }
+    for cmd in [
+        "bash built.sh",
+        "echo ls > cmd.txt; bash built.sh",
+        "echo ls > cmd.sh; bash runs.sh",
+    ] {
+        assert_eq!(verdict(cmd), "", "{cmd}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn glued_operators_every_rule() {
     // A `)` glued to `;`, `&&`, `||` or `|` ends the command before it, as in bash (the Python guard read `);` as one
     // word, so the next command was its argument).
