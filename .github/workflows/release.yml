@@ -90,8 +90,14 @@ jobs:
           rustc --version
           cargo --version
 
+      # No build cache here: the attested binary is built only from this checkout and fresh dependencies.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest@0.9.152
+
       - name: Test
-        run: cargo test --release --locked
+        run: cargo nextest run --release --locked --no-fail-fast
 
       - name: Build
         run: |

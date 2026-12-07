@@ -36,6 +36,17 @@ jobs:
           rustup default stable
           rustc --version
 
+      - name: Cache the build
+        # Saved only from main, so a pull request can't write what main restores.
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest@0.9.152
+
       - name: Format
         run: cargo fmt --check
 
@@ -46,7 +57,8 @@ jobs:
         # The differential tests compare against tests/reference/; fewer generated cases keep CI quick.
         env:
           CLAUDE_GUARD_DIFF_CASES: "500"
-        run: cargo test --release --locked
+        # nextest runs the test binaries side by side, each test in its own process; the crate has no doctests.
+        run: cargo nextest run --release --locked --no-fail-fast
 
   supply-chain:
     name: cargo deny, cargo audit
