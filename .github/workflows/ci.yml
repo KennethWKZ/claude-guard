@@ -17,11 +17,12 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
-    name: fmt, clippy, tests (macOS arm64)
-    # The user-database calls are declared for macOS's struct layout, so tests run on macOS.
+  lint:
+    name: fmt, clippy (macOS arm64)
+    # Its own job, so a format or lint error shows in about a minute instead of after the tests. macOS, as the tests:
+    # clippy checks the macOS-only user-database declarations too.
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -42,16 +43,41 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
-        with:
-          tool: cargo-nextest@0.9.152
-
       - name: Format
         run: cargo fmt --check
 
       - name: Clippy
         run: cargo clippy --release --locked --all-targets -- -D warnings
+
+  test:
+    name: tests (macOS arm64)
+    # The user-database calls are declared for macOS's struct layout, so tests run on macOS.
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+
+      - name: Cache the build
+        # Saved only from main, so a pull request can't write what main restores.
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest@0.9.152
 
       - name: Tests
         # The differential tests compare against tests/reference/; fewer generated cases keep CI quick.
