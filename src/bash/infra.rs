@@ -64,6 +64,9 @@ static FLUSH: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\bflush(?:all|db)\b"))
 static NAMES_DB: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?i)\b(?:use|connect|drop\s+(?:database|schema)(?:\s+if\s+exists)?)\s+[`'\x22]?([\w$-]+)")
 });
+/// A `for NAME in WORD…; do` loop: group 1 the name, group 2 its word list.
+static FOR_LIST: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?:^|[;&|(\s])for\s+([A-Za-z_]\w*)\s+in\s+([^;\n]*?)\s*(?:;|\n)\s*do\b"));
 /// A table named with its database (`FROM app.users`, `TRUNCATE TABLE `app`.`t``): group 1 is the database.
 static QUALIFIED_DB: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?i)\b(?:from|into|join|update|table|truncate)\s+(?:table\s+)?`?([\w$]+)`?\.`?\w")
@@ -197,13 +200,13 @@ fn segment_db(
     }
     let (texts, too_big) = client_texts(segs, k, whole, lang, read);
     if matches!(name, "mysql" | "mariadb") {
-        let vars = plain_vars(whole);
+        let names = Names::of(whole);
         let (_, _, operands, db) = mysql_options(args);
         let no_default = db.is_none() && operands.is_empty();
         // With no default database, some text must name a test one.
-        if local_test(name, args, &vars)
-            && texts.iter().all(|t| names_test_dbs_only(t, &vars, false))
-            && (!no_default || texts.iter().any(|t| names_test_dbs_only(t, &vars, true)))
+        if local_test(name, args, &names)
+            && texts.iter().all(|t| names_test_dbs_only(t, &names, false))
+            && (!no_default || texts.iter().any(|t| names_test_dbs_only(t, &names, true)))
         {
             return None;
         }
@@ -367,20 +370,83 @@ pub(super) fn plain_vars(command: &str) -> Vec<(String, String)> {
     out.into_iter().filter_map(|(n, v)| Some((n, v?))).collect()
 }
 
-/// A word with a `$NAME` or `${NAME}` the command gives a plain value replaced by it; an unknown one stays.
-fn resolve(word: &str, vars: &[(String, String)]) -> String {
-    let name = word
-        .strip_prefix("${")
-        .and_then(|w| w.strip_suffix('}'))
-        .or_else(|| word.strip_prefix('$'));
-    name.and_then(|n| vars.iter().find(|(v, _)| v == n))
-        .map_or_else(|| word.to_string(), |(_, v)| v.clone())
+/// The word lists of the command's `for NAME in WORD…; do` loops, as plain text; a list with a word the shell
+/// expands (`$x`, `$(…)`, a glob, quotes inside) is left out, and so is a name looped over twice.
+pub(super) fn loop_lists(command: &str) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Option<Vec<String>>)> = Vec::new();
+    for c in FOR_LIST.captures_iter(command) {
+        let words: Option<Vec<String>> = c[2]
+            .split_whitespace()
+            .map(|w| {
+                let w = w
+                    .strip_prefix('\'')
+                    .and_then(|r| r.strip_suffix('\''))
+                    .or_else(|| w.strip_prefix('"').and_then(|r| r.strip_suffix('"')))
+                    .unwrap_or(w);
+                (!w.contains(['$', '`', '"', '\'', '\\', '*', '?', '[', '{']))
+                    .then(|| w.to_string())
+            })
+            .collect();
+        let words = words.filter(|w| !w.is_empty());
+        match out.iter_mut().find(|(n, _)| *n == c[1]) {
+            Some(slot) => slot.1 = None,
+            None => out.push((c[1].to_string(), words)),
+        }
+    }
+    out.into_iter().filter_map(|(n, w)| Some((n, w?))).collect()
+}
+
+/// Names the command gives values: once by assignment, or as a loop's word list. A name given both is unknown.
+#[derive(Default)]
+pub(super) struct Names {
+    vars: Vec<(String, String)>,
+    loops: Vec<(String, Vec<String>)>,
+}
+
+impl Names {
+    pub(super) fn of(command: &str) -> Self {
+        let vars = plain_vars(command);
+        let loops = loop_lists(command);
+        let both = |n: &str| vars.iter().any(|(v, _)| v == n) && loops.iter().any(|(l, _)| l == n);
+        Names {
+            vars: vars.iter().filter(|(n, _)| !both(n)).cloned().collect(),
+            loops: loops.iter().filter(|(n, _)| !both(n)).cloned().collect(),
+        }
+    }
+
+    /// Every value a word may take: a `$NAME` or `${NAME}` the command sets replaced by its value, or by each word of
+    /// its loop list; an unknown one stays as written.
+    fn values(&self, word: &str) -> Vec<String> {
+        let name = word
+            .strip_prefix("${")
+            .and_then(|w| w.strip_suffix('}'))
+            .or_else(|| word.strip_prefix('$'));
+        if let Some(n) = name {
+            if let Some((_, v)) = self.vars.iter().find(|(v, _)| v == n) {
+                return vec![v.clone()];
+            }
+            if let Some((_, l)) = self.loops.iter().find(|(l, _)| l == n) {
+                return l.clone();
+            }
+        }
+        vec![word.to_string()]
+    }
+
+    /// Whether every value the word may take is `value`.
+    fn always(&self, word: &str, value: &str) -> bool {
+        self.values(word).iter().all(|v| v == value)
+    }
+
+    /// Whether every value the word may take names a test database.
+    fn test_db(&self, word: &str) -> bool {
+        self.values(word).iter().all(|v| test_db(v))
+    }
 }
 
 /// Whether a mysql call points at the shared local test container: host 127.0.0.1, port 3307, and no default
 /// database or one whose name ends `_test` (`-D`, `--database`, else the first operand; mysqladmin: the one it
-/// drops). Values the command sets (`-D "$S"` after `S=app_test`) count.
-fn local_test(name: &str, args: &[String], vars: &[(String, String)]) -> bool {
+/// drops). Values the command sets (`-D "$S"` after `S=app_test`, or each word of `for S in a_test b_test`) count.
+fn local_test(name: &str, args: &[String], names: &Names) -> bool {
     let (host, port, operands, db) = mysql_options(args);
     let db = if name == "mysqladmin" {
         let at = operands.iter().position(|o| drop_word(o));
@@ -391,9 +457,9 @@ fn local_test(name: &str, args: &[String], vars: &[(String, String)]) -> bool {
     } else {
         db.or_else(|| operands.first().cloned())
     };
-    resolve(host.as_deref().unwrap_or(""), vars) == "127.0.0.1"
-        && resolve(port.as_deref().unwrap_or(""), vars) == "3307"
-        && db.is_none_or(|d| test_db(&resolve(&d, vars)))
+    names.always(host.as_deref().unwrap_or(""), "127.0.0.1")
+        && names.always(port.as_deref().unwrap_or(""), "3307")
+        && db.is_none_or(|d| names.test_db(&d))
 }
 
 fn test_db(name: &str) -> bool {
@@ -403,22 +469,24 @@ fn test_db(name: &str) -> bool {
 /// Whether every database the text switches to, drops or names a table in is a test one (`_test`), with the
 /// command's own values put in; the read-only `information_schema` and `performance_schema` may be named too.
 /// `needs_name`: with no default database, the text must name one.
-fn names_test_dbs_only(text: &str, vars: &[(String, String)], needs_name: bool) -> bool {
+fn names_test_dbs_only(text: &str, names: &Names, needs_name: bool) -> bool {
     // Backtick-quoted names (`` `app_test` ``) are names, not strings.
     let (code, _) = strip(&text.replace('`', ""), false);
     let mut named = false;
     let switched = NAMES_DB.captures_iter(&code).all(|c| {
         named = true;
-        test_db(&resolve(&c[1], vars))
+        names.test_db(&c[1])
     });
     let qualified = QUALIFIED_DB.captures_iter(&code).all(|c| {
-        let d = resolve(&c[1], vars);
-        named |= test_db(&d);
-        test_db(&d)
-            || matches!(
-                d.to_ascii_lowercase().as_str(),
-                "information_schema" | "performance_schema"
-            )
+        let ok = names.values(&c[1]).iter().all(|d| {
+            test_db(d)
+                || matches!(
+                    d.to_ascii_lowercase().as_str(),
+                    "information_schema" | "performance_schema"
+                )
+        });
+        named |= names.test_db(&c[1]);
+        ok
     });
     switched && qualified && (named || !needs_name)
 }
@@ -486,7 +554,7 @@ fn wipe_command(tool: &str, args: &[String]) -> Option<String> {
         "dropdb" => Some("dropdb".into()),
         "mysqladmin" => {
             let (_, _, operands, _) = mysql_options(args);
-            (operands.iter().any(|o| drop_word(o)) && !local_test(tool, args, &[]))
+            (operands.iter().any(|o| drop_word(o)) && !local_test(tool, args, &Names::default()))
                 .then(|| "mysqladmin drop".into())
         }
         "artisan" => first_task(&|a| {
@@ -1659,38 +1727,98 @@ mod tests {
         assert!(local_test(
             "mysql",
             &w("-h127.0.0.1 -P3307 -uroot app_test"),
-            &[]
+            &Names::default()
         ));
         assert!(!local_test(
             "mysql",
             &w("--host=localhost --port 3307 -D app_test"),
-            &[]
+            &Names::default()
         ));
         assert!(local_test(
             "mysql",
             &w("-h 127.0.0.1 -P 3307 -u root app_feature_test -e x"),
-            &[]
+            &Names::default()
         ));
-        assert!(!local_test("mysql", &w("-h127.0.0.1 -P3306 app_test"), &[]));
-        assert!(!local_test("mysql", &w("-h127.0.0.1 -P3307 app"), &[]));
-        assert!(!local_test("mysql", &w("-h10.0.0.5 -P3307 app_test"), &[]));
-        assert!(!local_test("mysql", &w("-P3307 app_test"), &[]));
-        assert!(!local_test("mysql", &w("-h127.0.0.1 -P3307 _test"), &[]));
+        assert!(!local_test(
+            "mysql",
+            &w("-h127.0.0.1 -P3306 app_test"),
+            &Names::default()
+        ));
+        assert!(!local_test(
+            "mysql",
+            &w("-h127.0.0.1 -P3307 app"),
+            &Names::default()
+        ));
+        assert!(!local_test(
+            "mysql",
+            &w("-h10.0.0.5 -P3307 app_test"),
+            &Names::default()
+        ));
+        assert!(!local_test(
+            "mysql",
+            &w("-P3307 app_test"),
+            &Names::default()
+        ));
+        assert!(!local_test(
+            "mysql",
+            &w("-h127.0.0.1 -P3307 _test"),
+            &Names::default()
+        ));
         assert!(names_test_dbs_only(
             "DROP DATABASE app_test; USE app_test",
-            &[],
+            &Names::default(),
             false
         ));
         assert!(!names_test_dbs_only(
             "USE prod; DROP TABLE users",
-            &[],
+            &Names::default(),
             false
         ));
     }
 
     #[test]
+    fn local_test_loop_word_lists() {
+        let names = Names::of(
+            "for d in app_test app_two_test; do mysql -h127.0.0.1 -P3307 -e \"DROP DATABASE $d\"; done",
+        );
+        assert!(names_test_dbs_only(
+            "DROP DATABASE IF EXISTS $d; CREATE DATABASE $d",
+            &names,
+            true
+        ));
+        assert!(local_test("mysql", &w("-h127.0.0.1 -P3307 -D $d"), &names));
+        for cmd in [
+            "for d in app_test prod; do :; done",
+            "for d in *_test; do :; done",
+            "for d in $(cat dbs.txt); do :; done",
+            "for d in \"$A\" b_test; do :; done",
+            "for d in a_test; do :; done; for d in prod; do :; done",
+            "d=prod; for d in a_test b_test; do :; done",
+            "for d; do :; done",
+        ] {
+            let names = Names::of(cmd);
+            assert!(
+                !names_test_dbs_only("DROP DATABASE $d", &names, true),
+                "{cmd}"
+            );
+        }
+        assert_eq!(
+            loop_lists("for d in 'a_test' \"b_test\" c_test\ndo :; done"),
+            [(
+                "d".to_string(),
+                vec![
+                    "a_test".to_string(),
+                    "b_test".to_string(),
+                    "c_test".to_string()
+                ]
+            )]
+        );
+    }
+
+    #[test]
     fn local_test_values_and_no_default_database() {
         let vars = plain_vars("S=app_scratch_test; P=3307; X=$(date); Y=a; Y=b; export Q='q_test'");
+        let names = Names::of("S=app_scratch_test; P=3307; X=$(date); Y=a; Y=b; export Q='q_test'");
         assert_eq!(
             vars,
             [
@@ -1702,38 +1830,38 @@ mod tests {
         assert!(local_test(
             "mysql",
             &w("-h127.0.0.1 -P$P -uroot -D $S"),
-            &vars
+            &names
         ));
         assert!(local_test(
             "mysql",
             &w("-h127.0.0.1 -P3307 -uroot -N -e x"),
-            &vars
+            &names
         ));
-        assert!(!local_test("mysql", &w("-h127.0.0.1 -P3307 -D $X"), &vars));
+        assert!(!local_test("mysql", &w("-h127.0.0.1 -P3307 -D $X"), &names));
         assert!(!local_test(
             "mysqladmin",
             &w("-h127.0.0.1 -P3307 status"),
-            &vars
+            &names
         ));
         // No default database: the text must name a test one, and name nothing else.
-        assert!(names_test_dbs_only("DROP DATABASE $S", &vars, true));
+        assert!(names_test_dbs_only("DROP DATABASE $S", &names, true));
         assert!(names_test_dbs_only(
             "select table_name from information_schema.tables where table_schema='$S'; DROP DATABASE `$S`",
-            &vars,
+            &names,
             true
         ));
-        assert!(!names_test_dbs_only("DROP DATABASE $Y", &vars, true));
-        assert!(!names_test_dbs_only("DROP DATABASE $X", &vars, true));
-        assert!(!names_test_dbs_only("TRUNCATE app.users", &vars, true));
-        assert!(!names_test_dbs_only("DELETE FROM users", &vars, true));
+        assert!(!names_test_dbs_only("DROP DATABASE $Y", &names, true));
+        assert!(!names_test_dbs_only("DROP DATABASE $X", &names, true));
+        assert!(!names_test_dbs_only("TRUNCATE app.users", &names, true));
+        assert!(!names_test_dbs_only("DELETE FROM users", &names, true));
         assert!(!names_test_dbs_only(
             "DROP DATABASE $S; DELETE FROM app.users",
-            &vars,
+            &names,
             true
         ));
         assert!(names_test_dbs_only(
             "TRUNCATE TABLE app_test.users",
-            &vars,
+            &names,
             true
         ));
     }

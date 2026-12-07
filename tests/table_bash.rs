@@ -3916,3 +3916,64 @@ fn pathological_scripts_return_within_the_deadline() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn local_test_database_loop_lists() {
+    // The local test container's drop exemption reads `for NAME in WORD…` lists: every word must name a `_test`
+    // database, written out (no globs, substitutions or variables).
+    let verdict = |cmd: &str| {
+        let input =
+            serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": "/tmp"})
+                .to_string();
+        let out = run(&["bash"], &input).stdout;
+        if out.contains("\"permissionDecision\": \"ask\"") {
+            "ask"
+        } else if out.contains("\"permissionDecision\": \"deny\"") {
+            "deny"
+        } else {
+            "allow"
+        }
+    };
+    let m = "mysql -h127.0.0.1 -P3307 -uroot";
+    for (cmd, want) in [
+        (
+            format!(
+                "for d in app_test app_two_test; do echo \"DROP DATABASE IF EXISTS $d; CREATE DATABASE $d;\" | {m}; done"
+            ),
+            "allow",
+        ),
+        (
+            format!(
+                "for d in app_test app_two_test; do {m} -e \"DROP DATABASE IF EXISTS $d\"; done"
+            ),
+            "allow",
+        ),
+        (
+            format!("for d in app_test app_two_test\ndo\n{m} -D \"$d\" -e 'DROP TABLE t'\ndone"),
+            "allow",
+        ),
+        (
+            format!("for d in app_test prod; do {m} -e \"DROP DATABASE $d\"; done"),
+            "ask",
+        ),
+        (
+            format!("for d in *_test; do {m} -e \"DROP DATABASE $d\"; done"),
+            "ask",
+        ),
+        (
+            format!("for d in $(cat dbs.txt); do {m} -e \"DROP DATABASE $d\"; done"),
+            "ask",
+        ),
+        (
+            format!("d=prod; for d in app_test; do :; done; {m} -e \"DROP DATABASE $d\""),
+            "ask",
+        ),
+        (
+            "for d in app_test; do docker exec -i local-mysql mysql -uroot -e \"DROP DATABASE $d\"; done"
+                .to_string(),
+            "ask",
+        ),
+    ] {
+        assert_eq!(verdict(&cmd), want, "{cmd}");
+    }
+}
