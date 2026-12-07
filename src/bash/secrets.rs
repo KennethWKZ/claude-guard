@@ -128,12 +128,17 @@ impl Level {
             at = s.whole.end;
         }
         text.extend(&chars[at..]);
-        let tokens = if lines {
-            super::lex_lines(&text)
-        } else {
-            crate::shlex::split_python(&text)
-        }
-        .ok()?;
+        // These rules are Rust only, so a newline ends a command in every pass (`echo done⏎T=$(gh auth token)` is a
+        // print, then a capture); the Python-style split is only the fallback for text the line lexer refuses.
+        let tokens = super::lex_lines(&text)
+            .or_else(|e| {
+                if lines {
+                    Err(e)
+                } else {
+                    crate::shlex::split_python(&text)
+                }
+            })
+            .ok()?;
         let segs = super::segments_with_seps(tokens.clone());
         let raw = Some(super::raw_segments(&tokens)).filter(|r| r.len() == segs.len());
         Some(Level {
@@ -2134,6 +2139,40 @@ mod tests {
         Level::new(cmd, cmd, true)
             .map(|l| l.substitution_sinks(Sink::Terminal))
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_newline_ends_a_print_in_every_pass() {
+        // The pass without line splitting read `echo done⏎T=$(…)` as one echo, so the capture looked printed.
+        for lines in [true, false] {
+            for cmd in [
+                "echo done\nT=$(gh auth token)",
+                "printf x\nP=\"$(docker exec db printenv MYSQL_ROOT_PASSWORD)\"",
+                "echo\nexport P=$(printenv API_TOKEN)",
+            ] {
+                let level = Level::new(cmd, cmd, lines).unwrap();
+                assert!(
+                    level
+                        .substitution_sinks(Sink::Terminal)
+                        .iter()
+                        .all(|(_, s)| *s == Sink::Capture),
+                    "{cmd} (lines {lines})"
+                );
+                assert!(
+                    printer_reason(&level, Sink::Terminal).is_none(),
+                    "{cmd} (lines {lines})"
+                );
+            }
+            let printed = "echo done\necho \"$(gh auth token)\"";
+            let level = Level::new(printed, printed, lines).unwrap();
+            assert!(
+                level
+                    .substitution_sinks(Sink::Terminal)
+                    .iter()
+                    .all(|(_, s)| *s == Sink::Terminal),
+                "lines {lines}"
+            );
+        }
     }
 
     fn uploaded(cmd: &str) -> Option<String> {
