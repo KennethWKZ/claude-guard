@@ -1,8 +1,5 @@
-//! Downloaded scripts run in the same command, and environment dumps (Rust only):
+//! Environment dumps and secret prints (Rust only; downloads run in the same command are `unseen`'s):
 //!
-//! - A download piped into a shell or interpreter (`curl … | sh`, `wget -O- … | python3`), fed to one through a
-//!   substitution (`bash <(curl …)`, `sh -c "$(curl …)"`, `eval "$(curl …)"`), or saved and run in the same command
-//!   (`curl -o x.sh … && bash x.sh`) asks for approval: the guard can't read what it runs.
 //! - Printing every environment variable (bare `env`, `printenv`, `export -p`, `declare -x`, `set`,
 //!   `/proc/*/environ`, `print(os.environ)` and the like) is blocked: `printenv NAME` gets the one value needed.
 //! - Printing a variable whose name looks secret (`printenv GITHUB_TOKEN`, `echo "$API_KEY"`) asks for approval.
@@ -13,8 +10,6 @@ use regex::Regex;
 
 use super::{is_assignment, pyfs};
 
-const DOWNLOADERS: &[&str] = &["curl", "wget", "fetch", "xh", "http", "https", "aria2c"];
-const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish"];
 /// Interpreters and the options that make them run code from an argument instead of stdin.
 const INTERPRETERS: &[(&str, &[&str])] = &[
     ("python", &["-c", "-m"]),
@@ -37,12 +32,6 @@ fn re(p: &str) -> Regex {
     Regex::new(p).expect("valid regex")
 }
 
-/// A runner at the start of a simple command, fed a download through `<(…)`, `$(…)` or backticks.
-static SUBSTITUTED: LazyLock<Regex> = LazyLock::new(|| {
-    re(
-        r"(?:^|[;&|(\n])\s*(?:(?:sudo|env|exec|command|nohup|time)\s+)*(?:\S*/)?(?:bash|sh|zsh|dash|ksh|fish|python[0-9.]*|perl|ruby|node|php|source|\.|eval)\s[^;&|\n]*?(?:<\(|\$\(|`)\s*(?:\S*/)?(?:curl|wget|fetch|xh)\b",
-    )
-});
 /// Interpreter code that prints the whole environment.
 static CODE_DUMP: LazyLock<Regex> = LazyLock::new(|| {
     re(concat!(
@@ -64,142 +53,33 @@ fn verb(seg: &[String]) -> &str {
     seg.first().map_or("", |w| pyfs::basename(w))
 }
 
-/// Whether `seg` runs a script it reads from stdin.
-fn runs_stdin(seg: &[String]) -> bool {
-    let v = verb(seg);
-    let args = &seg[seg.len().min(1)..];
-    if matches!(v, "source" | ".") {
-        return args.first().is_some_and(|a| a == "/dev/stdin" || a == "-");
-    }
-    let code_opts: &[&str] = if SHELLS.contains(&v) {
-        &["-c"]
-    } else if let Some((_, o)) = INTERPRETERS.iter().find(|(n, _)| *n == v) {
-        o
-    } else {
-        return false;
-    };
-    if args.iter().any(|a| a == "-s") {
-        return true;
-    }
-    if args.iter().any(|a| {
-        code_opts.contains(&a.as_str())
-            || (SHELLS.contains(&v)
-                && a.starts_with('-')
-                && !a.starts_with("--")
-                && a[1..].contains('c'))
-    }) {
-        return false;
-    }
-    // `+o`, `+n`: a shell turning an option off, not a script name.
-    let option = |a: &String| a.starts_with('-') || (SHELLS.contains(&v) && a.starts_with('+'));
-    match args.iter().find(|a| !option(a) || *a == "-") {
-        None => true,
-        Some(a) => a == "-" || a == "/dev/stdin",
-    }
-}
-
-/// The file a download saves to (`curl -o F`, `wget -O F`, `curl -O URL` -> its last path part).
-fn saved_file(seg: &[String]) -> Option<String> {
-    let v = verb(seg);
-    let args = &seg[1..];
-    let url_name = || {
-        args.iter()
-            .rfind(|a| a.contains("://"))
-            .and_then(|u| u.split(['?', '#']).next())
-            .and_then(|u| u.rsplit('/').next())
-            .filter(|n| !n.is_empty())
-            .map(str::to_string)
-    };
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        let out_opt = match v {
-            "curl" => matches!(a, "-o" | "--output"),
-            "wget" => matches!(a, "-O" | "--output-document"),
-            _ => false,
-        };
-        if out_opt {
-            return args.get(i + 1).filter(|f| *f != "-").cloned();
-        }
-        if let Some(f) = a
-            .strip_prefix("--output=")
-            .or_else(|| a.strip_prefix("--output-document="))
-        {
-            return (f != "-").then(|| f.to_string());
-        }
-        if v == "curl" && (a == "-O" || a == "--remote-name") {
-            return url_name();
-        }
-        i += 1;
-    }
-    (v == "wget" && !args.iter().any(|a| a.starts_with("-O") || a == "--spider"))
-        .then(url_name)
-        .flatten()
-}
-
-/// Whether `seg` runs `file` (as the command, or as a shell's or interpreter's script).
-fn runs_file(seg: &[String], file: &str) -> bool {
-    let name = pyfs::basename(file);
-    if pyfs::basename(seg.first().map_or("", String::as_str)) == name {
-        return true;
-    }
-    let v = verb(seg);
-    let runner = SHELLS.contains(&v)
-        || INTERPRETERS.iter().any(|(n, _)| *n == v)
-        || matches!(v, "source" | ".");
-    runner
-        && seg[1..]
-            .iter()
-            .find(|a| !a.starts_with('-'))
-            .is_some_and(|a| pyfs::basename(a) == name)
-}
-
-/// The approval reason when the command runs a script it downloads. `segs`: simple commands with the separator
-/// that ended each; `command`: the command text.
-pub(super) fn remote_script(segs: &[(Vec<String>, String)], command: &str) -> Option<String> {
-    let reason = |how: &str| {
-        Some(format!(
-            "runs a script it downloads in the same command ({how}). Approve only if you trust the source; otherwise download it to $TMPDIR, read it, then run it."
-        ))
-    };
-    for (k, (seg, sep)) in segs.iter().enumerate() {
-        if !DOWNLOADERS.contains(&verb(seg)) {
-            continue;
-        }
-        // Piped: the simple commands after it while each one is piped on.
-        let mut piped = matches!(sep.as_str(), "|" | "|&");
-        let mut j = k + 1;
-        while piped && j < segs.len() {
-            if runs_stdin(&segs[j].0) {
-                return reason(&format!("{} | {}", verb(seg), verb(&segs[j].0)));
-            }
-            piped = matches!(segs[j].1.as_str(), "|" | "|&");
-            j += 1;
-        }
-        if let Some(file) = saved_file(seg) {
-            if segs[k + 1..].iter().any(|(s, _)| runs_file(s, &file)) {
-                return reason(&format!("{} saves {file}, then it runs", verb(seg)));
-            }
-        }
-    }
-    SUBSTITUTED
-        .is_match(command)
-        .then(|| reason("a download fed to a shell"))
-        .flatten()
-}
-
 /// The block reason when the command prints every environment variable. `segs`: simple commands without wrappers;
 /// `raw_segs`: the same with wrappers kept (for `env` itself).
+/// `env` with no command, piped into the next stage (captured: that stage's text).
+static ENV_PIPED: LazyLock<Regex> = LazyLock::new(|| {
+    // INFALLIBLE: a constant pattern, checked by `patterns_compile`.
+    Regex::new(r"(?:^|[\s;&(])env\s*\|\s*([^\n]+)").unwrap()
+});
+
 pub(super) fn env_dump(
     segs: &[(Vec<String>, String)],
     raw_segs: &[Vec<String>],
     command: &str,
 ) -> Option<String> {
-    let reason = |what: &str| {
-        Some(format!(
-            "{what} prints every environment variable, secrets included, into Claude's context. Use printenv NAME for the one you need."
-        ))
-    };
+    let reason = |what: &str| Some(dump_reason(what));
+    // `env | sed -n 's/^\(NAME\)=.*/\1/p'`, `env | cut -d= -f1`: only the names reach the output. Read from the
+    // text: a bare `env` is a wrapper with nothing to run, so the unwrapped segments don't hold it.
+    let names_only = ENV_PIPED.captures_iter(command).any(|c| {
+        crate::shlex::split_python(&c[1]).ok().is_some_and(|w| {
+            // The stage's own words: up to the first operator word.
+            let end = w
+                .iter()
+                .position(|x| matches!(x.as_str(), "|" | "||" | "&&" | ";" | ")" | "&"))
+                .unwrap_or(w.len());
+            w.first()
+                .is_some_and(|v| super::secrets::redacts(pyfs::basename(v), &w[1..end.max(1)]))
+        })
+    });
     for rs in raw_segs {
         if let Some(at) = rs.iter().position(|w| {
             !matches!(
@@ -207,7 +87,7 @@ pub(super) fn env_dump(
                 "command" | "builtin" | "exec" | "nohup" | "time"
             )
         }) {
-            if pyfs::basename(&rs[at]) == "env" && env_prints(&rs[at + 1..]) {
+            if pyfs::basename(&rs[at]) == "env" && env_prints(&rs[at + 1..]) && !names_only {
                 return reason("env");
             }
         }
@@ -280,24 +160,47 @@ fn env_prints(args: &[String]) -> bool {
 }
 
 /// The approval reason when the command prints a variable whose name looks secret.
-pub(super) fn secret_print(segs: &[(Vec<String>, String)]) -> Option<String> {
-    for (seg, _) in segs {
+/// `counts(k, seg)`: whether simple command `k`'s output reaches the terminal (not captured into a variable).
+pub(super) fn secret_print(
+    segs: &[(Vec<String>, String)],
+    counts: impl Fn(usize, &[String]) -> bool,
+) -> Option<String> {
+    for (k, (seg, _)) in segs.iter().enumerate() {
         let args = &seg[seg.len().min(1)..];
         let name = match verb(seg) {
             "printenv" => args
                 .iter()
-                .find(|a| !a.starts_with('-') && SECRET_NAME.is_match(a))
+                .find(|a| !a.starts_with('-') && secret_name(a))
                 .cloned(),
             "echo" | "printf" | "print" => args.iter().find_map(|a| printed_secret(a)),
             _ => None,
         };
-        if let Some(n) = name {
-            return Some(format!(
-                "prints a secret-looking variable ({n}) into Claude's context. Check it is set with [ -n \"${n}\" ] instead, or approve if the value is needed."
-            ));
+        if let Some(n) = name.filter(|_| counts(k, seg)) {
+            return Some(secret_reason(&n));
         }
     }
     None
+}
+
+/// The env-dump block reason; `what` is what prints it (`env`, `the code`).
+pub(super) fn dump_reason(what: &str) -> String {
+    format!(
+        "{what} prints every environment variable, secrets included, into Claude's context. Use printenv NAME for the one you need."
+    )
+}
+
+/// The approval reason for printing variable `n`, whose name looks secret.
+pub(super) fn secret_reason(n: &str) -> String {
+    format!(
+        "prints a secret-looking variable ({n}) into Claude's context. Check it is set with [ -n \"${n}\" ] instead, or approve if the value is needed."
+    )
+}
+
+/// True if a variable name looks secret (`GITHUB_TOKEN`, `API_KEY`, `DB_PASSWORD`, `api_key`). A bare lowercase
+/// word (`key`, `keys`, `pat`, `secret`) is a loop or local variable (`for key in …`), not an exported secret.
+pub(super) fn secret_name(n: &str) -> bool {
+    let bare = !n.contains('_') && !n.bytes().any(|b| b.is_ascii_uppercase());
+    !bare && SECRET_NAME.is_match(n)
 }
 
 /// A secret-looking variable whose value `word` expands to (`$API_KEY`, `${TOKEN}`, `${TOKEN:-x}`); not
@@ -322,7 +225,7 @@ fn printed_secret(word: &str) -> Option<String> {
         }
         let name = &word[start..j];
         let alt = braced && (word[j..].starts_with(":+") || word[j..].starts_with('+'));
-        if !name.is_empty() && !length && !alt && SECRET_NAME.is_match(name) {
+        if !name.is_empty() && !length && !alt && secret_name(name) {
             return Some(name.to_string());
         }
         i = j.max(i + 1);
@@ -340,7 +243,7 @@ mod tests {
 
     #[test]
     fn patterns_compile() {
-        let _ = (&*SUBSTITUTED, &*CODE_DUMP, &*PROC_ENVIRON, &*SECRET_NAME);
+        let _ = (&*CODE_DUMP, &*PROC_ENVIRON, &*SECRET_NAME, &*ENV_PIPED);
     }
 
     #[test]
@@ -369,18 +272,5 @@ mod tests {
         assert!(!env_prints(&w("-i")));
         assert!(!env_prints(&w("-S make\\ test")));
         assert!(!env_prints(&w("-u X cmd")));
-    }
-
-    #[test]
-    fn runs_stdin_by_runner() {
-        assert!(runs_stdin(&w("sh")));
-        assert!(runs_stdin(&w("bash -s -- --flag")));
-        assert!(runs_stdin(&w("python3 -")));
-        assert!(!runs_stdin(&w("bash -c true")));
-        assert!(!runs_stdin(&w("bash -lc true")));
-        assert!(!runs_stdin(&w("python3 x.py")));
-        assert!(!runs_stdin(&w("grep x")));
-        assert!(runs_stdin(&w("source /dev/stdin")));
-        assert!(runs_stdin(&w("bash -n +n")));
     }
 }

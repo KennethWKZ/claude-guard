@@ -164,3 +164,62 @@ pub(super) fn too_big_reason(file: &str) -> String {
         MAX_SCRIPT / 1024
     )
 }
+
+/// A shell, `source`, `.` or eval running text read from a file at run time: `bash -c "$(cat f)"`, `eval "$(< f)"`,
+/// `. /dev/stdin <<< "$(cat f)"`, `source <(cat f)`, `bash <(cat f)`.
+static BUILT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    super::re(concat!(
+        r#"(?:(?:^|[\s;&|({])(?:\S*/)?(?:bash|sh|zsh|dash|ksh)\s+(?:-[a-zA-Z]+\s+)*?-[a-zA-Z]*c[a-zA-Z]*\s+"#,
+        r#"|(?:^|[\s;&|({])eval\s+"#,
+        r#"|(?:^|[\s;&|({])(?:source|\.|(?:\S*/)?(?:bash|sh|zsh|dash|ksh))\s[^;&|\n]*?<<<\s*)"#,
+        r#"["']?(?:\$\(\s*(?:cat\s+(?:--\s+)?|<\s*)|`\s*cat\s+)["']?([^\s"'`)|;&<>]+)["']?\s*(?:\)|`)"#,
+        r#"|(?:^|[\s;&|({])(?:source|\.|(?:\S*/)?(?:bash|sh|zsh|dash|ksh))\s+(?:-\S+\s+)*<\(\s*cat\s+(?:--\s+)?["']?([^\s"'`)|;&<>]+)["']?\s*\)"#,
+    ))
+});
+
+/// Files whose text a command runs as a script it builds at run time (`bash -c "$(cat f)"`, `source <(cat f)`), to
+/// be read like script files. Rust only.
+pub(super) fn built_from_files(command: &str) -> Vec<String> {
+    if !command.contains("cat") && !command.contains("$(<") && !command.contains("$( <") {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = BUILT
+        .captures_iter(command)
+        .filter_map(|c| {
+            c.get(1)
+                .or_else(|| c.get(2))
+                .map(|m| m.as_str().to_string())
+        })
+        .collect();
+    out.dedup();
+    out
+}
+
+#[cfg(test)]
+mod built_tests {
+    use super::*;
+
+    #[test]
+    fn files_read_as_scripts() {
+        for (c, f) in [
+            ("bash -c \"$(cat run.sh)\"", "run.sh"),
+            ("sh -lc \"$(< x.sh)\"", "x.sh"),
+            ("eval \"$(cat steps.txt)\"", "steps.txt"),
+            (". /dev/stdin <<< \"$(cat s.sh)\"", "s.sh"),
+            ("source <(cat lib.sh)", "lib.sh"),
+            ("bash <(cat a/b.sh)", "a/b.sh"),
+            ("bash -c \"`cat x.sh`\"", "x.sh"),
+        ] {
+            assert_eq!(built_from_files(c), vec![f.to_string()], "{c}");
+        }
+        for c in [
+            "echo \"$(cat notes.txt)\"",
+            "git commit -m \"$(cat msg.txt)\"",
+            "grep x <<< \"$(cat f)\"",
+            "diff <(cat a) <(cat b)",
+            "bash run.sh \"$(cat arg.txt)\"",
+        ] {
+            assert!(built_from_files(c).is_empty(), "{c}");
+        }
+    }
+}

@@ -814,7 +814,7 @@ fn wrapped_kind(input: &str) -> Option<&'static str> {
     let cmd = raw.replace('\\', "");
     let cmd = cmd.as_str();
     let m = |re: &str| rx(re).is_match(cmd);
-    let interp = "python[\\d.]*|pypy3|perl|node|bun|deno|ruby|php|lua|osascript";
+    let interp = "(?i:python[\\d.]*|pypy3|ipython3?|perl[\\d.]*|node|nodejs|bun|deno|tsx|ts-node|ruby|php|lua|osascript|julia|rscript|pwsh)";
     let interp_at = at_command(interp).is_match(cmd);
     // After `!` (`! c=...`) and a glued `)` too: Rust's newline pass starts a command there.
     let assigned = rx(r"(?:^|[;&|()!\n]\s*|export\s+|local\s+)([A-Za-z_]\w*)=")
@@ -867,10 +867,15 @@ fn wrapped_kind(input: &str) -> Option<&'static str> {
         Some("user-switch")
     } else if at_command("docker|podman|nerdctl|docker-compose|kubectl|oc").is_match(cmd) {
         Some("container-command")
-    } else if at_command("watch|script|flock").is_match(cmd) || m(r"\benv\s+-S") {
+    } else if at_command(
+        "watch|script|flock|tmux|screen|trap|parallel|mapfile|readarray|fish|ash|mksh|psql|mysql|mariadb|sqlite3|duckdb|sqlcmd|snowsql|tar|rsync",
+    )
+    .is_match(cmd)
+        || m(r"\benv\s+-S")
+    {
         Some("string-runner")
     } else if at_command(
-        "timeout|gtimeout|caffeinate|stdbuf|arch|nice|env|xargs|setsid|ionice|chroot|taskset|chrt|unbuffer|sandbox-exec|doas|pkexec|exec|time|command|nohup|builtin",
+        "timeout|gtimeout|caffeinate|stdbuf|arch|nice|env|xargs|setsid|ionice|chroot|taskset|chrt|unbuffer|sandbox-exec|doas|pkexec|exec|time|command|nohup|builtin|firejail|dbus-run-session|systemd-run|busybox|chronic|fakeroot|setpriv|prlimit|strace|ltrace|unshare|coproc|rustup|mise|asdf|uvx|uv|npx|bunx|pnpx|npm|pnpm|yarn|rimraf",
     )
     .is_match(cmd)
     {
@@ -1389,6 +1394,11 @@ const KNOWN_KINDS: &[&str] = &[
     "disk-wipe-rule",
     "key-file-rule",
     "infra-ask-rules",
+    "unseen-code-rules",
+    "ops-ssm-rules",
+    "ssm-pip-masked",
+    "ssm-wrapper-text-on-server",
+    "decoded-base64",
 ];
 
 /// A `$(...)` or backticks with more of the same simple command after it: its closing `)` or backtick (glued to
@@ -1434,18 +1444,30 @@ fn known_difference(
     }
     // Disk wipes and fork bombs: a rule the Python guard never had, where it allowed the command.
     if reference.stdout.trim().is_empty()
-        && ["wipes or reformats a disk", "a fork bomb"]
-            .iter()
-            .any(|m| rust.stdout.contains(m))
+        && [
+            "wipes or reformats a disk",
+            "a fork bomb",
+            "writes to kernel memory or the kernel's sysrq trigger",
+        ]
+        .iter()
+        .any(|m| rust.stdout.contains(m))
     {
         return Some("disk-wipe-rule");
     }
-    // Key and credential files and auth-token printers: a rule the Python guard never had, where it allowed the
-    // command.
+    // Key and credential files, auth-token printers, secret manager reads, secret uploads, and the persistence and
+    // permission rules: rules the Python guard never had, where it allowed the command.
     if reference.stdout.trim().is_empty()
         && [
             "reading a private key or credential file",
             "prints an auth token",
+            "prints a secret manager value",
+            "sends secrets off the machine",
+            "shadows a privileged command",
+            "sets the setuid or setgid bit",
+            "makes files writable by every user",
+            "writes to a shell startup file",
+            "changes a login or admin-rights file",
+            "changes the ssh client config",
         ]
         .iter()
         .any(|m| rust.stdout.contains(m))
@@ -1463,6 +1485,90 @@ fn known_difference(
         .any(|m| rust.stdout.contains(m))
     {
         return Some("infra-ask-rules");
+    }
+    // Code downloaded or decoded and run, hidden characters and look-alike hosts: rules the Python guard never had,
+    // where it allowed the command.
+    if reference.stdout.trim().is_empty()
+        && [
+            "runs a script it downloads",
+            "runs decoded or clipboard content",
+            "holds hidden Unicode characters",
+            "requests a look-alike host",
+            "opens a reverse shell",
+        ]
+        .iter()
+        .any(|m| rust.stdout.contains(m))
+    {
+        return Some("unseen-code-rules");
+    }
+    // pip named in what a command sends through SSM runs on a server, not here: Rust masks it from the pip rule; the
+    // Python guard matched the raw text.
+    if reference.code == 2
+        && rust.code == 0
+        && rust.stdout.is_empty()
+        && input_command(input).contains("ssm")
+        && (input_command(input).contains("--parameters") || input_command(input).contains(" -- "))
+    {
+        return Some("ssm-pip-masked");
+    }
+    // `ssm SERVER -- 'TEXT'`: the Python guard read TEXT as a local file name (a `.env` path in it blocked); Rust
+    // checks TEXT as the server runs it, where a read that keeps names, hashes or counts passes.
+    if reference.stdout.contains("reading a secrets file")
+        && (rust.stdout.is_empty() || rust.stdout.contains("runs on a server through SSM"))
+        && rx(r"^ssm\s+\S+\s+--\s").is_match(&input_command(input))
+    {
+        return Some("ssm-wrapper-text-on-server");
+    }
+    // Repository deletes, unpublishes, shutdowns, startup items, service stops, container, cluster, storage and
+    // secret store deletes, git rewrites and SSM commands: rules the Python guard never had, where it allowed the
+    // command.
+    if reference.stdout.trim().is_empty()
+        && [
+            "rewrites the history",
+            "changes permissions throughout a .git",
+            "git push --force or --mirror may come",
+            "deletes a hosted repository",
+            "unpublishes, deprecates or yanks",
+            "shuts down, restarts or suspends",
+            "deletes hosted project data",
+            "adds or changes what starts at login",
+            "replaces or removes the user's scheduled jobs",
+            "stops or disables a system service",
+            "deletes container volumes",
+            "stops or removes every container",
+            "removes a running container",
+            "deletes cluster-wide Kubernetes",
+            "deletes cloud storage or backup data",
+            "deletes backups or snapshots",
+            "deletes secrets or a secret store",
+            "runs on a server through SSM",
+            "runs a command on a server as another user",
+            "sends commands to a server through SSM",
+        ]
+        .iter()
+        .any(|m| rust.stdout.contains(m))
+    {
+        return Some("ops-ssm-rules");
+    }
+    // System folders changed recursively, and recursive deletes at a path the guard can't work out (an ask): rules
+    // the Python guard never had, where it allowed the command.
+    if reference.stdout.trim().is_empty()
+        && [
+            "changes system files",
+            "deletes a folder tree at a path the guard can't work out",
+        ]
+        .iter()
+        .any(|m| rust.stdout.contains(m))
+    {
+        return Some("delete-safer-way");
+    }
+    // Base64 written in the command and run (`echo LIT | base64 -d | sh`): Rust decodes it and checks the script
+    // with every rule, where the Python guard allowed the command.
+    if reference.stdout.trim().is_empty()
+        && rust.stdout.contains("\"deny\"")
+        && rx(r"\bbase64\s+(?:-d|--decode|-D)\b").is_match(&input_command(input))
+    {
+        return Some("decoded-base64");
     }
     // Recursive deletes: Rust also blocks relative targets (`.`, `*`, `src`) and finds that delete, and its reason
     // names the Trash; where both block an rm, they name the same targets.

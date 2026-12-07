@@ -20,6 +20,30 @@ use super::interp::{Lang, top_level_split};
 use regex::Regex;
 use std::sync::LazyLock;
 
+/// What an unknown name or piece reads as in strict mode (`strict`), where the usual `x` would hide it.
+pub(super) const UNKNOWN: &str = "\u{0}unknown\u{0}";
+
+thread_local! {
+    static STRICT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with unknown names and pieces read as `UNKNOWN` instead of `x` or nothing, so a caller can tell a value
+/// it fully knows (a path to delete) from one built on something it doesn't.
+pub(super) fn strict<T>(f: impl FnOnce() -> T) -> T {
+    let before = STRICT.with(|s| s.replace(true));
+    let out = f();
+    STRICT.with(|s| s.set(before));
+    out
+}
+
+fn unknown_word() -> String {
+    if STRICT.with(std::cell::Cell::get) {
+        UNKNOWN.to_string()
+    } else {
+        "x".to_string()
+    }
+}
+
 const MAX_VARIANTS: usize = 8;
 const MAX_PER_NAME: usize = 4;
 const MAX_DEPTH: usize = 6;
@@ -112,7 +136,7 @@ fn statements(code: &str) -> Vec<String> {
     out
 }
 
-static ASSIGN: LazyLock<[(Lang, Regex); 7]> = LazyLock::new(|| {
+static ASSIGN: LazyLock<[(Lang, Regex); 10]> = LazyLock::new(|| {
     let r = |s: &str| super::re(s);
     [
         (Lang::Python, r(r"^([A-Za-z_]\w*)\s*(\+?=)\s*([^=].*)$")),
@@ -131,6 +155,12 @@ static ASSIGN: LazyLock<[(Lang, Regex); 7]> = LazyLock::new(|| {
             r(r"^(?:local\s+)?([A-Za-z_]\w*)\s*(=)\s*([^=].*)$"),
         ),
         (Lang::Osa, r(r"^set\s+(\w+)\s+to\s+()(.+)$")),
+        (
+            Lang::Julia,
+            r(r"^(?:(?:local|global|const)\s+)?([A-Za-z_]\w*)\s*(\*?=)\s*([^=].*)$"),
+        ),
+        (Lang::R, r(r"^([A-Za-z_.][\w.]*)\s*(<-|=)\s*([^=].*)$")),
+        (Lang::Pwsh, r(r"^(\$\w+)\s*(\+?=)\s*([^=].*)$")),
     ]
 });
 
@@ -213,6 +243,9 @@ fn split_concat(t: &str, lang: Lang) -> Vec<String> {
         Lang::Perl | Lang::Php => &["."],
         Lang::Lua => &[".."],
         Lang::Osa => &["&"],
+        Lang::Julia => &["*"],
+        Lang::R => &[],
+        Lang::Pwsh => &["+"],
     };
     let chars: Vec<char> = t.chars().collect();
     let mut parts = Vec::new();
@@ -278,6 +311,9 @@ fn list_items(t: &str, lang: Lang) -> Option<Vec<String>> {
             return Some(words.split_whitespace().map(|w| format!("'{w}'")).collect());
         }
     }
+    if lang == Lang::R && t.starts_with("c(") && t.ends_with(')') {
+        return Some(top_level_split(&t[2..t.len() - 1]));
+    }
     let list = (t.starts_with('[') && t.ends_with(']'))
         || (lang == Lang::Perl && t.starts_with('(') && t.ends_with(')'))
         || (lang == Lang::Lua && t.starts_with('{') && t.ends_with('}'));
@@ -331,7 +367,15 @@ pub(super) fn eval(expr: &str, lang: Lang, env: &Env, depth: usize) -> Vec<Val> 
                     .iter()
                     .map(Val::text)
                     .collect();
-                if v.is_empty() { vec![String::new()] } else { v }
+                if v.is_empty() {
+                    vec![if STRICT.with(std::cell::Cell::get) {
+                        UNKNOWN.to_string()
+                    } else {
+                        String::new()
+                    }]
+                } else {
+                    v
+                }
             })
             .collect();
         return product(&texts).into_iter().map(Val::Str).collect();
@@ -423,7 +467,7 @@ fn first_text(expr: &str, lang: Lang, env: &Env, depth: usize) -> String {
     eval(expr, lang, env, depth + 1)
         .first()
         .map(Val::text)
-        .unwrap_or_else(|| "x".to_string())
+        .unwrap_or_else(unknown_word)
 }
 
 /// `" ".join(xs)`, `xs.join(" ")`, perl `join(" ", ...)`, python `"%s" % x` and `"{}".format(x)`.
@@ -560,6 +604,7 @@ pub(super) fn render(t: &str, lang: Lang, env: &Env, depth: usize) -> Option<Str
         let ok = match lang {
             Lang::Node => matches!(q, '"' | '\'' | '`'),
             Lang::Osa => q == '"',
+            Lang::Julia => matches!(q, '"' | '`'),
             _ => matches!(q, '"' | '\''),
         };
         if !ok {

@@ -8,6 +8,9 @@
 //!   `< x.sql`, `source x.sql`), read as `scripts` reads scripts (project or temp folder, 256 KiB). Commands that wipe
 //!   by design (`dropdb`, `mysqladmin drop`, `artisan migrate:fresh`, `rails db:drop`, `prisma migrate reset`, ...)
 //!   and cloud database deletes (`aws rds delete-db-instance`, `gcloud sql instances delete`, `bq rm`) ask too.
+//!   and wipes by other tools (`manage.py flush`, `atlas clusters delete`, `atlas schema clean`, `dbmate drop`,
+//!   `mix ecto.drop`, `flyway clean`, `liquibase drop-all`, `mongorestore --drop`, `pg_restore --clean`, `heroku
+//!   pg:reset`, `neonctl|pscale|turso|supabase` project and database deletes) ask too.
 //!   MySQL on the shared local test container (127.0.0.1, port 3307, a database ending `_test`) doesn't; `localhost`
 //!   doesn't count, as mysql then uses its socket, not the container's port.
 //! - Redis and Valkey `FLUSHALL`/`FLUSHDB` are blocked, not asked (`flush_block`): the shared local test containers
@@ -15,7 +18,8 @@
 //! - Cloud (`cloud_delete`): IaC destroys (`terraform|tofu|terragrunt destroy`, `apply -destroy`, also through
 //!   `TF_CLI_ARGS`; `pulumi destroy`, `pulumi stack rm`, `cdk destroy`, `sst remove`, `serverless remove`) and
 //!   provider deletes (`aws … delete-*|terminate-*|remove-*|deregister-*`, `aws s3 rb`, `gcloud|az … delete`,
-//!   `wrangler … delete`, `fly … destroy`, `railway down`, `kamal remove`). Dry runs and help don't: `plan -destroy`,
+//!   `az account subscription cancel`, `wrangler … delete`, `fly … destroy`, `railway down`, `kamal remove`,
+//!   `doctl … delete`, `heroku apps:destroy`, `fastly|modal … delete`). Dry runs and help don't: `plan -destroy`,
 //!   `pulumi destroy --preview-only`, `aws ec2 … --dry-run`, `--generate-cli-skeleton`, `--help`; later flags win.
 
 use std::sync::LazyLock;
@@ -60,6 +64,10 @@ static FLUSH: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\bflush(?:all|db)\b"))
 static NAMES_DB: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?i)\b(?:use|connect|drop\s+(?:database|schema)(?:\s+if\s+exists)?)\s+[`'\x22]?([\w$-]+)")
 });
+/// A table named with its database (`FROM app.users`, `TRUNCATE TABLE `app`.`t``): group 1 is the database.
+static QUALIFIED_DB: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?i)\b(?:from|into|join|update|table|truncate)\s+(?:table\s+)?`?([\w$]+)`?\.`?\w")
+});
 static TF_ENV: LazyLock<Regex> =
     LazyLock::new(|| re(r"\bTF_CLI_ARGS(?:_apply)?=(?:'([^']*)'|\x22([^\x22]*)\x22|(\S*))"));
 static PATH_WORD: LazyLock<Regex> = LazyLock::new(|| re(r"^[a-z][a-z0-9-]*$"));
@@ -75,7 +83,7 @@ const MAX_TOKENS: usize = 1024;
 /// SQL files one client call reads, includes counted.
 const MAX_FILES: usize = 16;
 /// aws global options that take the next word as their value.
-const AWS_VALUE: &[&str] = &[
+pub(super) const AWS_VALUE: &[&str] = &[
     "--region",
     "--profile",
     "--output",
@@ -188,11 +196,17 @@ fn segment_db(
         return None;
     }
     let (texts, too_big) = client_texts(segs, k, whole, lang, read);
-    if matches!(name, "mysql" | "mariadb")
-        && local_test(name, args)
-        && texts.iter().all(|t| names_test_dbs_only(t))
-    {
-        return None;
+    if matches!(name, "mysql" | "mariadb") {
+        let vars = plain_vars(whole);
+        let (_, _, operands, db) = mysql_options(args);
+        let no_default = db.is_none() && operands.is_empty();
+        // With no default database, some text must name a test one.
+        if local_test(name, args, &vars)
+            && texts.iter().all(|t| names_test_dbs_only(t, &vars, false))
+            && (!no_default || texts.iter().any(|t| names_test_dbs_only(t, &vars, true)))
+        {
+            return None;
+        }
     }
     let found = texts.iter().find_map(|t| match lang {
         Lang::Sql => sql_loss(t),
@@ -333,29 +347,80 @@ fn named_files(arg: &str, lang: Lang) -> Vec<String> {
         .collect()
 }
 
-/// Whether a mysql call points at the shared local test container: host 127.0.0.1, port 3307, and a database whose
-/// name ends `_test` (`-D`, `--database`, else the first operand).
-fn local_test(name: &str, args: &[String]) -> bool {
+/// Values the command gives a name once, as plain text (`S=app_test`, `export S='app_test'`); names given a value
+/// twice, or one the shell builds (`$x`, `$(…)`, backticks), are left out.
+pub(super) fn plain_vars(command: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
+    for (name, raw) in super::shellvals::assignments(command) {
+        let v = raw
+            .strip_prefix('\'')
+            .and_then(|r| r.strip_suffix('\''))
+            .or_else(|| raw.strip_prefix('"').and_then(|r| r.strip_suffix('"')))
+            .unwrap_or(&raw);
+        let v = (!v.contains(['$', '`', '"', '\'', '\\'])).then(|| v.to_string());
+        match out.iter_mut().find(|(n, _)| *n == name) {
+            Some(slot) if slot.1 != v => slot.1 = None,
+            Some(_) => {}
+            None => out.push((name, v)),
+        }
+    }
+    out.into_iter().filter_map(|(n, v)| Some((n, v?))).collect()
+}
+
+/// A word with a `$NAME` or `${NAME}` the command gives a plain value replaced by it; an unknown one stays.
+fn resolve(word: &str, vars: &[(String, String)]) -> String {
+    let name = word
+        .strip_prefix("${")
+        .and_then(|w| w.strip_suffix('}'))
+        .or_else(|| word.strip_prefix('$'));
+    name.and_then(|n| vars.iter().find(|(v, _)| v == n))
+        .map_or_else(|| word.to_string(), |(_, v)| v.clone())
+}
+
+/// Whether a mysql call points at the shared local test container: host 127.0.0.1, port 3307, and no default
+/// database or one whose name ends `_test` (`-D`, `--database`, else the first operand; mysqladmin: the one it
+/// drops). Values the command sets (`-D "$S"` after `S=app_test`) count.
+fn local_test(name: &str, args: &[String], vars: &[(String, String)]) -> bool {
     let (host, port, operands, db) = mysql_options(args);
     let db = if name == "mysqladmin" {
         let at = operands.iter().position(|o| drop_word(o));
-        at.and_then(|i| operands.get(i + 1)).cloned()
+        match at.and_then(|i| operands.get(i + 1)) {
+            Some(d) => Some(d.clone()),
+            None => return false,
+        }
     } else {
         db.or_else(|| operands.first().cloned())
     };
-    host.as_deref() == Some("127.0.0.1")
-        && port.as_deref() == Some("3307")
-        && db.is_some_and(|d| test_db(&d))
+    resolve(host.as_deref().unwrap_or(""), vars) == "127.0.0.1"
+        && resolve(port.as_deref().unwrap_or(""), vars) == "3307"
+        && db.is_none_or(|d| test_db(&resolve(&d, vars)))
 }
 
 fn test_db(name: &str) -> bool {
     name.len() > "_test".len() && name.ends_with("_test")
 }
 
-/// Whether every database the text switches to or drops is a test one (`_test`).
-fn names_test_dbs_only(text: &str) -> bool {
-    let (code, _) = strip(text, false);
-    NAMES_DB.captures_iter(&code).all(|c| test_db(&c[1]))
+/// Whether every database the text switches to, drops or names a table in is a test one (`_test`), with the
+/// command's own values put in; the read-only `information_schema` and `performance_schema` may be named too.
+/// `needs_name`: with no default database, the text must name one.
+fn names_test_dbs_only(text: &str, vars: &[(String, String)], needs_name: bool) -> bool {
+    // Backtick-quoted names (`` `app_test` ``) are names, not strings.
+    let (code, _) = strip(&text.replace('`', ""), false);
+    let mut named = false;
+    let switched = NAMES_DB.captures_iter(&code).all(|c| {
+        named = true;
+        test_db(&resolve(&c[1], vars))
+    });
+    let qualified = QUALIFIED_DB.captures_iter(&code).all(|c| {
+        let d = resolve(&c[1], vars);
+        named |= test_db(&d);
+        test_db(&d)
+            || matches!(
+                d.to_ascii_lowercase().as_str(),
+                "information_schema" | "performance_schema"
+            )
+    });
+    switched && qualified && (named || !needs_name)
 }
 
 /// mysql's `-h`/`--host`, `-P`/`--port`, `-D`/`--database` values and its operands.
@@ -421,7 +486,7 @@ fn wipe_command(tool: &str, args: &[String]) -> Option<String> {
         "dropdb" => Some("dropdb".into()),
         "mysqladmin" => {
             let (_, _, operands, _) = mysql_options(args);
-            (operands.iter().any(|o| drop_word(o)) && !local_test(tool, args))
+            (operands.iter().any(|o| drop_word(o)) && !local_test(tool, args, &[]))
                 .then(|| "mysqladmin drop".into())
         }
         "artisan" => first_task(&|a| {
@@ -460,6 +525,135 @@ fn wipe_command(tool: &str, args: &[String]) -> Option<String> {
             .starts_with(&["db", "reset"])
             .then(|| "supabase db reset".into()),
         "bq" => args.iter().any(|a| a == "rm").then(|| "bq rm".into()),
+        // Django's `flush` empties every table; `reset_db` (django-extensions) drops the database.
+        "manage.py" | "django-admin" => first_task(&|a| matches!(a, "flush" | "reset_db")),
+        "python" | "python3" => {
+            let rest = match args {
+                [m, d, rest @ ..] if m == "-m" && d == "django" => rest,
+                [f, rest @ ..] if pyfs::basename(f) == "manage.py" => rest,
+                _ => return None,
+            };
+            rest.iter()
+                .find(|a| matches!(a.as_str(), "flush" | "reset_db"))
+                .map(|t| format!("django {t}"))
+        }
+        "atlas" => {
+            let pos = positional(args);
+            if pos.starts_with(&["schema", "clean"]) && !args.iter().any(|a| a == "--dry-run") {
+                Some("atlas schema clean".into())
+            } else {
+                match pos.as_slice() {
+                    [
+                        kind @ ("clusters" | "cluster" | "serverless"),
+                        op @ ("delete" | "rm"),
+                        ..,
+                    ] => Some(format!("atlas {kind} {op}")),
+                    _ => None,
+                }
+            }
+        }
+        "dbmate" => positional(args)
+            .contains(&"drop")
+            .then(|| "dbmate drop".into()),
+        "mix" => first_task(&|a| matches!(a, "ecto.drop" | "ecto.reset")),
+        "flyway" => (positional(args).contains(&"clean")
+            && !args
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case("-cleanDisabled=true")))
+        .then(|| "flyway clean".into()),
+        "liquibase" => first_task(&|a| matches!(a, "drop-all" | "dropAll")),
+        "sequelize" | "sequelize-cli" => first_task(&|a| a == "db:drop"),
+        "typeorm" | "typeorm-ts-node-commonjs" | "typeorm-ts-node-esm" => {
+            first_task(&|a| a == "schema:drop")
+        }
+        "neonctl" | "neon" => match positional(args).as_slice() {
+            [
+                kind @ ("projects" | "project" | "branches" | "branch"),
+                op @ ("delete" | "reset"),
+                ..,
+            ] => Some(format!("{tool} {kind} {op}")),
+            _ => None,
+        },
+        "pscale" => match positional(args).as_slice() {
+            [
+                kind @ ("database" | "db" | "branch"),
+                op @ ("delete" | "rm"),
+                ..,
+            ] => Some(format!("pscale {kind} {op}")),
+            _ => None,
+        },
+        "turso" => match positional(args).as_slice() {
+            [kind @ ("db" | "group"), "destroy", ..] => Some(format!("turso {kind} destroy")),
+            _ => None,
+        },
+        "heroku" => first_task(&|a| matches!(a, "pg:reset" | "pg:copy" | "pg:backups:restore"))
+            .or_else(|| {
+                // A data add-on (Postgres, Redis, …); a logging add-on holds nothing to lose.
+                let data = args.iter().any(|a| {
+                    let a = a.to_ascii_lowercase();
+                    [
+                        "postgres", "redis", "mysql", "mongo", "kafka", "cleardb", "jawsdb",
+                    ]
+                    .iter()
+                    .any(|d| a.contains(d))
+                });
+                first_task(&|a| matches!(a, "addons:destroy" | "addons:remove")).filter(|_| data)
+            }),
+        "mongorestore" => (args.iter().any(|a| a == "--drop")
+            && last_bool(args, &["--dryRun"], false) != Some(true))
+        .then(|| "mongorestore --drop".into()),
+        "pg_restore"
+            if args.iter().any(|a| {
+                a == "-d"
+                    || a.starts_with("--dbname")
+                    || (a.starts_with("-d") && !a.starts_with("--"))
+            }) =>
+        {
+            args.iter()
+                .take_while(|a| *a != "--")
+                .any(|a| {
+                    a == "--clean"
+                        || (!a.starts_with("--")
+                            && a.starts_with('-')
+                            && a[1..]
+                                .chars()
+                                .take_while(|c| !"dfFIjLnNPStTUhp".contains(*c))
+                                .any(|c| c == 'c'))
+                })
+                .then(|| "pg_restore --clean".into())
+        }
+        "firebase" => {
+            first_task(&|a| matches!(a, "firestore:databases:delete" | "database:remove")).or_else(
+                || {
+                    // One document is a routine edit; a whole collection or every one is not.
+                    let all = args
+                        .iter()
+                        .any(|a| matches!(a.as_str(), "--all-collections" | "-r" | "--recursive"));
+                    first_task(&|a| a == "firestore:delete").filter(|_| all)
+                },
+            )
+        }
+        "cbt" => first_task(&|a| {
+            matches!(
+                a,
+                "deletetable" | "deleteinstance" | "deleteallrows" | "deletefamily"
+            )
+        }),
+        "databricks" => {
+            let pos = positional(args);
+            pos.windows(2)
+                .find(|w| {
+                    matches!(w[0], "catalogs" | "schemas" | "metastores" | "tables")
+                        && w[1] == "delete"
+                })
+                .map(|w| format!("databricks {} delete", w[0]))
+        }
+        "doctl" => {
+            let pos = positional(args);
+            (pos.first() == Some(&"databases")
+                && pos.iter().take(3).any(|w| matches!(*w, "delete" | "rm")))
+            .then(|| "doctl databases delete".into())
+        }
         _ => None,
     }
 }
@@ -473,7 +667,7 @@ fn positional(args: &[String]) -> Vec<&str> {
 
 /// The tool a simple command runs behind a package runner (`npx cdk`, `pnpm exec prisma`, `bundle exec rails`,
 /// `php artisan`), and its arguments.
-fn tool_words(seg: &[String]) -> (&str, &[String]) {
+pub(super) fn tool_words(seg: &[String]) -> (&str, &[String]) {
     let mut i = 0;
     while i < seg.len() {
         match pyfs::basename(&seg[i]) {
@@ -509,7 +703,7 @@ fn tool_words(seg: &[String]) -> (&str, &[String]) {
 
 /// The last value of a boolean flag: `NAME` alone is true, `NAME=v` as Go and Python CLIs parse it (`true`/`false`,
 /// `1`/`0`, `t`/`f`, `yes`/`no`, any case); a value that doesn't parse counts as `unparsed`. None if absent.
-fn last_bool(args: &[String], names: &[&str], unparsed: bool) -> Option<bool> {
+pub(super) fn last_bool(args: &[String], names: &[&str], unparsed: bool) -> Option<bool> {
     let mut v = None;
     for a in args {
         if a == "--" {
@@ -530,7 +724,7 @@ fn last_bool(args: &[String], names: &[&str], unparsed: bool) -> Option<bool> {
     v
 }
 
-fn help(args: &[String], names: &[&str]) -> bool {
+pub(super) fn help(args: &[String], names: &[&str]) -> bool {
     last_bool(args, names, false) == Some(true)
 }
 
@@ -650,8 +844,10 @@ fn provider(tool: &str, args: &[String]) -> Option<(String, bool)> {
             if help(args, &["--help", "-h"]) {
                 return None;
             }
-            let path = command_path(args, &["delete", "help"])?;
-            if path.last() == Some(&"help") {
+            let path = command_path(args, &["delete", "help", "cancel"])?;
+            if path.last() == Some(&"help")
+                || (path.last() == Some(&"cancel") && path != ["account", "subscription", "cancel"])
+            {
                 return None;
             }
             let db = tool == "gcloud"
@@ -659,11 +855,18 @@ fn provider(tool: &str, args: &[String]) -> Option<(String, bool)> {
                 && (path.contains(&"instances") || path.contains(&"databases"));
             Some((format!("{tool} {}", path.join(" ")), db))
         }
-        "wrangler" | "fly" | "flyctl" | "railway" | "kamal" => {
+        "heroku" => args
+            .iter()
+            .find(|a| matches!(a.as_str(), "apps:destroy" | "destroy"))
+            .filter(|_| !help(args, &["--help", "-h"]))
+            .map(|a| (format!("heroku {a}"), false)),
+        "wrangler" | "fly" | "flyctl" | "railway" | "kamal" | "doctl" | "fastly" | "modal" => {
             let (hits, helps): (&[&str], &[&str]) = match tool {
                 "wrangler" => (&["delete"], &["--help", "-h"]),
                 "fly" | "flyctl" => (&["destroy"], &["--help", "-h"]),
                 "railway" => (&["down", "delete"], &["--help", "-h"]),
+                "doctl" => (&["delete", "rm"], &["--help", "-h"]),
+                "fastly" | "modal" => (&["delete"], &["--help", "-h"]),
                 _ => (&["remove"], &["--help"]),
             };
             if help(args, helps)
@@ -1252,6 +1455,24 @@ mod tests {
         };
         let cloud = |s: &str| Some((s.to_string(), false));
         assert_eq!(
+            p("doctl compute droplet delete web-1 --force"),
+            cloud("doctl compute droplet delete")
+        );
+        assert_eq!(p("doctl compute droplet list"), None);
+        assert_eq!(
+            p("az account subscription cancel --id x --yes"),
+            cloud("az account subscription cancel")
+        );
+        assert_eq!(p("az vm cancel x"), None);
+        assert_eq!(
+            p("heroku apps:destroy --app a --confirm a"),
+            cloud("heroku apps:destroy")
+        );
+        assert_eq!(
+            p("fastly service delete --service-id x --force"),
+            cloud("fastly service delete")
+        );
+        assert_eq!(
             p("aws ec2 terminate-instances --instance-ids i-1"),
             cloud("aws ec2 terminate-instances")
         );
@@ -1363,26 +1584,158 @@ mod tests {
     }
 
     #[test]
+    fn more_wipe_commands() {
+        let wipe = |s: &str| {
+            let seg = w(s);
+            let (tool, args) = tool_words(&seg);
+            wipe_command(tool, args)
+        };
+        for (cmd, want) in [
+            ("python manage.py flush --noinput", "django flush"),
+            ("python3 -m django flush", "django flush"),
+            ("./manage.py reset_db", "manage.py reset_db"),
+            ("django-admin flush", "django-admin flush"),
+            (
+                "atlas clusters delete prod --force",
+                "atlas clusters delete",
+            ),
+            ("atlas serverless rm prod", "atlas serverless rm"),
+            ("atlas schema clean -u mysql://x/app", "atlas schema clean"),
+            ("dbmate --url postgres://db/app drop", "dbmate drop"),
+            ("mix ecto.drop -f", "mix ecto.drop"),
+            ("flyway -cleanDisabled=false clean", "flyway clean"),
+            ("liquibase drop-all", "liquibase drop-all"),
+            ("npx sequelize db:drop", "sequelize db:drop"),
+            ("neonctl branches delete dev", "neonctl branches delete"),
+            (
+                "pscale database delete app --force",
+                "pscale database delete",
+            ),
+            ("turso db destroy app -y", "turso db destroy"),
+            (
+                "heroku pg:reset DATABASE_URL --confirm app",
+                "heroku pg:reset",
+            ),
+            (
+                "heroku addons:destroy heroku-postgresql --confirm app",
+                "heroku addons:destroy",
+            ),
+            ("mongorestore --drop dump/", "mongorestore --drop"),
+            ("pg_restore -cC -d app dump.bin", "pg_restore --clean"),
+            (
+                "firebase firestore:delete --all-collections",
+                "firebase firestore:delete",
+            ),
+            ("cbt -instance inst deletetable users", "cbt deletetable"),
+            (
+                "databricks schemas delete a.b --force",
+                "databricks schemas delete",
+            ),
+            ("doctl databases db delete c1 app", "doctl databases delete"),
+        ] {
+            assert_eq!(wipe(cmd).as_deref(), Some(want), "{cmd}");
+        }
+        for cmd in [
+            "python manage.py migrate",
+            "python manage.py sqlflush",
+            "atlas schema inspect -u mysql://x/app",
+            "atlas schema clean --dry-run -u mysql://x/app",
+            "flyway -cleanDisabled=true clean",
+            "mix ecto.migrate",
+            "heroku addons:destroy papertrail --confirm app",
+            "mongorestore dump/",
+            "mongorestore --dryRun --drop dump/",
+            "pg_restore --clean -f restore.sql dump.bin",
+            "pg_restore -C -d app dump.bin",
+            "firebase firestore:delete users/alice",
+            "doctl databases list",
+        ] {
+            assert_eq!(wipe(cmd), None, "{cmd}");
+        }
+    }
+
+    #[test]
     fn local_test_container() {
         assert!(local_test(
             "mysql",
-            &w("-h127.0.0.1 -P3307 -uroot app_test")
+            &w("-h127.0.0.1 -P3307 -uroot app_test"),
+            &[]
         ));
         assert!(!local_test(
             "mysql",
-            &w("--host=localhost --port 3307 -D app_test")
+            &w("--host=localhost --port 3307 -D app_test"),
+            &[]
         ));
         assert!(local_test(
             "mysql",
-            &w("-h 127.0.0.1 -P 3307 -u root app_feature_test -e x")
+            &w("-h 127.0.0.1 -P 3307 -u root app_feature_test -e x"),
+            &[]
         ));
-        assert!(!local_test("mysql", &w("-h127.0.0.1 -P3306 app_test")));
-        assert!(!local_test("mysql", &w("-h127.0.0.1 -P3307 app")));
-        assert!(!local_test("mysql", &w("-h10.0.0.5 -P3307 app_test")));
-        assert!(!local_test("mysql", &w("-P3307 app_test")));
-        assert!(!local_test("mysql", &w("-h127.0.0.1 -P3307 _test")));
-        assert!(names_test_dbs_only("DROP DATABASE app_test; USE app_test"));
-        assert!(!names_test_dbs_only("USE prod; DROP TABLE users"));
+        assert!(!local_test("mysql", &w("-h127.0.0.1 -P3306 app_test"), &[]));
+        assert!(!local_test("mysql", &w("-h127.0.0.1 -P3307 app"), &[]));
+        assert!(!local_test("mysql", &w("-h10.0.0.5 -P3307 app_test"), &[]));
+        assert!(!local_test("mysql", &w("-P3307 app_test"), &[]));
+        assert!(!local_test("mysql", &w("-h127.0.0.1 -P3307 _test"), &[]));
+        assert!(names_test_dbs_only(
+            "DROP DATABASE app_test; USE app_test",
+            &[],
+            false
+        ));
+        assert!(!names_test_dbs_only(
+            "USE prod; DROP TABLE users",
+            &[],
+            false
+        ));
+    }
+
+    #[test]
+    fn local_test_values_and_no_default_database() {
+        let vars = plain_vars("S=app_scratch_test; P=3307; X=$(date); Y=a; Y=b; export Q='q_test'");
+        assert_eq!(
+            vars,
+            [
+                ("S".to_string(), "app_scratch_test".to_string()),
+                ("P".to_string(), "3307".to_string()),
+                ("Q".to_string(), "q_test".to_string()),
+            ]
+        );
+        assert!(local_test(
+            "mysql",
+            &w("-h127.0.0.1 -P$P -uroot -D $S"),
+            &vars
+        ));
+        assert!(local_test(
+            "mysql",
+            &w("-h127.0.0.1 -P3307 -uroot -N -e x"),
+            &vars
+        ));
+        assert!(!local_test("mysql", &w("-h127.0.0.1 -P3307 -D $X"), &vars));
+        assert!(!local_test(
+            "mysqladmin",
+            &w("-h127.0.0.1 -P3307 status"),
+            &vars
+        ));
+        // No default database: the text must name a test one, and name nothing else.
+        assert!(names_test_dbs_only("DROP DATABASE $S", &vars, true));
+        assert!(names_test_dbs_only(
+            "select table_name from information_schema.tables where table_schema='$S'; DROP DATABASE `$S`",
+            &vars,
+            true
+        ));
+        assert!(!names_test_dbs_only("DROP DATABASE $Y", &vars, true));
+        assert!(!names_test_dbs_only("DROP DATABASE $X", &vars, true));
+        assert!(!names_test_dbs_only("TRUNCATE app.users", &vars, true));
+        assert!(!names_test_dbs_only("DELETE FROM users", &vars, true));
+        assert!(!names_test_dbs_only(
+            "DROP DATABASE $S; DELETE FROM app.users",
+            &vars,
+            true
+        ));
+        assert!(names_test_dbs_only(
+            "TRUNCATE TABLE app_test.users",
+            &vars,
+            true
+        ));
     }
 
     #[test]

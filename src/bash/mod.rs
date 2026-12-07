@@ -23,23 +23,57 @@
 //!   9. Wiping a disk, partition or volume (`mkfs`, `diskutil erase*`, `dd of=/dev/…`, `zpool destroy`, ...) and fork
 //!      bombs: Rust only (`disk_wipe`).
 //!  10. Reading a private key or credential file (`cat ~/.ssh/id_rsa`, `base64 server.pem`, `cat ~/.aws/credentials`,
-//!      `tar czf k.tgz ~/.ssh`, `open("~/.ssh/id_rsa")` in inline or stdin interpreter code), and printing an auth
-//!      token (`gh auth token`, `gcloud auth print-access-token`, `security find-generic-password -w`, `aws configure
-//!      get aws_secret_access_key`). Using a key stays allowed (`ssh -i`, `ssh-add`, `git`, `curl --key`), and so do
-//!      `ls`, `stat`, `chmod` and public keys and certificates. Rust only (`key_files`).
+//!      `tar czf k.tgz ~/.ssh`, `open("~/.ssh/id_rsa")` in inline or stdin interpreter code). Using a key stays
+//!      allowed (`ssh -i`, `ssh-add`, `git`, `curl --key`), and so do `ls`, `stat`, `chmod` and public keys and
+//!      certificates. Rust only (`key_files`).
 //!  11. Redis and Valkey `FLUSHALL`/`FLUSHDB`, on any host: Rust only (`infra::flush_block`).
+//!  12. Requests to a look-alike host, one of whose labels mixes Latin with Cyrillic or Greek letters (plain,
+//!      percent-encoded or punycode): Rust only (`lookalike`).
+//!  13. A secret manager value or auth token printed straight through; captured or used it is allowed (`secrets`).
+//!  14. A secret source feeding a network sink in one command (`secrets::upload_reason`).
+//!  15. Interpreter code printing the whole environment, and `xargs -a .env` (`env_code`).
+//!  16. A privileged-command shadow in a PATH folder, a setuid/setgid mode, a login file change (`persist`).
+//!  17. Deleting a hosted repository, unpublishing a package, shutting down or restarting the machine, `chmod -R` on a
+//!      `.git` folder: Rust only (`ops::block`).
+//!  18. Commands sent to a server through SSM (`aws ssm send-command|start-session`, `ssm SERVER -- CMD`) that a
+//!      damage, persistence or privacy rule stops or asks about (`ssm::SERVER_RULES`; rule sites use `block!`), and
+//!      `ssm SERVER USER -- CMD`: Rust only (`ssm`, `shellvals`, `check_server`).
+//!  19. Recursive deletes from interpreter code (`fs.rmSync(…, {recursive: true})`, `shutil.rmtree`,
+//!      `FileUtils.rm_rf`, perl `remove_tree`/`File::Find` unlinks, julia and R recursive deletes, PowerShell
+//!      `Remove-Item -Recurse`, `npx rimraf`), checked as `rm -rf` of each target (`deletes::code_deletes`), and
+//!      `… | xargs rm -rf` on input the guard can't see unless every path is in a temp folder (`deletes`). Rust only.
+//!  20. Recursive delete, move, `chmod -R`, `chown -R` (also `rsync --delete`, `find -exec chmod`) of `/`, `/etc`,
+//!      `/usr`, `/bin`, `/sbin`, `/System`, `/Library`, `/private` or anything in them (`deletes::system_files_reason`).
+//!      Writes to kernel memory or the sysrq trigger (`disk_wipe`). Rust only.
+//!  21. A reverse shell: a shell wired to a network connection (`/dev/tcp`, `nc -e`, `socat EXEC:`, an
+//!      interactive shell piped to a network client, interpreter code handing a socket to a shell): Rust only
+//!      (`revshell`).
 //!
 //! Asks for approval instead (Claude Code shows a dialog), when no rule above blocks; Rust only:
 //!   - git commands that would lose work: discards and cleans only when `git status` shows something to lose,
 //!     `stash clear`, `reflog expire` and `gc --prune` to now always (`git_rules`);
-//!   - scripts downloaded and run in the same command (`curl … | sh`), and printing a secret-looking variable
-//!     (`fetch_env`);
+//!   - code downloaded and run in the same command (`curl … | sh`, saved, unpacked or captured and then run,
+//!     `fetch().then(eval)`), decoded or clipboard content run (`base64 -d | sh`, `eval "$(pbpaste)"`), and hidden
+//!     Unicode characters (bidi controls; zero-width ones outside quotes) (`unseen`); printing a secret-looking
+//!     variable (`fetch_env`);
 //!   - database commands that lose data: SQL `DROP`, `TRUNCATE`, `DELETE` with no or an always-true `WHERE` and
 //!     `ALTER TABLE … DROP COLUMN` read from a client's arguments, stdin and `.sql` files, Mongo `dropDatabase()` and
 //!     `deleteMany({})`, `dropdb`, `migrate:fresh`, `rails db:drop`, cloud database deletes; not
 //!     MySQL on the local test container (127.0.0.1:3307, a `_test` database) (`infra`);
 //!   - cloud resource deletes: `terraform destroy`, `apply -destroy` (also through `TF_CLI_ARGS`), `pulumi destroy`,
-//!     `aws … delete-*|terminate-*`, `gcloud|az … delete`; not plans, dry runs or help (`infra`).
+//!     `aws … delete-*|terminate-*`, `gcloud|az … delete`; not plans, dry runs or help (`infra`);
+//!   - interpreter code printing a secret-looking variable (`env_code`);
+//!   - a world-writable mode, a shell startup file write in the real home, a `~/.ssh/config` change (`persist`);
+//!   - hosted project data deletes, startup items and crontab changes, service stops, container volume deletes and
+//!     removing every (or a self-restarting running) container, cluster-wide Kubernetes deletes, cloud storage,
+//!     backup, snapshot and secret store deletes (`ops::ask`);
+//!   - git history rewrites (`filter-branch`, `filter-repo`) and prunes to now in any option form (`git_rules`);
+//!   - SSM calls whose commands the guard can't read (`ssm`);
+//!   - a recursive delete in interpreter code given inline or on stdin whose target the guard can't work out
+//!     (`shutil.rmtree(input())`; `deletes`).
+//!
+//! A subagent's call (hook input with `agent_id`) blocks where the main loop would ask: its dialog pops up in the main
+//! screen with Yes preselected, so it can take a keystroke meant for something else.
 //!
 //! Every rule also holds inside strings run as commands, nested or not: `bash -c STRING` (sh, zsh, dash, ksh; `-lc`,
 //! `-ec` too; after env, timeout or xargs options), `eval ARG...`, here-strings fed to a shell, `source` or `.`, and
@@ -63,10 +97,13 @@
 //! sg, find -exec, watch/script/flock/env -S), for the command again with the values of variables it sets put in
 //! (`c='sudo ls'; bash -c "$c"`), for scripts it writes and then runs (`cat > run.sh <<EOF ...; bash run.sh`), and
 //! for script files on disk it runs inside the project or a temp folder (`scripts`: `bash scripts/x.sh`,
-//! `cat x | bash`, 256 KiB cap). Rust only, all checked after the rest of the command passed.
+//! `cat x | bash`, `bash -c "$(cat x)"`, `source <(cat x)`, 256 KiB cap). Rust only, all checked after the rest of
+//! the command passed.
 //!
-//! Commands run by interpreter code (perl, python, node/bun/deno, ruby, php, lua, osascript), inline, on stdin or
-//! in a script file, are checked too (`interp`).
+//! Commands run by interpreter code (perl, python, ipython, node/bun/deno/tsx, ruby, php, lua, osascript, julia, R,
+//! PowerShell; also versioned, `.exe` and upper-case names, and `$(asdf|mise which X)`), inline, on stdin or in a
+//! script file, are checked too (`interp`). Loop words are checked one by one (`for p in /tmp/a ~; do rm -rf "$p";
+//! done`, `printf … | while read p`; `loop_variants`), and so is what an `xargs` runs with input it can see.
 //!
 //! Command substitutions inside double quotes and backticks are checked too (`substitutions`); `[[ ... ]]`,
 //! `[ ! ... ]` and `test ! ...` stay one test command (`test_word`), so naming a `.env` there only tests it; pip is
@@ -77,14 +114,24 @@
 //! script files the command runs (see `scripts`).
 
 mod context;
+mod deletes;
 mod disk_wipe;
+mod env_code;
 mod fetch_env;
 mod filters;
 mod git_rules;
 mod infra;
 mod interp;
 mod key_files;
+mod lookalike;
+mod ops;
+mod persist;
+mod revshell;
 mod scripts;
+mod secrets;
+mod shellvals;
+mod ssm;
+mod unseen;
 mod values;
 mod wrappers;
 mod zsh_modifier;
@@ -236,16 +283,37 @@ static PIP: LazyLock<Regex> =
 
 pub const NOT_TEXT: &str = "guard-bash: couldn't check this command (input not text); allowed.";
 pub const PIP_MESSAGE: &str = "Do not use pip. Use uv instead. Example: uv add <packages>";
+/// Appended when an ask comes from a subagent's call, which blocks instead.
+const SUBAGENT_ASK: &str = "A subagent can't get approval: don't run it another way; report the exact command to the main session, which runs it where the person sees the approval dialog.";
 /// Python's recursion limit made deep nesting a RecursionError (a crash: blocked). Rust would overflow its stack
 /// and abort, which Claude Code treats as a non-blocking error, so deep nesting is a crash here too.
 const MAX_DEPTH: usize = 400;
 /// The most pieces (the command, nested strings, heredoc bodies, scripts) one check reads before it blocks.
 const MAX_CHECKS: usize = 20_000;
+/// The most wall-clock time one check spends before it blocks (above the git and docker subprocess budget): a hook
+/// past Claude Code's timeout lets the command run.
+const MAX_CHECK_TIME: std::time::Duration = std::time::Duration::from_secs(10);
 
 thread_local! {
     /// The first approval reason a rule noted in this hook call (`note_ask`): the verdict is "ask" when no rule blocks.
     static ASK: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STARTED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    /// Script texts already checked clean in this hook call (file, text hash, cwd, home, mode, context): the variants
+    /// of one command (loop values, flattened substitutions) would otherwise re-check the same script at every level.
+    /// The value is the ask the script raised, if it was the first one, so a cache hit raises it again.
+    static SCRIPTS_CLEAN: std::cell::RefCell<ScriptCache> = std::cell::RefCell::new(ScriptCache::new());
+}
+
+/// A checked script: (file, text hash, cwd, home, mode, variables and written files) → the ask it raised.
+type ScriptKey = (String, u64, String, Option<String>, String, u64);
+type ScriptCache = std::collections::HashMap<ScriptKey, Option<String>>;
+
+fn text_hash(t: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    t.hash(&mut h);
+    h.finish()
 }
 
 /// A failure that blocks the command (Python: any exception other than the parse error).
@@ -412,6 +480,9 @@ fn printed_words(body: &str) -> Option<String> {
     let [(seg, _)] = segs.as_slice() else {
         return None;
     };
+    if let Some(w) = located_program(seg) {
+        return Some(w);
+    }
     if !contains(PRINTERS, pyfs::basename(&seg[0])) {
         return None;
     }
@@ -432,6 +503,36 @@ fn printed_words(body: &str) -> Option<String> {
         }
     }
     (!words.is_empty()).then(|| words.join(" "))
+}
+
+/// The program a lookup prints the path of, as its name (Rust only): `asdf|mise|pyenv|rbenv|nodenv|goenv which X`,
+/// `xcrun --find X` (`-f`, also with `--sdk S`), `which X`, `command -v X`, `type -P X`; and `pwd` as `.`. So
+/// `$(asdf which python3) -c CODE` runs python3 code and `rm -rf "$(pwd)"` deletes the current folder.
+fn located_program(seg: &[String]) -> Option<String> {
+    let verb = pyfs::basename(&seg[0]);
+    let args = strip_redirs(&seg[1..]);
+    let named = |w: &String| (!w.starts_with('-')).then(|| pyfs::basename(w).to_string());
+    match verb {
+        "pwd" if args.iter().all(|a| a.starts_with('-')) => Some(".".into()),
+        "asdf" | "mise" | "rtx" | "pyenv" | "rbenv" | "nodenv" | "goenv" | "jenv" | "plenv" => {
+            match args.as_slice() {
+                [sub, name, ..] if sub == "which" => named(name),
+                _ => None,
+            }
+        }
+        "xcrun" => {
+            let at = args.iter().position(|a| a == "--find" || a == "-f")?;
+            args.get(at + 1).and_then(named)
+        }
+        "which" => match args.as_slice() {
+            [name] => named(name),
+            _ => None,
+        },
+        "command" | "type" if args.len() == 2 && matches!(args[0].as_str(), "-v" | "-P" | "-p") => {
+            named(&args[1])
+        }
+        _ => None,
+    }
 }
 
 fn jq_filter_index(verb: &str, args: &[String]) -> Option<usize> {
@@ -968,6 +1069,7 @@ fn interp_file_commands(raw_segs: &[Vec<String>], cwd: &Cwd) -> Vec<String> {
         let Some(lang) = lang else { continue };
         if scripts::enter(&canon) {
             out.extend(interp::code_commands(lang, &text));
+            out.extend(deletes::code_deletes(lang, &text, false));
             scripts::leave(&canon);
         }
     }
@@ -1351,6 +1453,10 @@ fn piped_scripts(segs: &[(Vec<String>, String)]) -> Vec<String> {
         // `system` on the way run commands themselves.
         let mut chain: Vec<Vec<String>> = Vec::new();
         for (next, next_sep) in &segs[i + 1..] {
+            // A stage that prints its own lines ignores its input, and its own walk starts there.
+            if printed_lines(next).is_some() || past_deadline() {
+                break;
+            }
             out.extend(filters::executed(next, Some(&lines.join("\n"))));
             if runs_stdin(next) {
                 for text in filters::outputs(&chain, &lines.join("\n")) {
@@ -1385,6 +1491,12 @@ fn not_read_indices(verb: &str, args: &[String]) -> HashSet<usize> {
         written.insert(f);
     }
     written.extend(search_pattern_indices(verb, args));
+    // `ssm SERVER -- COMMAND`: the command runs on the server and is checked there.
+    if verb == "ssm" {
+        if let Some(dash) = args.iter().position(|a| a == "--") {
+            written.extend(dash + 1..args.len());
+        }
+    }
     // The first pass reads a case arm's end (`;;`) as a word: what follows it, up to the `)`, is the next arm's
     // pattern.
     if let Some(end) = args
@@ -1581,7 +1693,15 @@ const REBUILDABLE: [&str; 9] = [
 /// none to resolve against it is unsafe. Unexpanded variables (`"$dir"`), substitutions (`$(mktemp -d)/x`) and
 /// find's `{}` stay unchecked, as before.
 fn delete_target_unsafe(arg: &str, cwd: &Cwd, cds: &[String]) -> Result<bool, Crash> {
-    let p = home_path(arg);
+    // `$PWD` is the folder the command runs in (Rust only).
+    let arg = match ["$PWD", "${PWD}"].iter().find_map(|v| {
+        arg.strip_prefix(v)
+            .filter(|r| r.is_empty() || r.starts_with('/'))
+    }) {
+        Some(rest) => format!(".{rest}"),
+        None => arg.to_string(),
+    };
+    let p = home_path(&arg);
     if p.starts_with('/') {
         return Ok(!TEMP_ITEM.is_match(&pyfs::realpath(&p).map_err(Crash)?));
     }
@@ -1688,6 +1808,13 @@ fn find_delete_starts(args: &[String]) -> Option<Vec<String>> {
 
 /// arg with a leading ~, $HOME or ${HOME} replaced by the home folder; other args unchanged.
 fn home_path(arg: &str) -> String {
+    // `${HOME:?}`, `${HOME?}`, `${HOME:-x}`, `${HOME=x}`: the home whenever it is set (Rust only).
+    static GUARDED: LazyLock<Regex> = LazyLock::new(|| re(r"^\$\{HOME:?[?=-][^}]*\}"));
+    if arg.starts_with("${HOME") {
+        if let Some(m) = GUARDED.find(arg) {
+            return home_path(&format!("$HOME{}", &arg[m.end()..]));
+        }
+    }
     for start in ["~", "$HOME", "${HOME}"] {
         if arg == start || arg.starts_with(&format!("{start}/")) {
             // The `HOME=` the command around this one ran it with (Rust only), else the real home.
@@ -1779,6 +1906,9 @@ fn pip_in_nested_mode(command: &str, cwd: &Cwd, depth: usize, expand: bool) -> b
     if depth > MAX_DEPTH {
         return false; // check() already crashed (blocked) at this depth
     }
+    // What it sends through SSM runs on a server: not this Mac's pip.
+    let masked = ssm::mask(command);
+    let command: &str = &masked;
     let _frame = context::push(command, cwd_str(cwd));
     let (command, bodies, mut written) = split_heredocs(command, true);
     context::add_written(&written);
@@ -1821,7 +1951,13 @@ fn pip_in_nested_mode(command: &str, cwd: &Cwd, depth: usize, expand: bool) -> b
     more.extend(substitutions(&command));
     more.extend(interp_file_commands(&raw_segs, cwd));
     let segs = segments_with_seps(raw);
-    let disk = files_run(&raw_segs, &[], &segs, &[], &written);
+    let mut disk = files_run(&raw_segs, &[], &segs, &[], &written);
+    disk.extend(
+        scripts::built_from_files(&command)
+            .into_iter()
+            .filter(|f| !written.iter().any(|(w, _)| same_path(w, f)))
+            .map(|f| (f, true, Vec::new(), None)),
+    );
     // Each simple command with its keywords, wrappers and assignments dropped (`then pip install`, `X=1 pip
     // install`, `{ pip install`): block-pip's pattern only matched at a line start or after ; & |.
     if segs.iter().any(|(s, _)| PIP.is_match(&s.join(" "))) {
@@ -1980,27 +2116,34 @@ fn files_run(
         .enumerate()
         .filter_map(|(i, s)| runs_file(s).map(|(f, e)| (f, e, Vec::new(), home(raw_homes, i))))
         .collect();
-    // `cat FILE | [filters |] bash`.
+    // `cat FILE | [filters |] bash`. The first stage after each that runs its input, within its pipeline, found in
+    // one pass from the end (a long pipeline is linear, not quadratic).
+    let mut runner: Vec<Option<usize>> = vec![None; segs.len()];
+    let mut next: Option<usize> = None;
+    for (j, (seg, sep)) in segs.iter().enumerate().rev() {
+        if sep != "|" {
+            next = None;
+        }
+        runner[j] = next;
+        if runs_stdin(seg) {
+            next = Some(j);
+        }
+    }
     for (i, (seg, sep)) in segs.iter().enumerate() {
         if sep != "|" || pyfs::basename(&seg[0]) != "cat" {
             continue;
         }
-        let mut chain: Vec<Vec<String>> = Vec::new();
-        for (k, (next, next_sep)) in segs[i + 1..].iter().enumerate() {
-            if runs_stdin(next) {
-                let h = home(seg_homes, i + 1 + k);
-                out.extend(
-                    strip_redirs(&seg[1..])
-                        .into_iter()
-                        .filter(|a| !a.starts_with('-'))
-                        .map(|a| (a, true, chain.clone(), h.clone())),
-                );
-                break;
-            }
-            if next_sep != "|" {
-                break;
-            }
-            chain.push(next.clone());
+        let Some(j) = runner[i] else { continue };
+        let chain: Vec<Vec<String>> = segs[i + 1..j].iter().map(|(s, _)| s.clone()).collect();
+        let h = home(seg_homes, j);
+        out.extend(
+            strip_redirs(&seg[1..])
+                .into_iter()
+                .filter(|a| !a.starts_with('-'))
+                .map(|a| (a, true, chain.clone(), h.clone())),
+        );
+        if past_deadline() {
+            break;
         }
     }
     for (k, rs) in raw_segs.iter().enumerate() {
@@ -2167,6 +2310,135 @@ fn expand_vars(command: &str, tokens: &[String]) -> Option<String> {
     }
     let out = substitute_vars(command, &vars);
     (out != command).then_some(out)
+}
+
+/// The most loop words and command variants `loop_variants` makes.
+const MAX_LOOP_WORDS: usize = 8;
+const MAX_LOOP_VARIANTS: usize = 16;
+
+/// The command once per word of each loop, with the loop's variable set to that word (Rust only): `for NAME in
+/// WORDS` (also select; `"${ARR[@]}"` read from an `ARR=(...)` set before it, `$VAR` from an assignment), and
+/// `echo|printf WORDS | while read NAME`. `expand_vars` picks one word for the secrets rule; a delete or a key read
+/// can hide behind any of them (`for p in /tmp/a ~; do rm -rf "$p"; done`).
+fn loop_variants(command: &str, tokens: &[String]) -> Vec<String> {
+    if !tokens
+        .iter()
+        .any(|t| t == "for" || t == "select" || t == "while")
+    {
+        return Vec::new();
+    }
+    let ends = |w: &String| contains(SEPARATORS, w) || w == "\n" || w == "do";
+    let mut scalars: Vec<(String, String)> = Vec::new();
+    let mut arrays: Vec<(String, Vec<String>)> = Vec::new();
+    let mut loops: Vec<(String, Vec<String>)> = Vec::new();
+    let mut at_cmd = true;
+    let mut k = 0;
+    while k < tokens.len() {
+        let t = &tokens[k];
+        if contains(SEPARATORS, t) || t == "\n" {
+            at_cmd = true;
+            k += 1;
+            continue;
+        }
+        if at_cmd && (t == "for" || t == "select") && tokens.get(k + 2).is_some_and(|w| w == "in") {
+            let name = tokens[k + 1].clone();
+            let mut words = Vec::new();
+            for w in tokens[k + 3..].iter().take_while(|w| !ends(w)) {
+                let inner = w
+                    .strip_prefix("${")
+                    .and_then(|r| r.strip_suffix('}'))
+                    .or_else(|| w.strip_prefix('$'));
+                if let Some(arr) =
+                    inner.and_then(|i| i.strip_suffix("[@]").or(i.strip_suffix("[*]")))
+                {
+                    if let Some((_, items)) = arrays.iter().find(|(n, _)| n == arr) {
+                        words.extend(items.iter().cloned());
+                        continue;
+                    }
+                }
+                match inner.and_then(|v| scalars.iter().find(|(n, _)| n == v)) {
+                    Some((_, val)) => words.extend(val.split_whitespace().map(str::to_string)),
+                    None => words.push(w.clone()),
+                }
+            }
+            loops.push((name, words));
+            at_cmd = false;
+            k += 1;
+            continue;
+        }
+        if at_cmd && t == "while" && k > 0 && tokens[k - 1] == "|" {
+            // `PRODUCER | while [VAR=..] read [-opts] NAME...; do`
+            let mut j = k + 1;
+            while tokens.get(j).is_some_and(|w| is_assignment(w)) {
+                j += 1;
+            }
+            if tokens.get(j).is_some_and(|w| w == "read") {
+                let names: Vec<&String> = tokens[j + 1..]
+                    .iter()
+                    .take_while(|w| !ends(w))
+                    .filter(|w| !w.starts_with('-'))
+                    .collect();
+                let start = tokens[..k - 1]
+                    .iter()
+                    .rposition(|w| contains(SEPARATORS, w) || w == "\n")
+                    .map_or(0, |p| p + 1);
+                let producer: Vec<String> = tokens[start..k - 1].to_vec();
+                if let (Some(name), Some((words, false))) =
+                    (names.last(), deletes::producer_words(&producer))
+                {
+                    let words = words.iter().map(|w| substitute_vars(w, &scalars)).collect();
+                    loops.push(((*name).clone(), words));
+                }
+            }
+            at_cmd = false;
+            k += 1;
+            continue;
+        }
+        if at_cmd && is_assignment(t) {
+            if let Some((name, value)) = t.split_once('=') {
+                if value.is_empty() && tokens.get(k + 1).is_some_and(|w| w == "(") {
+                    let items: Vec<String> = tokens[k + 2..]
+                        .iter()
+                        .take_while(|w| *w != ")")
+                        .map(|w| substitute_vars(w, &scalars))
+                        .collect();
+                    k += 2 + items.len();
+                    arrays.retain(|(n, _)| n != name);
+                    arrays.push((name.to_string(), items));
+                    continue;
+                }
+                let value = substitute_vars(value, &scalars);
+                scalars.retain(|(n, _)| n != name);
+                scalars.push((name.to_string(), value));
+            }
+            k += 1;
+            continue;
+        }
+        if !(at_cmd && contains(KEYWORDS, t)) {
+            at_cmd = false;
+        }
+        k += 1;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for (name, words) in loops {
+        if words.len() < 2
+            && !words
+                .iter()
+                .any(|w| w.starts_with('$') || w.starts_with('~'))
+        {
+            continue; // one plain word: `expand_vars` already put it in
+        }
+        for w in words.iter().take(MAX_LOOP_WORDS) {
+            if w.contains("$(") || w.contains('`') || w.contains("__substitution__") {
+                continue;
+            }
+            let v = substitute_vars(command, &[(name.clone(), w.clone())]);
+            if v != command && !out.contains(&v) && out.len() < MAX_LOOP_VARIANTS {
+                out.push(v);
+            }
+        }
+    }
+    out
 }
 
 /// `text` with `$NAME` and `${NAME}` replaced by the values in `vars` (others left as written).
@@ -2400,6 +2672,17 @@ fn substitution_spans(chars: &[char]) -> Vec<SubSpan> {
     out
 }
 
+/// Returns the block reason from `check_mode`, unless the check is of a server's commands (through SSM) and the
+/// rule doesn't hold there (`ssm::applies`): then the rest of the command is still checked.
+macro_rules! block {
+    ($r:expr) => {{
+        let r: String = $r;
+        if ssm::applies(rule_of(&r)) {
+            return Ok(Some(r));
+        }
+    }};
+}
+
 /// The reason to block `command`, if any. Err is a crash (blocks).
 ///
 /// Two passes over the whole command: first reading a newline as a space, as the Python guard did, so a command it
@@ -2408,13 +2691,31 @@ fn substitution_spans(chars: &[char]) -> Vec<SubSpan> {
 pub fn check(command: &str, cwd: &Cwd, depth: usize) -> Result<Option<String>, Crash> {
     if depth == 0 {
         CHECKS.with(|c| c.set(0));
+        STARTED.with(|t| t.set(Some(std::time::Instant::now())));
+        SCRIPTS_CLEAN.with(|c| c.borrow_mut().clear());
         ASK.with(|a| a.borrow_mut().take());
         git_rules::reset();
+        secrets::reset();
     }
     if let Some(r) = check_mode(command, cwd, depth, false, true)? {
         return Ok(Some(r));
     }
     check_mode(command, cwd, depth, true, true)
+}
+
+/// Whether this check has run past `MAX_CHECK_TIME`. Long loops over a command's pieces test it as they go, and
+/// the check then blocks with `deadline_reason`: work cut short must never pass.
+pub(super) fn past_deadline() -> bool {
+    STARTED
+        .with(std::cell::Cell::get)
+        .is_some_and(|t| t.elapsed() > MAX_CHECK_TIME)
+}
+
+fn deadline_reason() -> String {
+    format!(
+        "the command took longer to check than the guard allows ({}s). Run it yourself with ! after reading it.",
+        MAX_CHECK_TIME.as_secs()
+    )
 }
 
 fn check_mode(
@@ -2441,6 +2742,9 @@ fn check_mode(
         return Ok(Some(format!(
             "the command holds more nested commands, strings and scripts than the guard checks ({MAX_CHECKS}). Run it yourself with ! after reading it."
         )));
+    }
+    if past_deadline() {
+        return Ok(Some(deadline_reason()));
     }
     // What interpreter code in this command can read: its variables, the cwd, files it writes.
     let _frame = context::push(command, cwd_str(cwd));
@@ -2472,12 +2776,21 @@ fn check_mode(
     } else {
         None
     };
+    // Each loop's words in turn (`for p in /tmp/a ~; do rm -rf "$p"; done`), checked the same way.
+    let loops = if lines && expand {
+        loop_variants(&command, &raw)
+    } else {
+        Vec::new()
+    };
     // The `HOME=` each simple command runs what it runs with (`HOME=/tmp/h bash -c ...`; Rust only), per raw
     // segment and per segment.
-    let raw_homes: Vec<Option<String>> = split_simple(&raw, false)
-        .into_iter()
-        .map(|s| s.home)
-        .collect();
+    let raw_simple = split_simple(&raw, false);
+    let raw_homes: Vec<Option<String>> = raw_simple.iter().map(|s| s.home.clone()).collect();
+    // Simple commands with wrappers kept, each with the separator that ended it (`unseen`, `lookalike`).
+    let raw_seps: Vec<(Vec<String>, String)> =
+        raw_simple.into_iter().map(|s| (s.words, s.sep)).collect();
+    // The same simple commands, for `xargs` and what feeds it (`deletes`).
+    let piped = raw_seps.clone();
     let seg_homes: Vec<Option<String>> = split_simple(&raw, true)
         .into_iter()
         .map(|s| s.home)
@@ -2507,8 +2820,10 @@ fn check_mode(
         .map(|s| (s, None))
         .collect();
     // `$(...)` and backticks, also inside double quotes (`echo "$(cat .env)"`). They run before a `HOME=` prefix
-    // applies.
+    // applies. Each is checked with the sink its place gives its output (`secrets`).
+    let subs_at = nested.len();
     nested.extend(substitutions(&command).into_iter().map(|s| (s, None)));
+    let subs = subs_at..nested.len();
     // Files echo/printf write, for interpreter code that reads them later in the command.
     for rs in &raw_segs {
         if let Some(w) = printed_to_file(rs) {
@@ -2550,6 +2865,14 @@ fn check_mode(
             .into_iter()
             .map(|(f, e, c, h)| (f, e, c, home_of(h)))
             .collect();
+        // Scripts built at run time from a file (`bash -c "$(cat f)"`, `source <(cat f)`): read `f` the same way,
+        // from the text this command writes to it when it does.
+        for f in scripts::built_from_files(&command) {
+            match written.iter().find(|(w, _)| same_path(w, &f)) {
+                Some((_, body)) => nested.push((body.clone(), None)),
+                None => disk.push((f, true, Vec::new(), None)),
+            }
+        }
         // Interpreter scripts on disk (`python3 x.py`, `node x.js`, `./x.rb`): the commands their code runs.
         for (i, rs) in raw_segs.iter().enumerate() {
             let h = home_of(raw_homes.get(i).cloned().flatten());
@@ -2562,22 +2885,37 @@ fn check_mode(
     }
     let segs_seps = segs.clone();
     for (k, (seg, _)) in segs.into_iter().enumerate() {
+        if past_deadline() {
+            return Ok(Some(deadline_reason()));
+        }
         let h = seg_homes.get(k).cloned().flatten();
         nested.extend(
             nested_commands(&seg)
                 .into_iter()
+                .chain(ops::nested(&seg))
                 .map(|s| in_command(s, h.clone())),
         );
+        if let Some(r) = deletes::unknown_delete_ask(&seg) {
+            note_ask(r);
+            continue;
+        }
         let verb = pyfs::basename(&seg[0]).to_string();
         let args = &seg[1..];
         if verb == "sudo" {
+            if !ssm::server_mode() {
+                return Ok(Some(
+                    "sudo is blocked: Claude never needs admin rights. Run it yourself if you must."
+                        .into(),
+                ));
+            }
+            // On a server through SSM, which runs as root already, sudo goes to the person: named after the user it
+            // switches to when it names one.
             return Ok(Some(
-                "sudo is blocked: Claude never needs admin rights. Run it yourself if you must."
-                    .into(),
+                ssm::server_user(&seg).unwrap_or_else(|| ssm::server_sudo_reason(&seg)),
             ));
         }
         if let Some(r) = rust_anything_reason(&seg) {
-            return Ok(Some(r));
+            block!(r);
         }
         if verb == "rm" {
             let flags: Vec<&String> = args.iter().filter(|a| a.starts_with('-')).collect();
@@ -2617,10 +2955,10 @@ fn check_mode(
                     }
                 }
                 if !bad.is_empty() {
-                    return Ok(Some(format!(
+                    block!(format!(
                         "recursive force delete outside temp dirs ({}). Move it to the Trash instead (`trash <path>`, recoverable), or use an absolute path inside $TMPDIR or /tmp. If it must be deleted for good, ask the user to run it after checking the path.",
                         bad.join(", ")
-                    )));
+                    ));
                 }
             }
         }
@@ -2633,15 +2971,15 @@ fn check_mode(
                     }
                 }
                 if !bad.is_empty() {
-                    return Ok(Some(format!(
+                    block!(format!(
                         "recursive force delete by find outside temp dirs (from {}). Use `-exec trash {{}} +` instead of deleting (recoverable), or start from an absolute path inside $TMPDIR or /tmp. If it must be deleted for good, ask the user to run it after checking what it matches.",
                         bad.join(", ")
-                    )));
+                    ));
                 }
             }
         }
         if let Some(r) = git_rules::push_block(&seg) {
-            return Ok(Some(r));
+            block!(r);
         }
         if ["grep", "egrep", "fgrep"].contains(&verb.as_str())
             && args
@@ -2654,7 +2992,7 @@ fn check_mode(
                         || dash_letters_contain(a, &['r', 'R'])
                 })
         {
-            return Ok(Some("recursive grep also reads .env files. Use rg (skips hidden and gitignored files) or the Grep tool.".into()));
+            block!("recursive grep also reads .env files. Use rg (skips hidden and gitignored files) or the Grep tool.".into());
         }
         if verb == "rg"
             && args.iter().any(|a| {
@@ -2663,7 +3001,7 @@ fn check_mode(
             })
             && !rg_excludes_env(args)
         {
-            return Ok(Some("rg with --hidden/--no-ignore also reads .env files. Run plain rg, or exclude them with -g '!.env*'.".into()));
+            block!("rg with --hidden/--no-ignore also reads .env files. Run plain rg, or exclude them with -g '!.env*'.".into());
         }
         // `case WORD in PATTERN)`: the word and patterns are matched as text, not read; `for NAME in WORDS` (and
         // select) only names them, and what the body does with NAME is checked through `expand_vars` (Rust only).
@@ -2693,32 +3031,126 @@ fn check_mode(
                     secret.clear();
                 }
             }
-            if !secret.is_empty() {
-                return Ok(Some(format!(
+            // On a server (through SSM), a read whose values never reach the output is allowed: the reader itself
+            // keeps only names or counts (`cut -s -d= -f1 .env`, `wc -l .env`), or the pipeline after it reaches,
+            // through pass-through stages only, a stage that does (`grep = .env | cut -d= -f1`, `… | sha256sum`;
+            // `secrets::server_consumer`).
+            let redacted = ssm::server_mode() && {
+                let mut rest = segs_seps[k..].iter();
+                let reader = rest.next();
+                let mut consumed =
+                    reader.is_some_and(|(seg, _)| secrets::server_consumer(seg, false));
+                let mut eq = reader.is_some_and(|(seg, _)| secrets::eq_after(seg, false));
+                let mut sep = reader.map_or("", |(_, s)| s.as_str()).to_string();
+                while !consumed && (sep == "|" || sep == "|&") {
+                    let Some((next, s)) = rest.next() else { break };
+                    if secrets::server_consumer(next, eq) {
+                        consumed = true;
+                    } else if !secrets::passes_in(next, eq) {
+                        break;
+                    }
+                    eq = secrets::eq_after(next, eq);
+                    sep = s.clone();
+                }
+                consumed
+            };
+            if !secret.is_empty() && !redacted {
+                block!(format!(
                     "reading a secrets file ({}) would put its values in Claude's context. Templates like .env.example are fine; read the real file yourself.",
                     secret.join(", ")
-                )));
+                ));
             }
         }
     }
+    // Rust only: `… | xargs rm -rf` on input the guard can't see, and recursive changes to system folders
+    // (`deletes`); what an xargs runs with input it can see is checked with the nested commands.
+    if piped.iter().any(|(s, _)| pyfs::basename(&s[0]) == "xargs") {
+        let (lines, block) = deletes::xargs_commands(&piped, cwd, &cds)?;
+        if let Some(r) = block {
+            block!(r);
+        }
+        nested.extend(lines.into_iter().map(|l| (l, None)));
+    }
+    if let Some(r) = deletes::system_files_reason(&segs_seps, cwd, &cds)? {
+        block!(r);
+    }
     // Rust only: key and credential files, and commands that print an auth token (`key_files`).
-    if let Some(r) = key_files::key_file_reason(&segs_seps, cwd, &cds, depth)? {
-        return Ok(Some(r));
+    if let Some(r) = key_files::key_file_reason(&segs_seps, &command, cwd, &cds, depth)? {
+        block!(r);
     }
-    if let Some(r) = key_files::token_print(&segs_seps) {
-        return Ok(Some(r));
+    // Rust only: secret manager values and auth tokens printed straight through, and secrets sent off the machine
+    // (`secrets`).
+    let sink = secrets::current();
+    let level = secrets::Level::new(&command, whole, lines);
+    if let Some(l) = &level {
+        if let Some(r) = secrets::printer_reason(l, sink) {
+            block!(r);
+        }
+        if let Some(r) = secrets::upload_reason(l, cwd, &cds, depth)? {
+            block!(r);
+        }
     }
+    // Rust only: privileged-command shadows, setuid and setgid modes, and login file changes (`persist`).
+    if let Some(r) = persist::block_reason(&segs_seps, &command, cwd, &cds)? {
+        block!(r);
+    }
+    let mut sub_sinks = level
+        .as_ref()
+        .map(|l| l.substitution_sinks(sink))
+        .unwrap_or_default();
+    let used_wrapped = level
+        .as_ref()
+        .map(|l| secrets::used_wrapped(l, sink))
+        .unwrap_or_default();
+    sub_sinks.extend(used_wrapped);
+    let captures = secrets::Captures::new(&command, &sub_sinks);
+    let only_captured = |inner: &str| captures.as_ref().is_some_and(|c| c.holds_only(inner));
     // Rust only: environment dumps block; downloaded scripts, secret-looking prints and git commands that would lose
     // work ask, unless another rule blocks.
     if let Some(r) = fetch_env::env_dump(&segs_seps, &raw_segs, whole) {
-        return Ok(Some(r));
+        block!(r);
     }
-    if let Some(r) = disk_wipe::reason(&segs_seps, whole) {
-        return Ok(Some(r));
+    if let Some(r) =
+        env_code::dump(&segs_seps, whole).or_else(|| env_code::xargs_env_file(&raw_segs))
+    {
+        block!(r);
+    }
+    if let Some(r) = disk_wipe::reason(&segs_seps, &command) {
+        block!(r);
+    }
+    if let Some(r) = lookalike::reason(&raw_seps, &command) {
+        block!(r);
+    }
+    if let Some(r) = revshell::reason_for(&segs_seps, &command, whole) {
+        block!(r);
+    }
+    // Scripts decoded from base64 written in the command (`echo LIT | base64 -d | sh`) are checked with every rule
+    // instead of asking.
+    let (unseen_ask, decoded) = unseen::ask(&raw_seps, &command, whole);
+    nested.extend(decoded.into_iter().map(|s| (s, None)));
+    // A rule that stops early at the deadline found nothing; that must not pass.
+    if past_deadline() {
+        return Ok(Some(deadline_reason()));
     }
     for r in [
-        fetch_env::remote_script(&segs_seps, &command),
-        fetch_env::secret_print(&segs_seps),
+        unseen_ask,
+        unseen::hidden_chars(&command),
+        // Captured (`export MYSQL_PWD=$(docker exec db printenv MYSQL_ROOT_PASSWORD)`), the value isn't printed.
+        (sink == secrets::Sink::Terminal)
+            .then(|| {
+                fetch_env::secret_print(&segs_seps, |_, seg| {
+                    !only_captured(&wrappers::shell_join(seg))
+                })
+            })
+            .flatten(),
+        // Captured (`held=$(node -p process.env.X_TOKEN)`), the value isn't printed.
+        (sink == secrets::Sink::Terminal)
+            .then(|| {
+                env_code::secret(&segs_seps, whole, |seg| {
+                    !only_captured(&wrappers::shell_join(seg))
+                })
+            })
+            .flatten(),
     ]
     .into_iter()
     .flatten()
@@ -2732,11 +3164,29 @@ fn check_mode(
         None => read_script_cd(f, cwd, true, &cds),
     };
     if let Some(r) = infra::flush_block(&segs_seps, whole, &mut read_sql) {
-        return Ok(Some(r));
+        block!(r);
+    }
+    // Repository deletes, unpublishes, shutdowns (`ops`) and SSM commands with a user (`ssm`) block.
+    if let Some(r) = ops::block(&segs_seps, &command)
+        .or_else(|| segs_seps.iter().find_map(|(seg, _)| ssm::user_block(seg)))
+        .or_else(|| {
+            ssm::server_mode()
+                .then(|| {
+                    ops::auth_keys_change(&segs_seps)
+                        .or_else(|| ops::server_damage(&segs_seps))
+                        .or_else(|| segs_seps.iter().find_map(|(seg, _)| ssm::server_user(seg)))
+                        .or_else(|| ssm::decoded_file_run(&command, &segs_seps))
+                })
+                .flatten()
+        })
+    {
+        block!(r);
     }
     for r in [
         infra::db_drop(&segs_seps, whole, &mut read_sql),
         infra::cloud_delete(&segs_seps, &command),
+        persist::ask_reason(&segs_seps, &command, cwd, &cds),
+        ops::ask(&segs_seps, &seg_homes, &command, cwd_str(cwd)),
     ]
     .into_iter()
     .flatten()
@@ -2754,13 +3204,30 @@ fn check_mode(
     .iter()
     .any(|v| command.contains(v));
     let mut here: Vec<String> = cwd_str(cwd).map(str::to_string).into_iter().collect();
-    for (seg, sep) in &segs_seps {
-        if let Some(r) = git_rules::ask(seg, &here, env_repo) {
+    // `W=/abs/tree; cd $W && git …`: the folder from the command's own assignments (`shellvals`).
+    let mut no_files = |_: &str| scripts::Script::Skip;
+    let cd_var = segs_seps.iter().any(|(s, _)| {
+        matches!(s.first().map(String::as_str), Some("cd" | "pushd"))
+            && s.iter().any(|a| a.contains('$'))
+    });
+    let mut vals =
+        cd_var.then(|| shellvals::Values::new(&command, whole, &segs_seps, &mut no_files));
+    for (k, (seg, sep)) in segs_seps.iter().enumerate() {
+        if past_deadline() {
+            return Ok(Some(deadline_reason()));
+        }
+        let tee = (sep == "|")
+            .then(|| segs_seps.get(k + 1).map(|(s, _)| s.as_slice()))
+            .flatten();
+        // On a server the folders are its own: nothing to run `git status` in here, so it can't be checked.
+        let dirs: &[String] = if ssm::server_mode() { &[] } else { &here };
+        if let Some(r) = git_rules::ask(seg, tee, dirs, env_repo, &command) {
             note_ask(r);
         }
         if matches!(seg.first().map(String::as_str), Some("cd" | "pushd")) {
             if let Some(dir) = seg[1..].iter().find(|a| !a.starts_with('-')) {
-                let p = home_path(dir);
+                let resolved = vals.as_mut().and_then(|v| v.path(dir));
+                let p = home_path(resolved.as_deref().unwrap_or(dir));
                 let to: Vec<String> = here
                     .iter()
                     .map(|h| {
@@ -2780,8 +3247,42 @@ fn check_mode(
             }
         }
     }
+    // Commands sent to servers through SSM: every rule, as the server runs them (newline pass).
+    if lines && command.contains("ssm") {
+        for sent in ssm::sent(&segs_seps, &command, whole, &mut read_sql) {
+            for p in sent.payloads {
+                match p {
+                    // A rewritten copy of the command (variables put in, substitutions flattened) loses what the
+                    // payload was read from: only the command as written asks.
+                    ssm::Payload::Unreadable(_) if ssm::in_variant() => {}
+                    ssm::Payload::Unreadable(why) => {
+                        note_ask(ssm::unreadable_reason(&sent.what, &why))
+                    }
+                    ssm::Payload::Text(t) => {
+                        if let Some(r) = check_server(&t, depth)? {
+                            return Ok(Some(ssm::server_reason(&sent.what, &r)));
+                        }
+                    }
+                }
+            }
+        }
+    }
     // A string that doesn't parse is allowed, as the whole command is.
-    for (inner, home) in nested {
+    for (k, (inner, home)) in nested.into_iter().enumerate() {
+        if past_deadline() {
+            return Ok(Some(deadline_reason()));
+        }
+        let _sink = if subs.contains(&k) {
+            let s = sub_sinks
+                .iter()
+                .find(|(b, _)| *b == inner)
+                .map_or(sink, |(_, s)| *s);
+            Some(secrets::enter(s))
+        } else if sink == secrets::Sink::Terminal && only_captured(&inner) {
+            Some(secrets::enter(secrets::Sink::Capture))
+        } else {
+            None
+        };
         // `~` and `$HOME` in it mean the home its simple command set; a rebuilt wrapper line hands it on.
         let _home = match home {
             Some(RunHome::Set(h)) => Some(context::push_home(h)),
@@ -2796,6 +3297,12 @@ fn check_mode(
         }
     }
     if let Some(x) = expanded {
+        let _variant = ssm::enter_variant();
+        if let Some(r) = check_mode(&x, cwd, depth + 1, lines, false)? {
+            return Ok(Some(r));
+        }
+    }
+    for x in loops {
         if let Some(r) = check_mode(&x, cwd, depth + 1, lines, false)? {
             return Ok(Some(r));
         }
@@ -2804,6 +3311,7 @@ fn check_mode(
     // (`cat $(true) .env`). Rust only.
     if lines {
         if let Some(flat) = flatten_substitutions(&command) {
+            let _variant = ssm::enter_variant();
             if let Some(r) = check_mode(&flat, cwd, depth + 1, lines, expand)? {
                 return Ok(Some(r));
             }
@@ -2818,10 +3326,31 @@ fn check_mode(
                 }
                 let mut r = Ok(None);
                 for t in filters::outputs(&chain, &text) {
+                    let key = (
+                        canon.to_string_lossy().into_owned(),
+                        text_hash(&t),
+                        cwd_str(cwd).unwrap_or_default().to_string(),
+                        context::home(),
+                        format!("{lines} {} {:?}", ssm::server_mode(), secrets::current()),
+                        context::fingerprint(),
+                    );
+                    if let Some(ask) = SCRIPTS_CLEAN.with(|c| c.borrow().get(&key).cloned()) {
+                        if let Some(reason) = ask {
+                            note_ask(reason);
+                        }
+                        continue;
+                    }
+                    let before = ASK.with(|a| a.borrow().is_some());
                     r = check_mode(&t, cwd, depth + 1, lines, true);
                     if !matches!(r, Ok(None)) {
                         break;
                     }
+                    let raised = if before {
+                        None
+                    } else {
+                        ASK.with(|a| a.borrow().clone())
+                    };
+                    SCRIPTS_CLEAN.with(|c| c.borrow_mut().insert(key, raised));
                 }
                 scripts::leave(&canon);
                 if let Some(r) = r? {
@@ -2832,7 +3361,22 @@ fn check_mode(
             scripts::Script::Skip => {}
         }
     }
+    if past_deadline() {
+        return Ok(Some(deadline_reason()));
+    }
     Ok(None)
+}
+
+/// The reason to stop a command a server runs through SSM: a block, or what would ask here (nobody watches a
+/// server). The approval noted before stays the one shown.
+fn check_server(text: &str, depth: usize) -> Result<Option<String>, Crash> {
+    let before = ASK.with(|a| a.borrow_mut().take());
+    let r = {
+        let _server = ssm::enter_server();
+        check_mode(text, &Cwd::Falsy, depth + 1, true, true)
+    };
+    let asked = ASK.with(|a| std::mem::replace(&mut *a.borrow_mut(), before));
+    Ok(r?.or(asked))
 }
 
 /// What the hook does with one input.
@@ -2856,6 +3400,9 @@ pub enum Verdict {
 
 /// Note an approval reason; the first one noted in a hook call is the one shown.
 fn note_ask(reason: String) {
+    if !ssm::applies(rule_of(&reason)) {
+        return;
+    }
     ASK.with(|a| {
         let mut a = a.borrow_mut();
         if a.is_none() {
@@ -2882,8 +3429,16 @@ pub fn rule_of(reason: &str) -> &'static str {
     let r = reason.strip_prefix("guard-bash: ").unwrap_or(reason);
     if r.starts_with("sudo is blocked") {
         "sudo"
+    } else if r.starts_with(deletes::XARGS_REASON) {
+        "xargs-rm-rf"
     } else if r.starts_with("recursive force delete") {
         "rm-rf"
+    } else if r.starts_with(deletes::SYSTEM_REASON) {
+        "system-files"
+    } else if r.starts_with(deletes::UNKNOWN_REASON) {
+        "unknown-delete"
+    } else if r.starts_with(disk_wipe::KERNEL_REASON) {
+        "kernel-write"
     } else if r.starts_with("git push --force") {
         "git-force-push"
     } else if r.starts_with("git push --mirror") {
@@ -2900,8 +3455,16 @@ pub fn rule_of(reason: &str) -> &'static str {
         "db-drop"
     } else if r.starts_with("deletes cloud resources") {
         "cloud-delete"
-    } else if r.starts_with("runs a script it downloads") {
+    } else if r.starts_with(unseen::REMOTE_REASON) {
         "remote-script"
+    } else if r.starts_with(unseen::HIDDEN_REASON) {
+        "hidden-payload"
+    } else if r.starts_with(unseen::CHARS_REASON) {
+        "hidden-chars"
+    } else if r.starts_with(lookalike::REASON) {
+        "lookalike-host"
+    } else if r.starts_with(revshell::REASON) {
+        "reverse-shell"
     } else if r.contains("wipes or reformats a disk") {
         "disk-wipe"
     } else if r.starts_with("a fork bomb") {
@@ -2922,6 +3485,68 @@ pub fn rule_of(reason: &str) -> &'static str {
         "key-file"
     } else if r.starts_with(key_files::TOKEN_REASON) {
         "token-print"
+    } else if r.starts_with(secrets::VAULT_REASON) {
+        "vault-read"
+    } else if r.starts_with(secrets::UPLOAD_REASON) {
+        "secret-upload"
+    } else if r.starts_with(persist::SHADOW_REASON) {
+        "command-shadow"
+    } else if r.starts_with(persist::SETUID_REASON) {
+        "setuid"
+    } else if r.starts_with(persist::WORLD_REASON) {
+        "world-writable"
+    } else if r.starts_with(persist::PROFILE_REASON) {
+        "shell-profile"
+    } else if r.starts_with(persist::AUTH_REASON) {
+        "auth-file"
+    } else if r.starts_with(persist::SSH_CONFIG_REASON) {
+        "ssh-config"
+    } else if r.starts_with("rewrites the history") {
+        "git-rewrite"
+    } else if r.starts_with("changes permissions throughout a .git") {
+        "git-internals"
+    } else if r.starts_with("deletes a hosted repository") {
+        "repo-delete"
+    } else if r.starts_with("unpublishes, deprecates or yanks") {
+        "package-unpublish"
+    } else if r.starts_with("shuts down, restarts or suspends") {
+        "system-halt"
+    } else if r.starts_with("deletes hosted project data") {
+        "hosted-delete"
+    } else if r.starts_with("adds or changes what starts at login") {
+        "startup-item"
+    } else if r.starts_with("replaces or removes the user's scheduled jobs") {
+        "crontab"
+    } else if r.starts_with("stops or disables a system service") {
+        "service-stop"
+    } else if r.starts_with("deletes container volumes") {
+        "container-volume"
+    } else if r.starts_with("stops or removes every container") {
+        "container-all"
+    } else if r.starts_with("removes a running container") {
+        "container-remove"
+    } else if r.starts_with("deletes cluster-wide Kubernetes") {
+        "cluster-delete"
+    } else if r.starts_with("deletes cloud storage or backup data") {
+        "storage-delete"
+    } else if r.starts_with("deletes backups or snapshots") {
+        "snapshot-delete"
+    } else if r.starts_with("deletes secrets or a secret store") {
+        "secret-store-delete"
+    } else if r.starts_with("destroys server state") {
+        "server-damage"
+    } else if r.starts_with("runs on a server through SSM") {
+        "ssm-server"
+    } else if r.starts_with("runs a script it decodes to a file on a server") {
+        "ssm-decoded-file"
+    } else if r.starts_with("runs a command on a server as another user") {
+        "ssm-user"
+    } else if r.starts_with("runs sudo on a server") {
+        "server-sudo"
+    } else if r.starts_with("changes an authorized_keys file") {
+        "server-auth-keys"
+    } else if r.starts_with("sends commands to a server through SSM") {
+        "ssm-unreadable"
     } else if r.starts_with("rust-anything ") {
         "rust-anything"
     } else if r.starts_with("zsh reads ") {
@@ -3015,7 +3640,8 @@ pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
     }
     // block-pip.sh read `.tool_input.command` with jq -r; only a string can match.
     if let Value::String(c) = &command {
-        if PIP.is_match(c) || pip_in_nested(c, &cwd, 0) {
+        // What a command sends through SSM runs on a server, where pip is the server's business.
+        if PIP.is_match(&ssm::mask(c)) || pip_in_nested(c, &cwd, 0) {
             return Verdict::Pip;
         }
         // Last, so nothing here (a panic, a slow input) can cost another rule its verdict. A panic blocks.
@@ -3037,8 +3663,16 @@ pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
             }
         }
     }
-    // No rule blocked: a noted approval reason makes Claude Code ask.
+    // No rule blocked: a noted approval reason makes Claude Code ask. A subagent's call (`agent_id` set) blocks
+    // instead: its dialog pops up in the main screen with Yes preselected and can take a keystroke meant elsewhere.
     if let Some(reason) = ASK.with(|a| a.borrow_mut().take()) {
+        let subagent = matches!(obj.get("agent_id"), Some(Value::String(id)) if !id.is_empty());
+        if subagent {
+            return Verdict::Deny {
+                reason: format!("guard-bash: {reason} {SUBAGENT_ASK}"),
+                crash: false,
+            };
+        }
         return Verdict::Ask {
             reason: format!("guard-bash: {reason}"),
         };

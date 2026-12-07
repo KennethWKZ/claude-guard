@@ -19,11 +19,12 @@
 //!   (`open("/home/me/.ssh/id_rsa")`, `open(os.path.join(h, ".aws", "credentials"))`, a variable holding the path
 //!   passed to a read) counts as reading it (`code_reads`); code that only mentions the path doesn't. Scripts on
 //!   disk are not scanned: project code loads TLS keys without printing them.
-//! - Commands that print an auth token are blocked (`token_print`): `gh auth token` (and `gh auth status
-//!   --show-token`), `gcloud auth print-access-token` / `print-identity-token`, `security find-generic-password -w`,
-//!   `aws configure get aws_secret_access_key`, `aws configure export-credentials`, `aws sts get-session-token` /
-//!   `assume-role`, `az account get-access-token`,
-//!   `kubectl config view --raw`. `gh auth status`, `gcloud auth list` and `aws configure list` stay allowed.
+//! - Commands that print an auth token (`token_label`): `gh auth token` (and `gh auth status --show-token`), `gcloud
+//!   auth print-access-token` / `print-identity-token`, `aws configure get aws_secret_access_key`, `aws configure
+//!   export-credentials`, `aws sts get-session-token` / `assume-role`, `az account get-access-token`, `kubectl config
+//!   view --raw`, `security dump-keychain -d`. Blocked when the token goes straight to the terminal or a file;
+//!   captured or used it is allowed (`secrets`). `gh auth status`, `gcloud auth list` and `aws configure list` stay
+//!   allowed.
 
 use std::sync::LazyLock;
 
@@ -374,7 +375,7 @@ fn used_indices(verb: &str, args: &[String]) -> Vec<usize> {
 
 /// The folders a bare name may sit in: the hook's cwd, the folders the command `cd`s to, and `-C DIR` /
 /// `--directory=DIR` values in this simple command.
-fn bases(args: &[String], cwd: &Cwd, cds: &[String]) -> Vec<String> {
+pub(super) fn bases(args: &[String], cwd: &Cwd, cds: &[String]) -> Vec<String> {
     let mut out: Vec<String> = super::cwd_str(cwd)
         .map(str::to_string)
         .into_iter()
@@ -400,7 +401,7 @@ fn bases(args: &[String], cwd: &Cwd, cds: &[String]) -> Vec<String> {
 
 /// True if `word` (an argument, braces and globs included) names a key or credential file, directly or in one of
 /// `bases`.
-fn names_key(word: &str, bases: &[String], depth: usize) -> Result<bool, Crash> {
+pub(super) fn names_key(word: &str, bases: &[String], depth: usize) -> Result<bool, Crash> {
     if word.contains("://") {
         return Ok(false);
     }
@@ -429,7 +430,7 @@ fn names_key(word: &str, bases: &[String], depth: usize) -> Result<bool, Crash> 
 }
 
 /// True if `word` names a key folder itself, directly or in one of `bases`.
-fn names_key_dir(word: &str, bases: &[String]) -> bool {
+pub(super) fn names_key_dir(word: &str, bases: &[String]) -> bool {
     let p = home_path(word);
     key_dir(&p) || (!p.starts_with(['/', '-']) && bases.iter().any(|b| key_dir(&pyfs::join(b, &p))))
 }
@@ -443,17 +444,19 @@ fn find_reads(args: &[String], piped_to: Option<&str>) -> bool {
     runs || piped_to.is_some_and(|v| !NAME_READERS.contains(&v))
 }
 
-fn is_safe_verb(verb: &str) -> bool {
+pub(super) fn is_safe_verb(verb: &str) -> bool {
     SAFE_VERBS.contains(&verb) || super::ENV_SAFE_VERBS.contains(&verb)
 }
 
 /// The block reason for the first simple command in `segs` that reads a key or credential file, if any.
 pub(super) fn key_file_reason(
     segs: &[(Vec<String>, String)],
+    command: &str,
     cwd: &Cwd,
     cds: &[String],
     depth: usize,
 ) -> Result<Option<String>, Crash> {
+    let funcs = functions(command);
     for (k, (seg, sep)) in segs.iter().enumerate() {
         let Some(first) = seg.first() else { continue };
         let verb = pyfs::basename(first);
@@ -461,6 +464,9 @@ pub(super) fn key_file_reason(
         if is_safe_verb(verb) {
             continue;
         }
+        // A shell function the command defines takes its arguments as data: a message with spaces (`die "no key
+        // $HOME/.ssh/x.pub; create it: ssh-keygen …"`) names no file. A path argument is still checked.
+        let function = funcs.iter().any(|f| f == first);
         let bases = bases(args, cwd, cds);
         let piped_to = (sep == "|")
             .then(|| segs.get(k + 1))
@@ -478,7 +484,10 @@ pub(super) fn key_file_reason(
                 && args.iter().any(|a| a == "cp"));
         let mut hits: Vec<String> = Vec::new();
         for (i, a) in args.iter().enumerate() {
-            if skip.contains(&i) || a.starts_with('!') {
+            if skip.contains(&i)
+                || a.starts_with('!')
+                || (function && a.contains(char::is_whitespace))
+            {
                 continue;
             }
             // A redirect glued to its file: `>out.pem` writes it, `<id_rsa` reads it.
@@ -519,6 +528,22 @@ pub(super) fn key_file_reason(
     Ok(None)
 }
 
+/// The names of the shell functions `command` defines (`name() {`, `function name {`).
+fn functions(command: &str) -> Vec<String> {
+    static DEF: LazyLock<Regex> = LazyLock::new(|| {
+        super::re(
+            r"(?:^|[\s;&|(){])(?:function\s+([A-Za-z_][\w:.-]*)|([A-Za-z_][\w:.-]*)\s*\(\s*\))",
+        )
+    });
+    if !command.contains("()") && !command.contains("function") {
+        return Vec::new();
+    }
+    DEF.captures_iter(command)
+        .filter_map(|c| c.get(1).or_else(|| c.get(2)))
+        .map(|m| m.as_str().to_string())
+        .collect()
+}
+
 /// Words that aren't options.
 fn positional(args: &[String]) -> Vec<&str> {
     args.iter()
@@ -543,8 +568,13 @@ fn short_cluster_has(args: &[String], letters: &[char]) -> bool {
     })
 }
 
-/// What a simple command that prints an auth token is called, for the message; None if it prints none.
-fn token_label(seg: &[String]) -> Option<&'static str> {
+/// What a simple command that prints an auth token is called, for the message, and whether it prints the token on
+/// stderr (where no capture holds it); None if it prints none. Where the token goes is judged in `secrets`.
+pub(super) fn token_label(seg: &[String]) -> Option<(&'static str, bool)> {
+    token_name(seg).map(|l| (l, l == "gh auth status --show-token"))
+}
+
+fn token_name(seg: &[String]) -> Option<&'static str> {
     let verb = pyfs::basename(seg.first()?);
     let args = &seg[1..];
     let pos = positional(args);
@@ -573,17 +603,9 @@ fn token_label(seg: &[String]) -> Option<&'static str> {
                 None
             }
         }
-        "security" => {
-            let find = args
-                .iter()
-                .any(|a| a == "find-generic-password" || a == "find-internet-password");
-            if find && short_cluster_has(args, &['w', 'g']) {
-                Some("security find-generic-password -w")
-            } else if has("dump-keychain") && short_cluster_has(args, &['d']) {
-                Some("security dump-keychain -d")
-            } else {
-                None
-            }
+        // `find-generic-password -w` is a secret manager read (`secrets`).
+        "security" if has("dump-keychain") && short_cluster_has(args, &['d']) => {
+            Some("security dump-keychain -d")
         }
         "aws" => {
             // STS calls that hand out temporary credentials print them.
@@ -627,18 +649,9 @@ fn token_label(seg: &[String]) -> Option<&'static str> {
     }
 }
 
-/// The block reason for the first simple command in `segs` that prints an auth token, if any.
-pub(super) fn token_print(segs: &[(Vec<String>, String)]) -> Option<String> {
-    segs.iter().find_map(|(seg, _)| token_label(seg)).map(|label| {
-        format!(
-            "{TOKEN_REASON} ({label}) into Claude's context. Let the tool that needs it sign in on its own (gh, git, gcloud and aws do), or run it yourself."
-        )
-    })
-}
-
 /// String literals in a piece of interpreter code (`'...'`, `"..."`, `` `...` ``), escapes kept as written, with the
 /// byte span of their text.
-fn literals(code: &str) -> Vec<(usize, usize, String)> {
+pub(super) fn literals(code: &str) -> Vec<(usize, usize, String)> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut start = 0;
@@ -841,7 +854,9 @@ mod tests {
 
     fn reason(cmd: &str) -> Option<String> {
         let segs = vec![(w(cmd), ";".to_string())];
-        key_file_reason(&segs, &Cwd::Falsy, &[], 0).ok().flatten()
+        key_file_reason(&segs, cmd, &Cwd::Falsy, &[], 0)
+            .ok()
+            .flatten()
     }
 
     #[test]
@@ -937,7 +952,7 @@ mod tests {
 
     #[test]
     fn tokens() {
-        let t = |s: &str| token_label(&w(s));
+        let t = |s: &str| token_name(&w(s));
         assert_eq!(t("gh auth token"), Some("gh auth token"));
         assert_eq!(
             t("aws sts get-session-token"),
@@ -960,8 +975,16 @@ mod tests {
             Some("gcloud auth print-access-token")
         );
         assert_eq!(t("gcloud auth list"), None);
-        assert!(t("security find-generic-password -s api -w").is_some());
-        assert_eq!(t("security find-generic-password -s api"), None);
+        assert_eq!(t("security find-generic-password -s api -w"), None);
+        assert!(t("security dump-keychain -d").is_some());
+        assert_eq!(
+            token_label(&w("gh auth status -t")),
+            Some(("gh auth status --show-token", true))
+        );
+        assert_eq!(
+            token_label(&w("gh auth token")),
+            Some(("gh auth token", false))
+        );
         assert!(t("aws --profile p configure get aws_secret_access_key").is_some());
         assert!(t("aws configure get default.aws_session_token").is_some());
         assert!(t("aws configure export-credentials").is_some());

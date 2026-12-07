@@ -14,6 +14,8 @@ use std::sync::LazyLock;
 
 #[derive(Default)]
 struct Frame {
+    /// The command text as checked (heredoc bodies included).
+    text: String,
     vars: Vec<(String, String)>,
     cwd: Option<String>,
     written: Vec<(String, String)>,
@@ -80,12 +82,22 @@ pub(super) fn push(command: &str, cwd: Option<&str>) -> Guard {
         .collect();
     FRAMES.with(|f| {
         f.borrow_mut().push(Frame {
+            text: command.to_string(),
             vars,
             cwd: cwd.map(str::to_string),
             written: Vec::new(),
         })
     });
     Guard
+}
+
+/// The texts of the commands around the check running now, outermost first, its own excluded.
+pub(super) fn outer_texts() -> Vec<String> {
+    FRAMES.with(|f| {
+        let f = f.borrow();
+        let n = f.len().saturating_sub(1);
+        f[..n].iter().map(|fr| fr.text.clone()).collect()
+    })
 }
 
 /// Files the command writes (`echo ... > f`, `cat > f <<EOF`), for later reads in the same command.
@@ -99,6 +111,20 @@ pub(super) fn add_written(files: &[(String, String)]) {
             }
         }
     });
+}
+
+/// A hash of every variable and written file the frames hold: a script checked clean under one context can read
+/// other values under another (`CMD=reboot bash run.sh`), so a cached verdict keys on it.
+pub(super) fn fingerprint() -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    FRAMES.with(|f| {
+        for fr in f.borrow().iter() {
+            fr.vars.hash(&mut h);
+            fr.written.hash(&mut h);
+        }
+    });
+    h.finish()
 }
 
 /// The value the command gives environment variable `name`, innermost frame first.

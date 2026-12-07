@@ -30,6 +30,19 @@ static DEVICE: LazyLock<Regex> = LazyLock::new(|| {
         r"^/dev/(?:r?disk\d|sd[a-z]|hd[a-z]|vd[a-z]|xvd[a-z]|nvme\d|mmcblk\d|md\d|dm-\d|mapper/|loop\d|pmem|zd\d|sr\d)",
     )
 });
+/// A device glob that matches whole disks or partitions (`/dev/sd?`, `/dev/disk*`, `/dev/nvme[0-9]n1`).
+static DEVICE_GLOB: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"^/dev/(?:r?disk|sd|hd|vd|xvd|nvme|mmcblk|md|dm-|loop|zd|sr)[0-9a-z]*[?*\[]")
+});
+/// Kernel memory and the kernel's magic key: a write crashes, reboots or corrupts the running machine.
+static KERNEL: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^/(?:dev/(?:mem|kmem|port)|proc/sysrq-trigger|proc/kcore)$"));
+
+/// A disk device, or a glob that names them.
+fn device(p: &str) -> bool {
+    DEVICE.is_match(p) || DEVICE_GLOB.is_match(p)
+}
+
 /// `NAME() {` or `function NAME {`, then the body up to the first `}`.
 static FUNCTION: LazyLock<Regex> = LazyLock::new(|| {
     re(
@@ -42,6 +55,8 @@ static ENDLESS: LazyLock<Regex> = LazyLock::new(|| {
         r"(?s)(?:\bwhile\s+(?:(?:/usr)?/bin/true|true|:|\(\(\s*1\s*\)\)|\[\[?\s*(?:1|true)\s*\]\]?)|\buntil\s+(?:(?:/usr)?/bin/false|false)|\(\([^;)]*;\s*;[^)]*\)\))\s*;\s*do\b(.*?)\bdone\b",
     )
 });
+
+pub(super) const KERNEL_REASON: &str = "writes to kernel memory or the kernel's sysrq trigger";
 
 const MESSAGE_TAIL: &str =
     "wipes or reformats a disk, partition or volume. Run it yourself if you mean it.";
@@ -151,11 +166,16 @@ fn wipes(seg: &[String]) -> Option<String> {
                 "-h",
             ],
         ),
+        // An option the guard can't read (`sgdisk "$(cat flags)" /dev/sda`) may be one that writes.
         "sgdisk" => args.iter().any(|a| {
-            matches!(
-                a.as_str(),
-                "-Z" | "--zap-all" | "-z" | "--zap" | "-o" | "--clear" | "-d" | "--delete"
-            ) || a.starts_with("--delete=")
+            a.contains('$')
+                || a.contains('`')
+                || a.contains("__substitution__")
+                || matches!(
+                    a.as_str(),
+                    "-Z" | "--zap-all" | "-z" | "--zap" | "-o" | "--clear" | "-d" | "--delete"
+                )
+                || a.starts_with("--delete=")
                 || a.starts_with("-d")
                 || a.starts_with("--new")
                 || a.starts_with("-n")
@@ -176,8 +196,9 @@ fn wipes(seg: &[String]) -> Option<String> {
         }),
         "dd" => args
             .iter()
-            .any(|a| a.strip_prefix("of=").is_some_and(|p| DEVICE.is_match(p))),
-        "shred" => args.iter().any(|a| DEVICE.is_match(a)),
+            .any(|a| a.strip_prefix("of=").is_some_and(device)),
+        "shred" => args.iter().any(|a| device(a)),
+        "tee" => args.iter().any(|a| !a.starts_with('-') && device(a)),
         _ => false,
     };
     if hit {
@@ -194,12 +215,41 @@ fn wipes(seg: &[String]) -> Option<String> {
             })
             .map(|t| t.trim_start_matches('|'));
         match glued {
-            Some(t) if !t.is_empty() => DEVICE.is_match(t),
-            Some(_) => seg.get(i + 1).is_some_and(|t| DEVICE.is_match(t)),
+            Some(t) if !t.is_empty() => device(t),
+            Some(_) => seg.get(i + 1).is_some_and(|t| device(t)),
             None => false,
         }
     });
     redirect.then(|| "writing to a disk device".to_string())
+}
+
+/// The kernel file a simple command writes (`dd of=/dev/mem`, `echo c > /proc/sysrq-trigger`, `tee
+/// /proc/sysrq-trigger`, `> /proc/sysrq-trigger`), if any.
+fn kernel_write(seg: &[String]) -> Option<String> {
+    let v = verb(seg);
+    let args = &seg[seg.len().min(1)..];
+    let hit = |p: &str| KERNEL.is_match(p);
+    let direct = match v {
+        "dd" => args
+            .iter()
+            .find_map(|a| a.strip_prefix("of=").filter(|p| hit(p))),
+        "tee" | "cp" | "shred" => args.iter().map(String::as_str).find(|a| hit(a)),
+        _ => None,
+    };
+    if let Some(p) = direct {
+        return Some(p.to_string());
+    }
+    seg.iter().enumerate().find_map(|(i, a)| {
+        let t = a.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
+        let t = t.strip_prefix(">>").or_else(|| t.strip_prefix('>'))?;
+        let t = t.trim_start_matches('|');
+        let target = if t.is_empty() {
+            seg.get(i + 1)?.as_str()
+        } else {
+            t
+        };
+        hit(target).then(|| target.to_string())
+    })
 }
 
 /// Whether `text` holds a `&` that backgrounds a job (not `&&`, `&>`, `>&`, `<&`).
@@ -280,6 +330,37 @@ fn word_in(text: &str, name: &str) -> bool {
     })
 }
 
+/// Whether `text` calls `name`: the word where a command starts (after a separator, `(`, `{`, a backtick or a
+/// keyword such as `then` or `!`), not as an argument (`run(){ uv run x | head; }` doesn't call itself).
+fn calls(text: &str, name: &str) -> bool {
+    const LEADS: &[&str] = &[
+        "then", "do", "else", "elif", "if", "while", "until", "!", "time", "exec", "command",
+        "nohup", "coproc",
+    ];
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == ':' || c == '.' || c == '-';
+    text.match_indices(name).any(|(i, _)| {
+        let after_ok = text[i + name.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_word(c));
+        if !after_ok || text[..i].chars().next_back().is_some_and(is_word) {
+            return false;
+        }
+        let before = text[..i].trim_end();
+        match before.chars().next_back() {
+            None => true,
+            Some(';' | '&' | '|' | '(' | '{' | '`' | '\n') => true,
+            Some(_) => {
+                let last = before
+                    .rsplit(|c: char| c.is_whitespace())
+                    .next()
+                    .unwrap_or("");
+                LEADS.contains(&last)
+            }
+        }
+    })
+}
+
 /// Whether `command` defines functions that start themselves, directly or through each other, in the background,
 /// a pipe or a coprocess; or loops forever starting background jobs without waiting for them.
 fn fork_bomb(command: &str) -> bool {
@@ -297,7 +378,7 @@ fn fork_bomb(command: &str) -> bool {
         let mut seen: HashSet<&str> = HashSet::new();
         let mut todo: Vec<&str> = bodies
             .keys()
-            .filter(|n| word_in(body, n))
+            .filter(|n| calls(body, n))
             .map(String::as_str)
             .collect();
         while let Some(n) = todo.pop() {
@@ -306,24 +387,62 @@ fn fork_bomb(command: &str) -> bool {
             }
             if seen.insert(n) {
                 if let Some(b) = bodies.get(n) {
-                    todo.extend(bodies.keys().filter(|m| word_in(b, m)).map(String::as_str));
+                    todo.extend(bodies.keys().filter(|m| calls(b, m)).map(String::as_str));
                 }
             }
         }
     }
-    ENDLESS.captures_iter(command).any(|c| {
-        let body = &c[1];
-        backgrounds(body)
-            && !["wait", "break", "exit", "return"]
-                .iter()
-                .any(|w| word_in(body, w))
-    })
+    ENDLESS.captures_iter(command).any(|c| endless_spawn(&c[1]))
+}
+
+/// Whether an endless loop's body starts background jobs with nothing to stop it: a background job (also one in a
+/// subshell, `(work &)`) and no `wait`, `break`, `exit` or `return` that runs. One inside `if false`, or inside a
+/// subshell (`(wait)` waits for the subshell's own jobs), doesn't count; a `wait` doesn't either once a job is
+/// `disown`ed, or when the jobs start in a subshell.
+fn endless_spawn(body: &str) -> bool {
+    static DEAD_IF: LazyLock<Regex> =
+        LazyLock::new(|| re(r"\bif\s+(?:false|!\s*true|!\s*:)\s*;\s*then\b.*?\bfi\b"));
+    let body = DEAD_IF.replace_all(body, " ");
+    // Split off what runs in subshells: `( … )` that isn't `$( … )` or `(( … ))`.
+    let mut top = String::new();
+    let mut subs: Vec<String> = Vec::new();
+    let mut depth = 0usize;
+    let chars: Vec<char> = body.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        let prev = if i > 0 { chars[i - 1] } else { ' ' };
+        if c == '(' && prev != '$' && prev != '(' && chars.get(i + 1) != Some(&'(') {
+            if depth == 0 {
+                subs.push(String::new());
+            }
+            depth += 1;
+            top.push(' ');
+            continue;
+        }
+        if c == ')' && depth > 0 {
+            depth -= 1;
+            continue;
+        }
+        match subs.last_mut() {
+            Some(s) if depth > 0 => s.push(c),
+            _ => top.push(c),
+        }
+    }
+    let waits = |t: &str| word_in(t, "wait") && !word_in(t, "disown");
+    // A subshell that starts a job and doesn't wait for it leaves the job running when it ends.
+    let sub_spawns = subs.iter().any(|s| backgrounds(s) && !waits(s));
+    let stops = ["break", "exit", "return"].iter().any(|w| word_in(&top, w));
+    (backgrounds(&top) && !(waits(&top) || stops)) || (sub_spawns && !stops)
 }
 
 /// The block reason when the command wipes a disk or is a fork bomb.
 pub(super) fn reason(segs: &[(Vec<String>, String)], command: &str) -> Option<String> {
     if let Some(what) = segs.iter().find_map(|(s, _)| wipes(s)) {
         return Some(format!("{what} {MESSAGE_TAIL}"));
+    }
+    if let Some(p) = segs.iter().find_map(|(s, _)| kernel_write(s)) {
+        return Some(format!(
+            "{KERNEL_REASON} ({p}): it can crash, reboot or corrupt the running machine at once. Hand the command to the user to run with ! if they mean it."
+        ));
     }
     // Quoted text is data here (`echo ':(){ :|:& };:'`); a string run as a command is checked on its own.
     fork_bomb(&unquoted(command)).then(|| {
@@ -342,7 +461,7 @@ mod tests {
 
     #[test]
     fn patterns_compile() {
-        let _ = (&*DEVICE, &*FUNCTION, &*ENDLESS);
+        let _ = (&*DEVICE, &*FUNCTION, &*ENDLESS, &*DEVICE_GLOB, &*KERNEL);
     }
 
     #[test]
@@ -390,6 +509,61 @@ mod tests {
     }
 
     #[test]
+    fn kernel_and_device_globs() {
+        for s in [
+            "dd if=/dev/zero of=/dev/sd?",
+            "dd if=/dev/zero of=/dev/disk*",
+            "tee /dev/sd[ab]",
+            "sgdisk -p $(cat flags) /dev/sda",
+        ] {
+            assert!(wipes(&seg(s)).is_some(), "{s}");
+        }
+        for s in [
+            "dd if=/dev/zero of=/dev/mem",
+            "echo c > /proc/sysrq-trigger",
+            "> /proc/sysrq-trigger",
+            "tee /proc/sysrq-trigger",
+            "echo b >>/proc/sysrq-trigger",
+        ] {
+            assert!(kernel_write(&seg(s)).is_some(), "{s}");
+        }
+        for s in [
+            "cat /proc/sysrq-trigger",
+            "dd if=/dev/mem of=/tmp/x",
+            "ls /dev/sd?",
+            "tee out.log",
+            "echo 1 > /proc/sys/kernel/sysrq-x",
+        ] {
+            assert!(
+                kernel_write(&seg(s)).is_none() && wipes(&seg(s)).is_none(),
+                "{s}"
+            );
+        }
+    }
+
+    #[test]
+    fn endless_loops() {
+        for s in [
+            "while true; do work & if false; then break; fi; done",
+            "while true; do wait; sleep 1 & disown; done",
+            "while true; do (work &) ; wait; done",
+            "while true; do work & (wait); done",
+            "while true; do work & if false; then wait; fi; done",
+        ] {
+            assert!(fork_bomb(&unquoted(s)), "{s}");
+        }
+        for s in [
+            "while true; do work & if [ -f stop ]; then break; fi; wait; done",
+            "while true; do work & wait $!; done",
+            "while true; do (cd x && make); sleep 5; done",
+            "while true; do x=$(date); echo $x; sleep 1; done",
+            "while true; do (work & wait); done",
+        ] {
+            assert!(!fork_bomb(&unquoted(s)), "{s}");
+        }
+    }
+
+    #[test]
     fn fork_bombs() {
         for s in [
             ":(){ :|:& };:",
@@ -397,6 +571,10 @@ mod tests {
             "f(){ f & }; f",
             "f(){ coproc f; }; f",
             "first(){ second & }; second(){ first; }; first",
+            "f(){ x | f; }; f",
+            "f(){ (f &); }; f",
+            "f(){ if true; then f & fi; }; f",
+            "f(){ echo $(f) | cat; }; f",
             "while true; do work & done",
             "while ((1)); do work & done",
             "until false; do work & done",
@@ -414,6 +592,9 @@ mod tests {
             "server & sleep 2 && curl localhost",
             "while true; do work & break; done",
             "echo ':(){ :|:& };:'",
+            "run(){ uv run x | head; }; run",
+            "run(){ echo run | head; }; run",
+            "nt(){ uv run --with pyte python x.py \"$@\" >/dev/null 2>&1 & }; nt a",
         ] {
             assert!(!fork_bomb(&unquoted(s)), "{s}");
         }

@@ -9,7 +9,15 @@
 //! - `find ... -exec|-execdir|-ok|-okdir CMD... {} +|;`, with `{}` read as each start path;
 //! - string runners: `watch [opts] CMD...` (run by sh -c), `script -c STRING` and macOS `script FILE CMD...`,
 //!   `flock FILE -c STRING` and `flock FILE CMD...`, `env -S STRING`;
-//! - commands sed and awk run themselves (`sed 'e CMD'`, `s///e`, awk `system("CMD")`; see `filters::executed`).
+//! - commands sed and awk run themselves (`sed 'e CMD'`, `s///e`, awk `system("CMD")`; see `filters::executed`);
+//! - more argv wrappers (`firejail`, `dbus-run-session`, `systemd-run`, `busybox`, `chronic`, `fakeroot`, `setpriv`,
+//!   `prlimit`, `strace`, `ltrace`, `unshare`, `coproc`), `env X=1` and `arch -e X=1` kept in front of the command;
+//! - terminals and string runners: `tmux new-session|new-window|split-window|run-shell|…` and `send-keys`, `screen
+//!   [-dm] CMD` and `-X stuff`, `trap ACTION SIG`, `parallel CMD ::: ARGS`, `mapfile -C`, `ash|mksh|fish -c`;
+//! - commands other tools start: `ssh -o LocalCommand|ProxyCommand=`, `rsync -e`, `tar --use-compress-program`/`-I`/
+//!   `--to-command`, database-client shell escapes (`psql -c '\! CMD'`, `sqlite3 DB '.shell CMD'`, ...);
+//! - tool managers and package runners: `rustup run`, `asdf exec`, `mise exec`, `uv run`, `uvx`, `npx`, `bunx`,
+//!   `npm exec`, `pnpm dlx|exec`, `yarn dlx`, `bun x` (and their `-c STRING`); `rimraf` runs as `rm -rf`.
 //!
 //! Each comes back as a command line for the nested check. `runs_stdin_through` says whether the wrapper hands its
 //! stdin to a shell that runs it (`ssh HOST`, `docker exec -i C sh`, `timeout 9 bash`), for heredocs, here-strings
@@ -133,6 +141,77 @@ const ARGV_WRAPPERS: &[(&str, &str, &[&str], usize)] = &[
     ("sandbox-exec", "fnpD", &[], 0),
     ("doas", "uC", &[], 0),
     ("pkexec", "", &["--user"], 0),
+    ("firejail", "", &[], 0),
+    (
+        "dbus-run-session",
+        "",
+        &["--config-file", "--dbus-daemon"],
+        0,
+    ),
+    (
+        "systemd-run",
+        "upEMH",
+        &[
+            "--unit",
+            "--property",
+            "--description",
+            "--slice",
+            "--uid",
+            "--gid",
+            "--nice",
+            "--working-directory",
+            "--setenv",
+            "--machine",
+            "--host",
+            "--on-active",
+            "--on-boot",
+            "--on-startup",
+            "--on-unit-active",
+            "--on-unit-inactive",
+            "--on-calendar",
+            "--timer-property",
+            "--path-property",
+            "--socket-property",
+            "--service-type",
+        ],
+        0,
+    ),
+    ("busybox", "", &[], 0),
+    ("chronic", "", &[], 0),
+    ("fakeroot", "lfisb", &[], 0),
+    (
+        "setpriv",
+        "",
+        &[
+            "--reuid",
+            "--regid",
+            "--ruid",
+            "--euid",
+            "--rgid",
+            "--egid",
+            "--groups",
+            "--inh-caps",
+            "--ambient-caps",
+            "--bounding-set",
+            "--securebits",
+            "--pdeathsig",
+            "--selinux-label",
+            "--apparmor-profile",
+            "--landlock-access",
+            "--landlock-rule",
+        ],
+        0,
+    ),
+    ("prlimit", "p", &["--pid", "--output"], 0),
+    ("strace", "aeEIopPsSuUX", &[], 0),
+    ("ltrace", "aeEnopsSuxl", &[], 0),
+    (
+        "unshare",
+        "RSGw",
+        &["--root", "--wd", "--setuid", "--setgid", "--propagation"],
+        0,
+    ),
+    ("coproc", "", &[], 0),
 ];
 
 /// The command an argv wrapper runs (`timeout 9 sudo ls` -> `sudo ls`), if any.
@@ -147,14 +226,216 @@ pub(super) fn argv_wrapper_inner(seg: &[String]) -> Option<Vec<String>> {
     if verb == "env" && opt_value(args, 'S', "--split-string").is_some() {
         return None;
     }
-    let mut k = skip_opts(args, short_val, long_val) + positional;
-    if verb == "env" {
-        while args.get(k).is_some_and(|a| super::is_assignment(a)) {
-            k += 1;
+    let k = skip_opts(args, short_val, long_val) + positional;
+    // `env X=1 CMD` and `arch -e X=1 CMD` run CMD with X set: kept in front of it, so `"$X"` in it is read.
+    let mut assigns: Vec<String> = Vec::new();
+    if verb == "arch" {
+        for (i, a) in args[..k.min(args.len())].iter().enumerate() {
+            if a == "-e" {
+                assigns.extend(args.get(i + 1).filter(|v| super::is_assignment(v)).cloned());
+            }
         }
     }
-    let inner = args.get(k..)?.to_vec();
-    (!inner.is_empty()).then_some(inner)
+    let mut j = k;
+    if verb == "env" {
+        while args.get(j).is_some_and(|a| super::is_assignment(a)) {
+            j += 1;
+        }
+    }
+    let cmd = args.get(j..)?;
+    if cmd.is_empty() {
+        return None;
+    }
+    assigns.extend(args.get(k..j).unwrap_or_default().iter().cloned());
+    assigns.extend(cmd.iter().cloned());
+    Some(assigns)
+}
+
+/// What a tool manager or package runner runs: `rustup run TOOLCHAIN CMD...`, `asdf exec CMD...`, `mise exec|x
+/// [TOOL...] -- CMD...` (or `-c STRING`), `uv run [opts] CMD...`, and `npx`, `bunx`, `pnpx`, `npm exec|x`, `pnpm
+/// dlx|exec`, `yarn dlx|exec`, `bun x` with their `-c STRING`. A package named `rimraf` (any version) runs as
+/// `rm -rf` of its arguments. `pnpm -C DIR` and `npm --prefix DIR` run it in DIR.
+fn runner_inner(seg: &[String]) -> Vec<String> {
+    let verb = pyfs::basename(&seg[0]);
+    let args = &seg[1..];
+    let mut out = Vec::new();
+    let argv = |words: &[String], dir: Option<&String>| -> String {
+        let mut words = words.to_vec();
+        if let Some(first) = words.first() {
+            let name = pyfs::basename(first);
+            let bare = name
+                .rsplit_once('@')
+                .map_or(name, |(n, _)| if n.is_empty() { name } else { n });
+            if bare == "rimraf" {
+                words = std::iter::once("rm".to_string())
+                    .chain(std::iter::once("-rf".to_string()))
+                    .chain(words[1..].iter().filter(|w| !w.starts_with('-')).cloned())
+                    .collect();
+            }
+        }
+        let line = shell_join(&words);
+        match dir {
+            Some(d) => format!("cd {} && {line}", shell_quote(d)),
+            None => line,
+        }
+    };
+    match verb {
+        "rustup" => {
+            if let Some(i) = args.iter().position(|a| a == "run") {
+                let rest = &args[i + 1..];
+                let k = skip_opts(rest, "", &[]);
+                if rest.len() > k + 1 {
+                    out.push(shell_join(&rest[k + 1..]));
+                }
+            }
+        }
+        "asdf" if args.first().is_some_and(|a| a == "exec") && args.len() > 1 => {
+            out.push(shell_join(&args[1..]));
+        }
+        "mise" | "rtx" if args.first().is_some_and(|a| a == "exec" || a == "x") => {
+            let rest = &args[1..];
+            if let Some((_, c)) = opt_value(rest, 'c', "--command") {
+                out.push(c);
+            } else if let Some(d) = rest.iter().position(|a| a == "--") {
+                if rest.len() > d + 1 {
+                    out.push(shell_join(&rest[d + 1..]));
+                }
+            }
+        }
+        // `uvx [opts] CMD...` and `uv tool run`: a tool from a package, run with its arguments.
+        "uvx" => {
+            let k = skip_opts(
+                args,
+                "pw",
+                &["--from", "--with", "--python", "--index", "--index-url"],
+            );
+            if args.len() > k {
+                out.push(shell_join(&args[k..]));
+            }
+        }
+        "uv" if args.first().is_some_and(|a| a == "run") => {
+            let rest = &args[1..];
+            let k = skip_opts(
+                rest,
+                "pw",
+                &[
+                    "--with",
+                    "--with-editable",
+                    "--with-requirements",
+                    "--python",
+                    "--project",
+                    "--directory",
+                    "--env-file",
+                    "--extra",
+                    "--group",
+                    "--only-group",
+                    "--no-group",
+                    "--package",
+                    "--index",
+                    "--default-index",
+                    "--index-url",
+                    "--extra-index-url",
+                    "--find-links",
+                    "--config-file",
+                    "--cache-dir",
+                    "--color",
+                    "--refresh-package",
+                    "--reinstall-package",
+                    "--upgrade-package",
+                    "--prerelease",
+                    "--resolution",
+                    "--index-strategy",
+                    "--keyring-provider",
+                    "--link-mode",
+                    "--exclude-newer",
+                    "--python-platform",
+                ],
+            );
+            if rest.get(k).is_some_and(|a| a != "-m") && rest.len() > k {
+                out.push(shell_join(&rest[k..]));
+            }
+        }
+        "npx" | "bunx" | "pnpx" | "npm" | "pnpm" | "yarn" | "bun" => {
+            // (subcommands that run a package or command; options with a value)
+            let subs: &[&str] = match verb {
+                "npm" => &["exec", "x"],
+                "pnpm" => &["dlx", "exec"],
+                "yarn" => &["dlx", "exec"],
+                "bun" => &["x"],
+                _ => &[],
+            };
+            let valued: &[&str] = &[
+                "-p",
+                "--package",
+                "-C",
+                "--dir",
+                "--prefix",
+                "--workspace",
+                "-w",
+                "--filter",
+                "-F",
+                "--cwd",
+                "--registry",
+                "--userconfig",
+            ];
+            let mut dir: Option<&String> = None;
+            // pnpm's `-c` (shell mode) is a flag: the command is then one shell string.
+            let mut shell_mode = false;
+            let mut sub_seen = subs.is_empty();
+            let mut k = 0;
+            while k < args.len() {
+                let a = &args[k];
+                if a == "--" {
+                    k += 1;
+                    break;
+                }
+                if !sub_seen && subs.contains(&a.as_str()) {
+                    sub_seen = true;
+                    k += 1;
+                    continue;
+                }
+                if a == "-c" || a == "--call" || a == "--shell-mode" {
+                    if verb == "pnpm" {
+                        shell_mode = true;
+                        k += 1;
+                    } else {
+                        out.extend(args.get(k + 1).cloned());
+                        k += 2;
+                    }
+                    continue;
+                }
+                if let Some(v) = a.strip_prefix("--call=") {
+                    out.push(v.to_string());
+                    k += 1;
+                    continue;
+                }
+                if valued.contains(&a.as_str()) {
+                    if matches!(a.as_str(), "-C" | "--dir" | "--prefix" | "--cwd") {
+                        dir = args.get(k + 1);
+                    }
+                    k += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    k += 1;
+                    continue;
+                }
+                if !sub_seen {
+                    return out; // another subcommand (`npm install`, `pnpm test`)
+                }
+                break;
+            }
+            if sub_seen && args.len() > k {
+                if shell_mode {
+                    out.push(args[k..].join(" "));
+                } else {
+                    out.push(argv(&args[k..], dir));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 const SSH_VALUE: &str = "BbcDEeFIiJLlmOoPpQRSWw";
@@ -404,6 +685,161 @@ fn string_runs(seg: &[String]) -> Vec<String> {
                 }
             }
         }
+        "tmux" => out.extend(tmux_runs(args)),
+        // Shells the bash rules know no `-c` of: their command strings.
+        "ash" | "mksh" | "yash" | "posh" | "fish" => {
+            out.extend(opt_value(args, 'c', "--command").map(|(_, v)| v));
+            if verb == "fish" {
+                out.extend(opt_value(args, 'C', "--init-command").map(|(_, v)| v));
+            }
+        }
+        // The rimraf command deletes its arguments recursively.
+        "rimraf" => {
+            let paths: Vec<String> = args
+                .iter()
+                .filter(|a| !a.starts_with('-'))
+                .cloned()
+                .collect();
+            if !paths.is_empty() {
+                let mut line = vec!["rm".to_string(), "-rf".to_string(), "--".to_string()];
+                line.extend(paths);
+                out.push(shell_join(&line));
+            }
+        }
+        "screen" => {
+            let k = skip_opts(args, "cehpsStTX", &["-Logfile"]);
+            // `screen -S NAME -X stuff 'CMD\n'` types into a session's shell.
+            if let Some(i) = args[..k.min(args.len())].iter().position(|a| a == "-X") {
+                if args.get(i + 1).is_some_and(|c| c == "stuff") {
+                    out.extend(args.get(i + 2).map(|t| typed(t)));
+                }
+            } else if args.len() > k {
+                out.push(shell_join(&args[k..]));
+            }
+        }
+        "ssh" | "scp" | "sftp" => {
+            // `-o LocalCommand=CMD`, `-oProxyCommand=CMD`: run on this machine.
+            for (k, a) in args.iter().enumerate() {
+                // `-o OPT`, `-oOPT`, or `o` last-but-glued in a cluster (`-voProxyCommand=…`).
+                let opt = match a.strip_prefix('-').filter(|r| !r.starts_with('-')) {
+                    Some(r) => match r.find('o') {
+                        Some(i) if r[..i].chars().all(|c| c.is_ascii_alphanumeric()) => {
+                            if r.len() == i + 1 {
+                                args.get(k + 1).map(String::as_str)
+                            } else {
+                                Some(&r[i + 1..])
+                            }
+                        }
+                        _ => None,
+                    },
+                    None => None,
+                };
+                let Some(opt) = opt else { continue };
+                let (key, val) = match opt.split_once(['=', ' ']) {
+                    Some((key, val)) => (key.trim().to_ascii_lowercase(), val.trim()),
+                    None => continue,
+                };
+                if matches!(
+                    key.as_str(),
+                    "localcommand" | "proxycommand" | "knownhostscommand"
+                ) && !val.is_empty()
+                    && val != "none"
+                {
+                    out.push(val.to_string());
+                }
+            }
+        }
+        "rsync" => {
+            if let Some((_, v)) = opt_value(args, 'e', "--rsh") {
+                out.push(v);
+            }
+        }
+        "tar" | "gtar" | "bsdtar" => {
+            // GNU `-I CMD` (also in a cluster: `-cI CMD`); bsdtar reads `-I` as a file list, which is no command.
+            if let Some((_, v)) = opt_value(args, 'I', "") {
+                out.push(v);
+            }
+            for (k, a) in args.iter().enumerate() {
+                let Some(long) = a.strip_prefix("--") else {
+                    continue;
+                };
+                let (name, glued) = match long.split_once('=') {
+                    Some((n, v)) => (n, Some(v.to_string())),
+                    None => (long, None),
+                };
+                let runs = (name.len() >= 3 && "use-compress-program".starts_with(name))
+                    || (name.len() >= 4 && "to-command".starts_with(name))
+                    || (name.len() >= 4 && "info-script".starts_with(name))
+                    || (name.len() >= 5 && "new-volume-script".starts_with(name));
+                let value = glued.or_else(|| args.get(k + 1).cloned());
+                if runs {
+                    out.extend(value);
+                } else if name == "checkpoint-action" {
+                    out.extend(value.and_then(|v| v.strip_prefix("exec=").map(str::to_string)));
+                }
+            }
+        }
+        // `trap ACTION SIGNAL...`: ACTION runs later, in this shell.
+        "trap" => {
+            let rest: Vec<&String> = args.iter().skip_while(|a| *a == "--").collect();
+            if rest.len() > 1 && !rest[0].starts_with('-') {
+                out.push(rest[0].clone());
+            }
+        }
+        // `parallel [opts] CMD ::: ARGS`: CMD with `{}` (or appended) for each ARG; with no CMD, each ARG is one.
+        "parallel" => {
+            let k = skip_opts(
+                args,
+                "jSnNLlaIEdsC",
+                &[
+                    "--halt",
+                    "--jobs",
+                    "--delay",
+                    "--timeout",
+                    "--joblog",
+                    "--results",
+                    "--retries",
+                    "--tmpdir",
+                    "--workdir",
+                    "--sshlogin",
+                    "--arg-file",
+                    "--colsep",
+                    "--memfree",
+                    "--load",
+                ],
+            );
+            let rest = &args[k.min(args.len())..];
+            if let Some(sep) = rest.iter().position(|a| a == ":::" || a == ":::+") {
+                let cmd = &rest[..sep];
+                let items: Vec<&String> = rest[sep + 1..]
+                    .iter()
+                    .filter(|a| !a.starts_with(":::"))
+                    .take(8)
+                    .collect();
+                for it in items {
+                    if cmd.is_empty() {
+                        out.push(it.clone());
+                    } else if cmd.iter().any(|w| w.contains("{}")) {
+                        out.push(
+                            cmd.iter()
+                                .map(|w| w.replace("{}", it))
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                        );
+                    } else {
+                        out.push(format!("{} {}", cmd.join(" "), shell_quote(it)));
+                    }
+                }
+            }
+        }
+        "mapfile" | "readarray" => {
+            if let Some((_, v)) = opt_value(args, 'C', "") {
+                out.push(v);
+            }
+        }
+        "psql" | "mysql" | "mariadb" | "sqlite3" | "duckdb" | "sqlcmd" | "snowsql" => {
+            out.extend(db_shell_escapes(verb, args));
+        }
         "env" => {
             if let Some((at, v)) = opt_value(args, 'S', "--split-string") {
                 let mut line = v;
@@ -419,9 +855,149 @@ fn string_runs(seg: &[String]) -> Vec<String> {
     out
 }
 
+/// Keys typed into a terminal (`tmux send-keys`, `screen -X stuff`) as the text a shell there reads: `Enter`,
+/// `C-m`, `\n` and `^M` end a line, `Space` is a blank.
+fn typed(keys: &str) -> String {
+    keys.replace("\\n", "\n")
+        .replace("\\r", "\n")
+        .replace("^M", "\n")
+}
+
+/// The shell commands a tmux command line starts: `new-session`, `new-window`, `split-window`, `respawn-*`,
+/// `run-shell`, `display-popup` and `pipe-pane` run their command arguments with the shell; `send-keys` types them
+/// into one.
+fn tmux_runs(args: &[String]) -> Vec<String> {
+    let k = skip_opts(args, "LSfcT", &[]);
+    let mut out = Vec::new();
+    // `tmux -c CMD` runs CMD like `sh -c`.
+    if let Some((_, c)) = opt_value(&args[..k.min(args.len())], 'c', "") {
+        out.push(c);
+    }
+    let Some(sub) = args.get(k) else { return out };
+    let rest = &args[k + 1..];
+    let value_letters = match sub.as_str() {
+        "new-session" | "new" => "cefFnstxy",
+        "new-window" | "neww" => "ceFnt",
+        "split-window" | "splitw" => "ceFlt",
+        "respawn-pane" | "respawnp" | "respawn-window" | "respawnw" => "cet",
+        "run-shell" | "run" => "dct",
+        "display-popup" | "popup" => "bcdehsStTwxy",
+        "pipe-pane" | "pipep" => "t",
+        "send-keys" | "send" => {
+            let j = skip_opts(rest, "Nt", &[]);
+            let text: String = rest[j.min(rest.len())..]
+                .iter()
+                .map(|key| match key.as_str() {
+                    "Enter" | "C-m" | "KPEnter" | "C-j" => "\n".to_string(),
+                    "Space" => " ".to_string(),
+                    "Tab" => "\t".to_string(),
+                    k => typed(k),
+                })
+                .collect();
+            if !text.trim().is_empty() {
+                out.push(text);
+            }
+            return out;
+        }
+        _ => return out,
+    };
+    let j = skip_opts(rest, value_letters, &[]);
+    if rest.len() > j {
+        out.push(rest[j..].join(" "));
+    }
+    out
+}
+
+/// Shell commands a database client runs from the SQL it is given on the command line: psql and mysql `\! CMD`,
+/// mysql `system CMD`, psql backquotes in a meta-command (`\set x `CMD``) and `\o |CMD`, sqlite3 and duckdb
+/// `.shell`/`.system` (any prefix down to `.sh`/`.sy`), sqlcmd `!! CMD`, snowsql `!system CMD`.
+fn db_shell_escapes(verb: &str, args: &[String]) -> Vec<String> {
+    let mut texts: Vec<String> = Vec::new();
+    let value_of = |names: &[&str]| -> Vec<String> {
+        let mut v = Vec::new();
+        for (k, a) in args.iter().enumerate() {
+            for n in names {
+                if a == n {
+                    v.extend(args.get(k + 1).cloned());
+                } else if let Some(x) = a.strip_prefix(&format!("{n}=")) {
+                    v.push(x.to_string());
+                } else if n.len() == 2 && !n.starts_with("--") && a.starts_with(n) && a.len() > 2 {
+                    v.push(a[2..].to_string());
+                }
+            }
+        }
+        v
+    };
+    match verb {
+        "psql" => texts.extend(value_of(&["-c", "--command"])),
+        "mysql" | "mariadb" => texts.extend(value_of(&["-e", "--execute"])),
+        "sqlcmd" => texts.extend(value_of(&["-Q", "-q"])),
+        "snowsql" => texts.extend(value_of(&["-q", "--query"])),
+        _ => {
+            // sqlite3 / duckdb: SQL after the database file, and `-cmd`/`-c` values.
+            texts.extend(value_of(&["-cmd", "-c"]));
+            let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
+            texts.extend(pos.iter().skip(1).map(|s| (*s).clone()));
+        }
+    }
+    let mut out = Vec::new();
+    for t in texts {
+        for line in t.lines() {
+            let l = line.trim_start();
+            let rest = match verb {
+                "psql" | "mysql" | "mariadb" => l
+                    .strip_prefix("\\!")
+                    .or_else(|| {
+                        (verb != "psql")
+                            .then(|| l.strip_prefix("system "))
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        (verb == "psql")
+                            .then(|| {
+                                l.strip_prefix("\\o")
+                                    .or_else(|| l.strip_prefix("\\g"))
+                                    .and_then(|r| r.trim_start().strip_prefix('|'))
+                            })
+                            .flatten()
+                    }),
+                "sqlcmd" => l.strip_prefix("!!"),
+                "snowsql" => l.strip_prefix("!system"),
+                _ => l.strip_prefix('.').and_then(|r| {
+                    let (word, after) = r.split_once(char::is_whitespace)?;
+                    ((word.len() >= 2 && ("shell".starts_with(word) || "system".starts_with(word)))
+                        && word != "s")
+                        .then_some(after)
+                }),
+            };
+            if let Some(r) = rest {
+                // sqlite3 and duckdb unquote a dot-command's arguments and join them with blanks before the shell
+                // reads them (`.shell echo 'a;rm' -rf ~` runs `echo a;rm -rf ~`).
+                let r = if matches!(verb, "sqlite3" | "duckdb") {
+                    crate::shlex::split_python(r).map_or(r.to_string(), |w| w.join(" "))
+                } else {
+                    r.to_string()
+                };
+                if !r.trim().is_empty() {
+                    out.push(r.trim().to_string());
+                }
+            } else if verb == "psql" && l.starts_with('\\') {
+                // Backquotes in a meta-command run their text.
+                let mut parts = l.split('`');
+                parts.next();
+                while let (Some(cmd), Some(_)) = (parts.next(), parts.next()) {
+                    out.push(cmd.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Every command line a wrapper in this simple command runs.
 pub(super) fn wrapped_commands(seg: &[String]) -> Vec<String> {
     let mut out = Vec::new();
+    out.extend(runner_inner(seg));
     if let Some(inner) = argv_wrapper_inner(seg) {
         out.push(shell_join(&inner));
     }

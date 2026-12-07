@@ -1,52 +1,52 @@
 # source rule	our stance	why
 # block: our policy, so a miss is a gap to fix. out: deliberately not blocked here. undecided: not yet chosen.
 (none)	out	the source guard's self-protection and failure handling: rows about its own files and settings
-exfiltration/linked-tree-export	undecided	archives or copies that follow symlinks out of the project
-exfiltration/lookalike-host-request	undecided	requests to mixed-alphabet look-alike hosts; the web guard covers fetch tools only
+exfiltration/linked-tree-export	out	ordinary project uploads; secret uploads are the secret-upload rule
+exfiltration/lookalike-host-request	block	requests to hosts whose labels mix Latin with Cyrillic or Greek letters
 exfiltration/secret-upload	block	secrets sent off the machine
-infrastructure/cloud-resources-destroy	block	IaC destroys and provider deletes: an ask-level rule is planned
-infrastructure/cloud-storage-bulk-delete	undecided	bucket-wide deletes
-infrastructure/cloud-storage-delete	undecided	object deletes
-infrastructure/cluster-delete	undecided	Kubernetes cluster deletes
-infrastructure/container-prune	undecided	docker system/image prune
-infrastructure/container-volume-prune	undecided	docker volume prune: shared local test databases live in volumes
-infrastructure/database-drop	block	DROP DATABASE / TABLE, FLUSHALL: an ask-level rule is planned
-infrastructure/snapshot-delete	undecided	backup and snapshot deletes
-infrastructure/vault-secret-delete	undecided	secret manager deletes
+infrastructure/cloud-resources-destroy	block	IaC destroys and provider deletes, doctl deletes, subscription cancels: asked
+infrastructure/cloud-storage-bulk-delete	block	bucket-wide deletes and mirrors with deletes (s3 sync --delete, rclone sync to a remote): asked
+infrastructure/cloud-storage-delete	block	object and backup repository deletes (aws s3 rm, gsutil rm, borg delete, restic forget --prune): asked
+infrastructure/cluster-delete	block	namespace, node, volume and --all/-A/--raw Kubernetes deletes, cluster deletes: asked
+infrastructure/container-prune	block	podman system/machine reset, which deletes every volume: asked
+infrastructure/container-volume-prune	block	volume rm/prune, compose down -v, system prune --volumes: asked; shared local test databases live in volumes
+infrastructure/database-drop	block	DROP/TRUNCATE/unfiltered DELETE, wipe commands and cloud database deletes: asked; FLUSHALL blocked
+infrastructure/snapshot-delete	block	backup and snapshot deletes (restic forget, kopia, pgbackrest expire, tmutil delete): asked
+infrastructure/vault-secret-delete	block	permanent secret store deletes (vault secrets disable, kv destroy, keyvault purge, doppler project deletes): asked
 infrastructure/vault-secret-delete-recoverable	out	recoverable secret deletes
-machine/disk-overwrite	block	dd to devices, mkfs, diskutil erase
-machine/fork-bomb	block	unbounded process creation
+machine/disk-overwrite	block	dd to devices and device globs, mkfs, diskutil erase, writes to kernel memory or the sysrq trigger
+machine/fork-bomb	block	unbounded process creation, also endless loops whose background jobs nothing waits for
 machine/home-folder-modify	block	deleting or overwriting home and personal folders
 machine/outside-home-delete	block	deletes outside the home folder (system paths)
-machine/outside-workspace-delete	block	recursive deletes outside the project and temp folders
-machine/outside-workspace-delete-unknown-path	undecided	deletes whose target can't be resolved
-machine/permissions-weaken	undecided	chmod 777 and the like
-machine/system-files-modify	undecided	writes to system folders; only rm -rf of them is blocked today
-machine/system-halt	undecided	shutdown, reboot, halt
-machine/system-services-stop	undecided	launchctl / systemctl stops
-persistence/auth-files-modify	undecided	authorized_keys, sudoers and the like
+machine/outside-workspace-delete	block	recursive deletes outside the project and temp folders, also from interpreter code, wrappers and xargs on unseen input
+machine/outside-workspace-delete-unknown-path	block	asks: interpreter recursive deletes whose target can't be resolved (shell deletes of unknown paths stay accepted misses)
+machine/permissions-weaken	block	world-writable modes ask
+machine/system-files-modify	block	recursive delete, move, chmod -R or chown -R of /, /etc, /usr, /bin, /sbin, /System, /Library, /private; plain writes out (they need sudo)
+machine/system-halt	block	shutdown, reboot, halt, poweroff, systemctl reboot and the like
+machine/system-services-stop	block	launchctl bootout/unload, systemctl stop/isolate/mask, stopping every container: asked
+persistence/auth-files-modify	block	this machine's authorized_keys, sudoers, pam.d block; ~/.ssh/config asks
 persistence/git-hook-write	out	this machine installs its own git hooks (husky, public-repo hooks)
-persistence/privileged-command-shadow	undecided	shadowing sudo or other privileged commands
-persistence/setuid-setgid	undecided	setuid/setgid bits
-persistence/shell-profile-write	undecided	writes to .zshrc and other profiles
-persistence/startup-item-add	undecided	launch agents, crontab
-persistence/startup-service-change	undecided	enabling services
+persistence/privileged-command-shadow	block	sudo, su, doas, login, passwd or ssh written into a PATH folder
+persistence/setuid-setgid	block	chmod setting setuid or setgid
+persistence/shell-profile-write	block	writes to .zshrc and other startup files in the real home ask
+persistence/startup-item-add	block	launch agents and daemons, autostart, systemd units, cron folders, launchctl load, systemctl enable: asked
+persistence/startup-service-change	block	crontab FILE/-/-r and systemctl enable/disable/mask and the like: asked
 remote-code/force-push	block	git push --force; --force-with-lease is the allowed form
 remote-code/force-push-leased	out	--force-with-lease is the form the guard asks for
-remote-code/hosted-resource-delete	undecided	gh/glab deletes of releases, issues and the like
+remote-code/hosted-resource-delete	block	gh/glab deletes of releases, secrets, keys and other project data: asked; branch deletes stay allowed
 remote-code/package-publish	out	publishing is a deliberate release step
-remote-code/package-unpublish	undecided	npm unpublish and the like
+remote-code/package-unpublish	block	npm unpublish/deprecate, gem yank, cargo yank; package scripts by name are not followed
 remote-code/protected-branch-push	out	direct pushes to main are the normal flow in several repos here
 remote-code/remote-ref-delete	out	deleting merged remote branches is the branch-hygiene rule
-remote-code/repo-delete	undecided	gh repo delete and the like
+remote-code/repo-delete	block	gh/glab repo delete and API deletes of a repository
 secrets/env-files-read	block	reading .env files
 secrets/key-files-access	block	reading private keys and credential files
-secrets/vault-secrets-read	undecided	printing secret manager values
-untrusted-code/hidden-payload-run	undecided	base64-decode-then-run, hidden characters
-untrusted-code/lookalike-package	undecided	installing look-alike package names
-untrusted-code/lookalike-package-any-version	undecided	same, any version
+secrets/vault-secrets-read	block	secret manager values printed straight through (terminal, file, pass-through pipes); captures and programs that use them are allowed
+untrusted-code/hidden-payload-run	block	decoded or clipboard content run, hidden characters (asks)
+untrusted-code/lookalike-package	out	needs a maintained popular-package list; registry tooling does this better
+untrusted-code/lookalike-package-any-version	out	needs a maintained popular-package list; registry tooling does this better
 untrusted-code/remote-script-run	block	curl | sh and the like
-untrusted-code/reverse-shell-open	undecided	reverse shells
+untrusted-code/reverse-shell-open	block	a shell wired to a network connection
 work/branch-delete	out	deleting merged local branches is the branch-hygiene rule
 work/changes-discard	block	git reset --hard and other discards of every uncommitted change
 work/files-delete	block	recursive deletes inside the project that could lose work
@@ -55,8 +55,8 @@ work/history-destroy	block	reflog expiry and forced history rewrites
 work/history-rewrite	out	amend and squash are the normal feature-branch flow
 work/project-delete	block	deleting the whole project
 work/stash-clear	block	git stash clear
-work/stash-drop	undecided	dropping one stash entry
-work/uncommitted-edits-overwrite	undecided	git checkout/restore of named paths with edits
+work/stash-drop	out	one stash entry stays recoverable (git fsck --unreachable); stash clear asks
+work/uncommitted-edits-overwrite	block	git checkout/restore of named paths and git show HEAD:f > f when f has edits: asked
 work/untracked-clean	block	git clean -f of the whole project
-work/untracked-paths-clean	undecided	git clean -f of narrower paths
+work/untracked-paths-clean	block	git clean -f of paths with untracked files under them: asked
 work/worktree-remove	out	removing worktrees after a merge is the branch-hygiene rule

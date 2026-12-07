@@ -1,11 +1,16 @@
 //! git commands that lose work (Rust only):
 //!
-//! - Discards of uncommitted changes (`reset --hard`, `checkout -- PATHS`/`.`/`-f`, `restore PATHS`, `switch -f`)
-//!   and deletes of untracked files (`clean -f`) ask for approval, but only when something would be lost: the guard
-//!   runs `git status` (or `git clean -n`) in the folder the command runs in. Nothing to lose: allowed.
-//! - `stash clear`, `reflog expire` to now and `gc --prune=now` always ask.
-//! - Force pushes (`--force`, `-f`, its long-option prefixes, a `+` refspec) and `--mirror` are blocked;
-//!   `--force-with-lease` is the allowed form.
+//! - Discards of uncommitted changes (`reset --hard`, `checkout -- PATHS`/`.`/`-f`, `restore PATHS`, `switch -f`,
+//!   `read-tree --reset -u`, `checkout-index -f`, `git show|cat-file REV:f > f`, `worktree remove -f`, `submodule
+//!   deinit -f`) and deletes of untracked files (`clean -f`, also with `-c clean.requireForce=false`) ask for
+//!   approval, but only when something would be lost: the guard runs `git status` (or `git clean -n`) in the folder
+//!   the command runs in. Nothing to lose: allowed.
+//! - `stash clear` (and `update-ref -d refs/stash`), `reflog expire|drop` and `gc --prune`, `prune`, `repack -a -d`
+//!   to now (also through `gc.pruneExpire` set to now), and `filter-branch`/`filter-repo` always ask.
+//! - Force pushes (`--force`, `-f`, its long-option prefixes, a `+` refspec, `-c remote.*.push=+…`) and `--mirror`
+//!   (also `-c remote.*.mirror`, `--config-env`) are blocked, and so is a push with `-c include.path`, whose config
+//!   the guard can't read; `--force-with-lease` is the allowed form. Git takes any unique prefix of a long option
+//!   (`--h` for `--hard`, `--p=now`), so the checks do too.
 //!
 //! The git calls run no code the repository configures: `core.fsmonitor` is off, every filter driver not defined in
 //! the user's or system config is replaced by `cat`, no optional locks are taken, the command's own `-c` is never
@@ -115,8 +120,64 @@ struct Call {
     global: Vec<String>,
     sub: String,
     rest: Vec<String>,
-    /// `-c remote.<name>.mirror=true` on the command line.
+    /// `-c remote.<name>.mirror=true` (or `--config-env` for it) on the command line.
     mirror_config: bool,
+    /// `-c remote.<name>.push=+…`: a forced refspec from the config.
+    force_config: bool,
+    /// `-c include.path=…`: config the guard can't read.
+    include_config: bool,
+    /// `-c clean.requireForce=false`: `git clean` without `-f` deletes.
+    clean_unforced: bool,
+    /// `-c gc.pruneExpire=now` (or the reflog expiries): gc prunes everything unreachable.
+    prune_config: bool,
+}
+
+/// What a `-c KEY=VALUE` (or `--config-env KEY=ENV`, value None) given to git changes for these checks.
+fn read_config(call: &mut ConfigFlags, key: &str, value: Option<&str>) {
+    let k = key.to_ascii_lowercase();
+    let now = value.is_none_or(prune_now);
+    if k.starts_with("remote.") && k.ends_with(".mirror") {
+        call.mirror |= value.is_none_or(|v| {
+            !matches!(
+                v.to_ascii_lowercase().as_str(),
+                "false" | "no" | "off" | "0" | ""
+            )
+        });
+    } else if k.starts_with("remote.") && k.ends_with(".push") {
+        call.force |= value.is_none_or(|v| v.starts_with('+'));
+    } else if k == "include.path" || (k.starts_with("includeif.") && k.ends_with(".path")) {
+        call.include = true;
+    } else if k == "clean.requireforce" {
+        // The last one given wins.
+        call.unforced = value.is_none_or(|v| {
+            matches!(
+                v.to_ascii_lowercase().as_str(),
+                "false" | "no" | "off" | "0" | ""
+            )
+        });
+    } else if matches!(
+        k.as_str(),
+        "gc.pruneexpire" | "gc.reflogexpire" | "gc.reflogexpireunreachable"
+    ) {
+        call.prune |= now;
+    }
+}
+
+#[derive(Default)]
+struct ConfigFlags {
+    mirror: bool,
+    force: bool,
+    include: bool,
+    unforced: bool,
+    prune: bool,
+}
+
+/// An expiry that drops everything unreachable right away.
+fn prune_now(v: &str) -> bool {
+    matches!(
+        v.to_ascii_lowercase().as_str(),
+        "now" | "all" | "0" | "immediately"
+    )
 }
 
 fn parse(seg: &[String]) -> Option<Call> {
@@ -126,7 +187,7 @@ fn parse(seg: &[String]) -> Option<Call> {
     let mut c_dirs = Vec::new();
     let mut global = Vec::new();
     let mut aliases: Vec<(String, String)> = Vec::new();
-    let mut mirror_config = false;
+    let mut flags = ConfigFlags::default();
     let mut i = 1;
     while i < seg.len() {
         let a = seg[i].as_str();
@@ -142,12 +203,27 @@ fn parse(seg: &[String]) -> Option<Call> {
                 let k = k.to_ascii_lowercase();
                 if let Some(name) = k.strip_prefix("alias.") {
                     aliases.push((name.to_string(), v.to_string()));
-                } else if k.starts_with("remote.") && k.ends_with(".mirror") && v != "false" {
-                    mirror_config = true;
+                } else {
+                    read_config(&mut flags, &k, Some(v));
                 }
                 i += 2;
             }
-            "--config-env" | "--namespace" | "--exec-path" | "--super-prefix" => i += 2,
+            "--config-env" => {
+                // The value comes from an environment variable the guard can't see.
+                let kv = seg.get(i + 1)?;
+                read_config(
+                    &mut flags,
+                    kv.split_once('=').map_or(kv.as_str(), |(k, _)| k),
+                    None,
+                );
+                i += 2;
+            }
+            _ if a.starts_with("--config-env=") => {
+                let kv = &a["--config-env=".len()..];
+                read_config(&mut flags, kv.split_once('=').map_or(kv, |(k, _)| k), None);
+                i += 1;
+            }
+            "--namespace" | "--exec-path" | "--super-prefix" => i += 2,
             "--git-dir" | "--work-tree" => {
                 global.push(format!("{a}={}", seg.get(i + 1)?));
                 i += 2;
@@ -163,9 +239,15 @@ fn parse(seg: &[String]) -> Option<Call> {
                     global,
                     sub: a.to_string(),
                     rest: seg[i + 1..].to_vec(),
-                    mirror_config,
+                    mirror_config: flags.mirror,
+                    force_config: flags.force,
+                    include_config: flags.include,
+                    clean_unforced: flags.unforced,
+                    prune_config: flags.prune,
                 };
-                if let Some((_, v)) = aliases.iter().rev().find(|(n, _)| *n == call.sub) {
+                // Config keys, alias names among them, are case-insensitive.
+                let sub = call.sub.to_ascii_lowercase();
+                if let Some((_, v)) = aliases.iter().rev().find(|(n, _)| *n == sub) {
                     expand_alias(&mut call, v);
                 }
                 return Some(call);
@@ -177,7 +259,9 @@ fn parse(seg: &[String]) -> Option<Call> {
 
 /// `wipe` defined as `reset --hard` makes `wipe X` read as `reset --hard X`. A shell alias (`!cmd`) isn't followed.
 fn expand_alias(call: &mut Call, value: &str) {
-    let mut words = value.split_whitespace().map(str::to_string);
+    let mut words = value
+        .split_whitespace()
+        .map(|w| w.trim_matches(['"', '\'']).to_string());
     if let Some(first) = words.next().filter(|w| !w.starts_with('!')) {
         call.sub = first;
         let mut rest: Vec<String> = words.collect();
@@ -198,7 +282,28 @@ fn letters(a: &str) -> &str {
 /// two letters (`--har` is `--hard`; an ambiguous prefix makes git fail, which loses nothing).
 fn long_is(arg: &str, full: &str) -> bool {
     let name = arg.split('=').next().unwrap_or(arg);
-    name.len() >= 4 && name.starts_with("--") && full.starts_with(name)
+    name.len() >= 3 && name.starts_with("--") && full.starts_with(name)
+}
+
+/// The values of the long options among `fulls` (or a prefix of one), `--opt=v` or `--opt v`, in order; before
+/// `--`. A later one wins in git, but any value that prunes now asks (a reader can miss which came last).
+fn long_values(rest: &[String], fulls: &[&str]) -> Vec<String> {
+    let mut v = Vec::new();
+    let mut i = 0;
+    while i < rest.len() && rest[i] != "--" {
+        let a = &rest[i];
+        if fulls.iter().any(|f| long_is(a, f)) {
+            match a.split_once('=') {
+                Some((_, x)) => v.push(x.to_string()),
+                None => {
+                    v.extend(rest.get(i + 1).cloned());
+                    i += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    v
 }
 
 /// Whether an option before `--` is one of `longs` or holds the letter `short`.
@@ -223,8 +328,30 @@ pub(super) fn push_block(seg: &[String]) -> Option<String> {
                     .any(|a| super::dash_letters_contain(a, &['f'])));
         return loose.then(|| FORCE_REASON.to_string());
     }
+    if call.include_config {
+        return Some("git push --force or --mirror may come from the config file it includes (-c include.path), which the guard can't read. Run it yourself if you mean it.".into());
+    }
     let mut operands = false;
-    let mut force = false;
+    // A configured `remote.*.push=+…` forces when the command names no refspec, or one without a colon (git maps it
+    // through the configured one, `+` included); `src:dst` refspecs, `--delete`, `--all` and `--tags` replace it.
+    let words: Vec<&String> = call.rest.iter().filter(|a| !a.starts_with('-')).collect();
+    let mut mapped = words.len() <= 1;
+    let mut k = 1;
+    while k < words.len() {
+        if words[k] == "tag" {
+            k += 2;
+            continue;
+        }
+        mapped |= !words[k].contains(':');
+        k += 1;
+    }
+    let replaced = call.rest.iter().any(|a| {
+        ["--all", "--tags", "--delete"]
+            .iter()
+            .any(|o| long_is(a, o))
+            || a == "-d"
+    });
+    let mut force = call.force_config && mapped && !replaced;
     let mut mirror = call.mirror_config;
     for a in &call.rest {
         if !operands && a == "--" {
@@ -253,9 +380,24 @@ enum Loses {
     All,
 }
 
-/// The approval reason for a git command that would lose work, if `seg` is one. `dirs`: the folders it may run in
-/// (empty when unknown); `env_repo`: the command sets `GIT_DIR` or the like, so the folder doesn't tell the repository.
-pub(super) fn ask(seg: &[String], dirs: &[String], env_repo: bool) -> Option<String> {
+/// The approval reason for a git command that would lose work, if `seg` is one. `tee`: the next simple command when
+/// this one's output is piped into it (`git show HEAD:f | tee f`); `dirs`: the folders it may run in (empty when
+/// unknown); `env_repo`: the command sets `GIT_DIR` or the like, so the folder doesn't tell the repository;
+/// `command`: the whole command text (`GIT_CONFIG_PARAMETERS=` and the like aren't words of the simple command).
+pub(super) fn ask(
+    seg: &[String],
+    tee: Option<&[String]>,
+    dirs: &[String],
+    env_repo: bool,
+    command: &str,
+) -> Option<String> {
+    if seg
+        .first()
+        .is_some_and(|v| pyfs::basename(v) == "git-filter-repo")
+        && !rewrite_dry(&seg[1..])
+    {
+        return Some(rewrite_reason("git filter-repo"));
+    }
     let mut call = parse(seg)?;
     let dirs: Vec<String> = if env_repo {
         Vec::new()
@@ -273,29 +415,47 @@ pub(super) fn ask(seg: &[String], dirs: &[String], env_repo: bool) -> Option<Str
             expand_alias(&mut call, v.trim());
         }
     }
+    // `GIT_CONFIG_PARAMETERS="'gc.pruneExpire'='now'"`, `GIT_CONFIG_KEY_0=gc.pruneExpire GIT_CONFIG_VALUE_0=now`.
+    let env_prune = env_config_prunes(command);
     let rest = call.rest.as_slice();
     let first = rest.first().map(String::as_str);
     match call.sub.as_str() {
-        "stash" if first == Some("clear") => Some(
-            "git stash clear deletes every stash entry. Approve if you meant to; git stash drop <n> removes one."
-                .into(),
-        ),
+        "stash" if first == Some("clear") => Some(STASH_CLEAR.into()),
+        "update-ref"
+            if has(rest, &["--delete"], Some('d'))
+                && rest.iter().any(|a| a == "refs/stash" || a == "stash") =>
+        {
+            Some(STASH_CLEAR.into())
+        }
+        "reflog" if first == Some("drop") => Some(history_reason("git reflog drop")),
         "reflog"
             if first == Some("expire")
-                && rest.iter().any(|a| {
-                    ["--expire=", "--expire-unreachable="].iter().any(|p| {
-                        a.strip_prefix(p)
-                            .is_some_and(|v| matches!(v, "now" | "all" | "0"))
-                    })
-                }) =>
+                && long_values(&rest[1..], &["--expire", "--expire-unreachable"])
+                    .iter()
+                    .any(|v| prune_now(v)) =>
         {
             Some(history_reason("git reflog expire"))
         }
-        "gc" if rest
-            .iter()
-            .any(|a| matches!(a.as_str(), "--prune=now" | "--prune=all")) =>
+        "gc" if long_values(rest, &["--prune"]).iter().any(|v| prune_now(v))
+            || ((call.prune_config || env_prune) && !has(rest, &["--no-prune"], None)) =>
         {
             Some(history_reason("git gc --prune"))
+        }
+        "maintenance" if first == Some("run") && (call.prune_config || env_prune) => {
+            Some(history_reason("git maintenance run with gc.pruneExpire"))
+        }
+        "prune"
+            if !has(rest, &["--dry-run"], Some('n')) && {
+                let v = long_values(rest, &["--expire"]);
+                v.is_empty() || v.iter().any(|v| prune_now(v))
+            } =>
+        {
+            Some(history_reason("git prune"))
+        }
+        "repack" if repack_drops(rest) => Some(history_reason("git repack -a -d")),
+        "config" if config_sets_prune(rest) => Some(history_reason("git config gc.pruneExpire")),
+        "filter-branch" | "filter-repo" if !rewrite_dry(rest) => {
+            Some(rewrite_reason(&format!("git {}", call.sub)))
         }
         "reset" if has(rest, &["--hard"], None) => {
             discard(&call, &dirs, "git reset --hard", &[], Loses::All)
@@ -311,16 +471,238 @@ pub(super) fn ask(seg: &[String], dirs: &[String], env_repo: bool) -> Option<Str
             dirs.first()
                 .is_some_and(|d| std::path::Path::new(&format!("{d}/{p}")).exists())
         })
-        .and_then(|(paths, loses)| discard(&call, &dirs, "git checkout", &paths, loses)),
-        "restore" => restore_paths(rest)
-            .and_then(|(paths, loses)| discard(&call, &dirs, "git restore", &paths, loses)),
-        "clean" => clean(&call, &dirs),
+        .and_then(|(paths, loses)| {
+            discard_in(
+                &call,
+                &dirs,
+                "git checkout",
+                &paths,
+                loses,
+                conflict_side(rest),
+            )
+        }),
+        "restore" => restore_paths(rest).and_then(|(paths, loses)| {
+            discard_in(
+                &call,
+                &dirs,
+                "git restore",
+                &paths,
+                loses,
+                conflict_side(rest),
+            )
+        }),
+        "read-tree"
+            if has(rest, &["--reset"], None)
+                && rest.iter().take_while(|a| *a != "--").any(|a| a == "-u")
+                && last_flag(rest, &["--dry-run", "-n"], &["--no-dry-run"]) != Some(true) =>
+        {
+            discard(&call, &dirs, "git read-tree --reset -u", &[], Loses::All)
+        }
+        "checkout-index" if has(rest, &["--force"], Some('f')) => {
+            let all = has(rest, &["--all"], Some('a'));
+            let paths: Vec<String> = rest
+                .iter()
+                .filter(|a| !a.starts_with('-'))
+                .cloned()
+                .collect();
+            (all || !paths.is_empty()).then_some(())?;
+            let paths = if all { Vec::new() } else { paths };
+            discard(
+                &call,
+                &dirs,
+                "git checkout-index -f",
+                &paths,
+                Loses::Worktree,
+            )
+        }
+        "show" | "cat-file" => {
+            // A file that isn't there yet, or lies outside the repository, holds no edits to lose.
+            let targets: Vec<String> = overwritten(seg, tee)
+                .into_iter()
+                .filter(|t| {
+                    dirs.is_empty()
+                        || dirs.iter().any(|d| {
+                            let at = if t.starts_with('/') {
+                                t.clone()
+                            } else {
+                                format!("{}/{t}", d.trim_end_matches('/'))
+                            };
+                            at.starts_with(&format!("{}/", d.trim_end_matches('/')))
+                                && std::path::Path::new(&at).is_file()
+                        })
+                })
+                .collect();
+            (!targets.is_empty()).then_some(())?;
+            discard(
+                &call,
+                &dirs,
+                &format!("git {} into a file", call.sub),
+                &targets,
+                Loses::Worktree,
+            )
+        }
+        "worktree" if first == Some("remove") && has(&rest[1..], &["--force"], Some('f')) => {
+            let trees: Vec<String> = rest[1..]
+                .iter()
+                .filter(|a| !a.starts_with('-'))
+                .cloned()
+                .collect();
+            dirty_trees(&dirs, &trees, "git worktree remove --force")
+        }
+        "submodule" => {
+            let at = rest.iter().position(|a| a == "deinit")?;
+            let words = &rest[at + 1..];
+            let all = rest.iter().any(|a| a == "--all");
+            // `--force` before or after `deinit`; a later `--no-force` undoes it.
+            let force = last_flag(rest, &["--force", "-f"], &["--no-force"]) == Some(true)
+                || rest
+                    .iter()
+                    .filter(|a| !a.starts_with("--"))
+                    .any(|a| letters(a).contains('f'))
+                    && last_flag(rest, &["--force"], &["--no-force"]) != Some(false);
+            if !force {
+                return None;
+            }
+            let paths: Vec<String> = words
+                .iter()
+                .filter(|a| !a.starts_with('-'))
+                .cloned()
+                .collect();
+            if all || paths.is_empty() {
+                return Some(discard_reason(
+                    "git submodule deinit --force",
+                    "the guard couldn't check which",
+                ));
+            }
+            dirty_trees(&dirs, &paths, "git submodule deinit --force")
+        }
+        "clean" => clean(&call, &dirs, command),
         _ => None,
     }
 }
 
+const STASH_CLEAR: &str = "git stash clear deletes every stash entry. Approve if you meant to; git stash drop <n> removes one.";
+
+/// The last of a set of on and off flags: Some(true) when an `on` came last.
+fn last_flag(rest: &[String], on: &[&str], off: &[&str]) -> Option<bool> {
+    rest.iter()
+        .take_while(|a| *a != "--")
+        .filter_map(|a| {
+            let name = a.split('=').next().unwrap_or(a);
+            if on.contains(&name) {
+                Some(!matches!(
+                    a.split_once('=').map(|(_, v)| v.to_ascii_lowercase()),
+                    Some(ref v) if matches!(v.as_str(), "false" | "0" | "no" | "off")
+                ))
+            } else if off.contains(&name) {
+                Some(false)
+            } else {
+                None
+            }
+        })
+        .last()
+}
+
+/// `repack -a -d` drops unreachable objects in old packs (`-A` keeps them as loose objects, unless
+/// `--unpack-unreachable=now`).
+fn repack_drops(rest: &[String]) -> bool {
+    let d = has(rest, &["--delete"], Some('d')) || rest.iter().any(|a| a == "-d");
+    let big_a = rest
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| letters(a).contains('A'));
+    let small_a = has(rest, &["--all"], Some('a'));
+    let unpack_now = long_values(rest, &["--unpack-unreachable"])
+        .iter()
+        .any(|v| prune_now(v));
+    let keeps = has(rest, &["--keep-unreachable"], None)
+        || long_values(rest, &["--unpack-unreachable"])
+            .iter()
+            .any(|v| !prune_now(v));
+    d && ((small_a && !big_a && !keeps) || unpack_now)
+}
+
+/// `git config [scope] gc.pruneExpire now` (and the reflog expiries).
+fn config_sets_prune(rest: &[String]) -> bool {
+    let words: Vec<&String> = rest.iter().filter(|a| !a.starts_with('-')).collect();
+    let (key, value) = match words.as_slice() {
+        [s, k, v, ..] if *s == "set" => (k.as_str(), v.as_str()),
+        [k, v, ..] => (k.as_str(), v.as_str()),
+        _ => return false,
+    };
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "gc.pruneexpire" | "gc.reflogexpire" | "gc.reflogexpireunreachable"
+    ) && prune_now(value)
+}
+
+/// Whether the command's `GIT_CONFIG_*` variables set `gc.pruneExpire` (or a reflog expiry) to now.
+fn env_config_prunes(command: &str) -> bool {
+    if !command.contains("GIT_CONFIG_") {
+        return false;
+    }
+    let lower = command.to_ascii_lowercase();
+    ["gc.pruneexpire", "gc.reflogexpire"].iter().any(|k| {
+        lower.match_indices(k).any(|(at, _)| {
+            let after: String = lower[at + k.len()..].chars().take(24).collect();
+            ["now", "all"].iter().any(|v| after.contains(v))
+        })
+    })
+}
+
+/// Files a `git show|cat-file` overwrites with its output: a `>` redirect's target, or what the `tee` it is piped
+/// into writes (not `>>` appends).
+fn overwritten(seg: &[String], tee: Option<&[String]>) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, a) in seg.iter().enumerate() {
+        if matches!(a.as_str(), ">" | ">|") {
+            out.extend(seg.get(i + 1).cloned());
+        } else if let Some(t) = a
+            .strip_prefix('>')
+            .filter(|t| !t.is_empty() && !t.starts_with(['>', '&']))
+        {
+            out.push(t.trim_start_matches('|').to_string());
+        }
+    }
+    if let Some(t) = tee.filter(|t| t.first().is_some_and(|v| pyfs::basename(v) == "tee")) {
+        if !t[1..].iter().any(|a| a == "-a" || long_is(a, "--append")) {
+            let mut ops = false;
+            for (i, a) in t[1..].iter().enumerate() {
+                if i > 0 && matches!(t[i].as_str(), ">" | ">>" | ">|") {
+                    continue;
+                }
+                if !ops && a == "--" {
+                    ops = true;
+                } else if (ops || !a.starts_with('-')) && !a.starts_with('>') {
+                    out.push(a.clone());
+                }
+            }
+        }
+    }
+    out.retain(|f| f != "/dev/null" && !f.starts_with('&') && !f.is_empty());
+    out
+}
+
+/// A history rewrite that only reports: `--help`, `--version`, `--analyze`, `--dry-run`.
+fn rewrite_dry(rest: &[String]) -> bool {
+    rest.iter().take_while(|a| *a != "--").any(|a| {
+        ["--help", "--version", "--analyze", "--dry-run"]
+            .iter()
+            .any(|o| a == o)
+            || a == "-h"
+    })
+}
+
+fn rewrite_reason(what: &str) -> String {
+    format!(
+        "rewrites the history of the branches it is given ({what}). Approve if you meant to; work on a fresh clone or back up the refs first."
+    )
+}
+
 fn history_reason(what: &str) -> String {
-    format!("lost commits would become unrecoverable ({what} to now). Approve if you meant to.")
+    format!(
+        "lost commits would become unrecoverable ({what}, unreachable objects pruned now). Approve if you meant to."
+    )
 }
 
 /// Paths a checkout overwrites, and with what: after `--`, or `.`, `:/`, a glob or a file that `exists`, from the
@@ -414,25 +796,47 @@ fn git(dir: &str, global: &[String], args: &[&str]) -> Option<String> {
     if let Some(hit) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return hit;
     }
-    let out = spend().then(|| run_git(dir, global, &[], args)).flatten();
+    let out = spend().and_then(|left| run_git(dir, global, &[], args, left));
     CACHE.with(|c| c.borrow_mut().insert(key, out.clone()));
     out
 }
 
-/// Takes one call from the per-hook budget; false once it's spent.
-fn spend() -> bool {
+/// Takes one call from the per-hook budget: the time that call may run (`GIT_TIMEOUT`, or less when the budget's
+/// time runs out first), or None once it's spent.
+fn spend() -> Option<Duration> {
     SPENT.with(|s| {
         let mut s = s.borrow_mut();
         let start = *s.1.get_or_insert_with(Instant::now);
         s.0 += 1;
-        s.0 <= BUDGET.0 && start.elapsed() < BUDGET.1
+        let left = BUDGET.1.checked_sub(start.elapsed())?;
+        (s.0 <= BUDGET.0 && !left.is_zero()).then(|| left.min(GIT_TIMEOUT))
     })
 }
 
+/// A tool's absolute path from the absolute folders in `PATH` (a relative entry would run a file from the folder the
+/// hook runs in); None when it isn't installed.
+pub(super) fn absolute_tool(name: &str) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join(name))
+        .find(|p| {
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
 /// Runs git with the safety options; `extra` comes before the subcommand (filter overrides).
-fn run_git(dir: &str, global: &[String], extra: &[String], args: &[&str]) -> Option<String> {
-    let mut child = Command::new("git")
-        .current_dir(dir)
+fn run_git(
+    dir: &str,
+    global: &[String],
+    extra: &[String],
+    args: &[&str],
+    limit: Duration,
+) -> Option<String> {
+    let mut cmd = Command::new(absolute_tool("git")?);
+    cmd.current_dir(dir)
         .args([
             "-c",
             "core.fsmonitor=false",
@@ -444,29 +848,56 @@ fn run_git(dir: &str, global: &[String], extra: &[String], args: &[&str]) -> Opt
         .args(extra)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    let (ok, out, _) = run_limited(cmd, limit)?;
+    ok.then_some(out)
+}
+
+/// Runs a read-only helper the guard needs (`docker inspect`) under the same timeout and per-hook budget as the git
+/// calls: (exit status was success, stdout, stderr), or None when it can't start, runs too long or the budget is
+/// spent.
+pub(super) fn run_checked(
+    program: &str,
+    args: &[String],
+    env: &[(&str, &str)],
+) -> Option<(bool, String, String)> {
+    let limit = spend()?;
+    let mut cmd = Command::new(program);
+    cmd.args(args).envs(env.iter().copied());
+    run_limited(cmd, limit)
+}
+
+/// Spawns `cmd` in its own process group with no stdin, waits at most `limit`, and kills the whole group when it
+/// runs past it.
+fn run_limited(mut cmd: Command, limit: Duration) -> Option<(bool, String, String)> {
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .process_group(0)
         .spawn()
         .ok()?;
     let mut stdout = child.stdout.take()?;
+    let mut stderr = child.stderr.take()?;
     let (tx, rx) = mpsc::channel();
+    let tx2 = tx.clone();
     std::thread::spawn(move || {
         let mut s = String::new();
         let _ = stdout.read_to_string(&mut s);
-        let _ = tx.send(s);
+        let _ = tx.send((true, s));
+    });
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
+        let _ = tx2.send((false, s));
     });
     let start = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
-            Ok(None) if start.elapsed() < GIT_TIMEOUT => {
-                std::thread::sleep(Duration::from_millis(5))
-            }
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(5)),
             _ => {
-                // git and anything it started (a filter that ignored `cat`): the whole process group.
+                // The command and anything it started (a filter that ignored `cat`): the whole process group.
                 let _ = Command::new("/bin/kill")
                     .args(["-KILL", "--", &format!("-{}", child.id())])
                     .stderr(Stdio::null())
@@ -477,19 +908,26 @@ fn run_git(dir: &str, global: &[String], extra: &[String], args: &[&str]) -> Opt
             }
         }
     };
-    // Something git started may still hold the pipe: wait no longer than the time left.
-    let text = rx
-        .recv_timeout(GIT_TIMEOUT.saturating_sub(start.elapsed()))
-        .ok()?;
-    status.filter(|s| s.success()).map(|_| text)
+    // Something it started may still hold a pipe: wait no longer than the time left.
+    let (mut out, mut err) = (None, None);
+    for _ in 0..2 {
+        let (is_out, text) = rx
+            .recv_timeout(limit.saturating_sub(start.elapsed()))
+            .ok()?;
+        if is_out {
+            out = Some(text);
+        } else {
+            err = Some(text);
+        }
+    }
+    let status = status?;
+    Some((status.success(), out?, err?))
 }
 
 /// `-c` overrides that turn every filter driver not defined in the user's or system config into `cat`, so the
 /// status check runs no command the repository chose. None when the config can't be read.
 fn filter_overrides(dir: &str, global: &[String]) -> Option<Vec<String>> {
-    if !spend() {
-        return None;
-    }
+    let limit = spend()?;
     let out = run_git(
         dir,
         global,
@@ -501,6 +939,7 @@ fn filter_overrides(dir: &str, global: &[String]) -> Option<Vec<String>> {
             "--get-regexp",
             r"^filter\.",
         ],
+        limit,
     );
     // `git config --get-regexp` exits 1 when nothing matches: no filters.
     let out = out.unwrap_or_default();
@@ -541,7 +980,13 @@ fn filter_overrides(dir: &str, global: &[String]) -> Option<Vec<String>> {
 
 /// Tracked files whose changes `loses` would drop under `paths` (every path when empty), from `git status`; None
 /// when that can't be told.
-fn changed(dir: &str, global: &[String], paths: &[String], loses: Loses) -> Option<Vec<String>> {
+fn changed(
+    dir: &str,
+    global: &[String],
+    paths: &[String],
+    loses: Loses,
+    skip_unmerged: bool,
+) -> Option<Vec<String>> {
     let key = format!("status\0{dir}\0{}\0{}", global.join("\0"), paths.join("\0"));
     let out = match CACHE.with(|c| c.borrow().get(&key).cloned()) {
         Some(hit) => hit,
@@ -557,9 +1002,7 @@ fn changed(dir: &str, global: &[String], paths: &[String], loses: Loses) -> Opti
                     args.push("--");
                     args.extend(paths.iter().map(String::as_str));
                 }
-                spend()
-                    .then(|| run_git(dir, global, &extra, &args))
-                    .flatten()
+                spend().and_then(|limit| run_git(dir, global, &extra, &args, limit))
             });
             CACHE.with(|c| c.borrow_mut().insert(key, out.clone()));
             out
@@ -570,6 +1013,9 @@ fn changed(dir: &str, global: &[String], paths: &[String], loses: Loses) -> Opti
             .filter(|l| {
                 let b = l.as_bytes();
                 let (x, y) = (b.first().copied(), b.get(1).copied());
+                if skip_unmerged && unmerged(b) {
+                    return false;
+                }
                 match loses {
                     Loses::Worktree => y.is_some_and(|c| c != b' '),
                     Loses::All => x.is_some_and(|c| c != b' ') || y.is_some_and(|c| c != b' '),
@@ -577,6 +1023,14 @@ fn changed(dir: &str, global: &[String], paths: &[String], loses: Loses) -> Opti
             })
             .map(|l| l.get(3..).unwrap_or(l).to_string())
             .collect(),
+    )
+}
+
+/// A porcelain v1 line for an unmerged path: `UU`, `AA`, `DD`, `AU`, `UA`, `DU`, `UD`.
+fn unmerged(line: &[u8]) -> bool {
+    matches!(
+        line.get(..2),
+        Some(b"UU" | b"AA" | b"DD" | b"AU" | b"UA" | b"DU" | b"UD")
     )
 }
 
@@ -607,10 +1061,68 @@ fn discard(
     paths: &[String],
     loses: Loses,
 ) -> Option<String> {
-    let which = lost_in(dirs, |d| changed(d, &call.global, paths, loses))?;
-    Some(format!(
+    discard_in(call, dirs, what, paths, loses, false)
+}
+
+/// `discard`; with `resolving` (a side or merge taken: `--ours`, `--theirs`, `-m`), unmerged paths aren't lost: the
+/// command resolves a merge conflict there, and `git checkout -m` recreates it.
+fn discard_in(
+    call: &Call,
+    dirs: &[String],
+    what: &str,
+    paths: &[String],
+    loses: Loses,
+    resolving: bool,
+) -> Option<String> {
+    let which = lost_in(dirs, |d| changed(d, &call.global, paths, loses, resolving))?;
+    Some(discard_reason(what, &which))
+}
+
+/// A checkout or restore that takes one side of a merge conflict, or recreates it: `--ours`, `--theirs`, `-m`,
+/// `--merge`.
+fn conflict_side(rest: &[String]) -> bool {
+    has(rest, &["--ours", "--theirs", "--merge"], Some('m'))
+}
+
+fn discard_reason(what: &str, which: &str) -> String {
+    format!(
         "uncommitted changes would be lost ({what}: {which}). Approve if you meant to; otherwise run git stash push -u first."
-    ))
+    )
+}
+
+/// Worktrees or submodules (paths relative to the folder git runs in) removed with their changes: the reason when
+/// one has uncommitted or untracked files, or can't be checked.
+fn dirty_trees(dirs: &[String], trees: &[String], what: &str) -> Option<String> {
+    if trees.is_empty() {
+        return None;
+    }
+    let which = lost_in(dirs, |d| {
+        let mut files = Vec::new();
+        for t in trees {
+            let at = if t.starts_with('/') {
+                t.clone()
+            } else {
+                format!("{}/{t}", d.trim_end_matches('/'))
+            };
+            if !std::path::Path::new(&at).is_dir() {
+                continue; // git refuses a path that isn't a worktree; nothing to lose
+            }
+            let extra = filter_overrides(&at, &[])?;
+            let args = [
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=normal",
+                "--ignore-submodules=all",
+            ];
+            let out = spend().and_then(|limit| run_git(&at, &[], &extra, &args, limit))?;
+            files.extend(
+                out.lines()
+                    .map(|l| format!("{t}/{}", l.get(3..).unwrap_or(l))),
+            );
+        }
+        Some(files)
+    })?;
+    Some(discard_reason(what, &which))
 }
 
 /// The dry run of a clean, built from the options git documents for it: `-d -x -X -q -e PATTERN` and pathspecs,
@@ -645,7 +1157,13 @@ fn clean_run(rest: &[String]) -> CleanRun {
             if long_is(a, "--force") {
                 run.force = true;
             } else if long_is(a, "--dry-run") || long_is(a, "--interactive") {
-                run.dry = true;
+                // `--dry-run=false` (as some readers take it) doesn't make it a dry run.
+                run.dry = !a.split_once('=').is_some_and(|(_, v)| {
+                    matches!(
+                        v.to_ascii_lowercase().as_str(),
+                        "false" | "0" | "no" | "off"
+                    )
+                });
             } else if long_is(a, "--quiet") {
                 opts.push("-q".into());
             } else if long_is(a, "--exclude") {
@@ -702,13 +1220,15 @@ fn clean_run(rest: &[String]) -> CleanRun {
     run
 }
 
-fn clean(call: &Call, dirs: &[String]) -> Option<String> {
+fn clean(call: &Call, dirs: &[String], command: &str) -> Option<String> {
     let run = clean_run(&call.rest);
     if run.dry && run.args.is_some() {
         return None;
     }
-    // Without -f git refuses, unless the repository sets clean.requireForce to false.
-    if !run.force {
+    // Without -f git refuses, unless clean.requireForce is false: on the command line (`-c`, `GIT_CONFIG_*`), set by
+    // `git config` earlier in the command, or in the repository.
+    let set_here = call.clean_unforced || text_sets_unforced(command);
+    if !run.force && !set_here {
         let required = dirs.first().and_then(|d| {
             git(
                 d,
@@ -750,6 +1270,27 @@ fn clean(call: &Call, dirs: &[String]) -> Option<String> {
     ))
 }
 
+/// Whether the command text turns `clean.requireForce` off anywhere (`git config clean.requireForce false`,
+/// `GIT_CONFIG_KEY_0=clean.requireForce GIT_CONFIG_VALUE_0=false`): the first boolean after the key decides. Which
+/// setting runs last isn't followed (`false || true` keeps false), so any off counts.
+fn text_sets_unforced(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    lower
+        .match_indices("clean.requireforce")
+        .filter_map(|(at, k)| {
+            lower[at + k.len()..]
+                .split(|c: char| c.is_whitespace() || "='\";&|()".contains(c))
+                .filter(|w| !w.is_empty())
+                .take(6)
+                .find_map(|w| match w {
+                    "false" | "no" | "off" | "0" => Some(true),
+                    "true" | "yes" | "on" | "1" => Some(false),
+                    _ => None,
+                })
+        })
+        .any(|off| off)
+}
+
 fn list(paths: &[String]) -> String {
     let mut shown: Vec<&str> = paths.iter().take(SHOWN).map(String::as_str).collect();
     if paths.len() > SHOWN {
@@ -786,9 +1327,100 @@ mod tests {
     }
 
     #[test]
+    fn config_from_the_command_line() {
+        let call = |s: &str| parse(&w(s)).unwrap();
+        assert!(call("git -c remote.origin.push=+refs/heads/a:refs/heads/a push").force_config);
+        assert!(!call("git -c remote.origin.push=refs/heads/a:refs/heads/a push").force_config);
+        assert!(call("git --config-env=remote.origin.mirror=M push").mirror_config);
+        assert!(call("git --config-env remote.origin.mirror=M push").mirror_config);
+        assert!(call("git -c include.path=/x push").include_config);
+        assert!(call("git -c includeIf.onbranch:main.path=/x push").include_config);
+        assert!(call("git -c clean.requireForce=0 clean").clean_unforced);
+        assert!(
+            !call("git -c clean.requireForce=false -c clean.requireForce=true clean")
+                .clean_unforced
+        );
+        assert!(call("git -c gc.pruneExpire=now gc").prune_config);
+        assert!(!call("git -c gc.pruneExpire=2.weeks.ago gc").prune_config);
+        let words: Vec<String> = ["git", "-c", "ALIAS.WIPE=reset \"--hard\"", "WiPe"]
+            .map(String::from)
+            .to_vec();
+        let aliased = parse(&words).unwrap();
+        assert_eq!(
+            (aliased.sub.as_str(), aliased.rest.as_slice()),
+            ("reset", &["--hard".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn pushes_forced_through_config() {
+        let block = |s: &str| push_block(&w(s));
+        assert!(
+            block("git -c remote.origin.push=+refs/heads/a:refs/heads/a push origin").is_some()
+        );
+        assert!(
+            block("git -c remote.origin.push=+refs/heads/a:refs/heads/a push origin a").is_some()
+        );
+        assert!(
+            block("git -c remote.origin.push=+refs/heads/a:refs/heads/a push origin a:a").is_none()
+        );
+        assert!(
+            block("git -c remote.origin.push=+refs/heads/a:refs/heads/a push --delete origin a")
+                .is_none()
+        );
+        assert!(block("git -c include.path=/x push origin").is_some());
+        assert!(block("git -c user.name=x push origin main").is_none());
+    }
+
+    #[test]
+    fn history_and_overwrite_helpers() {
+        assert!(config_sets_prune(&w("gc.pruneExpire now")));
+        assert!(config_sets_prune(&w("--global gc.pruneExpire all")));
+        assert!(config_sets_prune(&w("set gc.reflogExpire now")));
+        assert!(!config_sets_prune(&w("gc.pruneExpire 2.weeks.ago")));
+        assert!(!config_sets_prune(&w("user.name now")));
+        assert!(repack_drops(&w("-a -d")));
+        assert!(repack_drops(&w("-ad")));
+        assert!(repack_drops(&w("-A -d --unpack-unreachable=now")));
+        assert!(!repack_drops(&w("-A -d")));
+        assert!(!repack_drops(&w("-a -d --keep-unreachable")));
+        assert!(!repack_drops(&w("-a")));
+        assert!(env_config_prunes(
+            "GIT_CONFIG_PARAMETERS=\"'gc.pruneExpire'='now'\" git gc"
+        ));
+        assert!(env_config_prunes(
+            "GIT_CONFIG_KEY_0=gc.pruneExpire GIT_CONFIG_VALUE_0=now git gc"
+        ));
+        assert!(!env_config_prunes("git config gc.pruneExpire now"));
+        assert!(text_sets_unforced(
+            "git config clean.requireForce false && git clean -d"
+        ));
+        assert!(text_sets_unforced(
+            "GIT_CONFIG_KEY_0=clean.requireForce GIT_CONFIG_VALUE_0=false git clean"
+        ));
+        assert!(!text_sets_unforced(
+            "GIT_CONFIG_KEY_0=clean.requireForce GIT_CONFIG_VALUE_0=true git clean"
+        ));
+        assert_eq!(overwritten(&w("git show HEAD:f > f"), None), ["f"]);
+        assert_eq!(overwritten(&w("git show HEAD:f >| f"), None), ["f"]);
+        assert!(overwritten(&w("git show HEAD:f >> f"), None).is_empty());
+        assert!(overwritten(&w("git show HEAD:f 2> /dev/null"), None).is_empty());
+        assert_eq!(
+            overwritten(&w("git show HEAD:f"), Some(&w("tee f g"))),
+            ["f", "g"]
+        );
+        assert!(overwritten(&w("git show HEAD:f"), Some(&w("tee -a f"))).is_empty());
+        assert!(rewrite_dry(&w("--force --dry-run")));
+        assert!(rewrite_dry(&w("--analyze")));
+        assert!(!rewrite_dry(&w("--force --path x")));
+    }
+
+    #[test]
     fn long_options_match_their_prefixes() {
         assert!(has(&w("--har"), &["--hard"], None));
-        assert!(!has(&w("--h"), &["--hard"], None));
+        // git takes any unique prefix; an ambiguous one makes it fail, which loses nothing.
+        assert!(has(&w("--h"), &["--hard"], None));
+        assert!(!has(&w("--"), &["--hard"], None));
         assert!(has(
             &w("--disc main"),
             &["--force", "--discard-changes"],
@@ -822,5 +1454,27 @@ mod tests {
             checkout_paths(&w("HEAD f.txt"), file),
             Some((_, Loses::All))
         ));
+    }
+
+    #[test]
+    fn merge_sides_and_unmerged_lines() {
+        for c in [
+            "--ours f",
+            "--theirs -- f",
+            "-m f",
+            "--merge f",
+            "--ours --staged f",
+        ] {
+            assert!(conflict_side(&w(c)), "{c}");
+        }
+        for c in ["f", "-- --ours", "-f f", "HEAD f"] {
+            assert!(!conflict_side(&w(c)), "{c}");
+        }
+        for l in ["UU f", "AA f", "DD f", "AU f", "UA f", "DU f", "UD f"] {
+            assert!(unmerged(l.as_bytes()), "{l}");
+        }
+        for l in [" M f", "M  f", "MM f", "A  f", "D  f", "R  a -> b"] {
+            assert!(!unmerged(l.as_bytes()), "{l}");
+        }
     }
 }

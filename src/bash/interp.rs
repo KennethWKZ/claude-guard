@@ -9,6 +9,14 @@
 //! | php | `-r`/`-R`/`-B`/`-E`, stdin, a file | `exec`, `shell_exec`, `system`, `passthru`, `popen`, `proc_open`, backticks |
 //! | lua | `-e`, stdin, a file | `os.execute`, `io.popen` |
 //! | osascript | `-e`, stdin, a file | `do shell script` |
+//! | julia | `-e`/`-E`, stdin, a file | backtick commands (`run(`cmd`)`) |
+//! | R, Rscript | `-e`, stdin, a file | `system`, `system2`, `shell` |
+//! | pwsh | `-Command` (and the words after it), `-File` | the code itself, `Remove-Item -Recurse` as `rm -rf` |
+//!
+//! Names are matched without case and without `.exe`, with a version after them (`python3.12`, `perl5.36`); ipython
+//! and tsx/ts-node count as python and node. A long option before the code option may take a value
+//! (`node --require x -e`). Python also: `asyncio.create_subprocess_*`, `os.posix_spawn`, `executable=`, and
+//! IPython's `!cmd` lines and `%%bash` cells; php `popen`/`proc_open` (first argument), names in any case.
 //!
 //! Indirect calls count too (`indirect_calls`: getattr, aliases, bracket access, send, call_user_func, variable
 //! functions), and environment lookups and file reads take what the command around the code gives them
@@ -41,6 +49,9 @@ pub(super) enum Lang {
     Php,
     Lua,
     Osa,
+    Julia,
+    R,
+    Pwsh,
 }
 
 /// Where an interpreter takes its code from.
@@ -52,24 +63,28 @@ pub(super) enum Source {
 }
 
 pub(super) fn lang_of(verb: &str) -> Option<Lang> {
-    let b = pyfs::basename(verb);
-    let python = b == "python"
-        || b == "pypy"
-        || b == "pypy3"
-        || (b.starts_with("python") && b[6..].chars().all(|c| c.is_ascii_digit() || c == '.'));
+    // macOS file systems ignore case (`NODE` runs node), and Windows builds end in `.exe` (`node.exe`).
+    let lower = pyfs::basename(verb).to_ascii_lowercase();
+    let b = lower.strip_suffix(".exe").unwrap_or(&lower);
+    // A name with a version after it: `python3.12`, `perl5.36`, `ruby3.3`, `php8.3`, `lua5.4`.
+    let versioned = |name: &str| {
+        b.strip_prefix(name)
+            .is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'))
+    };
     Some(match b {
-        "perl" | "perl5" => Lang::Perl,
-        "node" | "nodejs" | "bun" | "deno" => Lang::Node,
-        "ruby" | "jruby" => Lang::Ruby,
-        "php" => Lang::Php,
+        "node" | "nodejs" | "bun" | "deno" | "tsx" | "ts-node" | "ts-node-esm" => Lang::Node,
+        "jruby" => Lang::Ruby,
         "osascript" => Lang::Osa,
-        _ if b == "lua"
-            || b == "luajit"
-            || (b.starts_with("lua") && b[3..].chars().all(|c| c.is_ascii_digit() || c == '.')) =>
-        {
-            Lang::Lua
-        }
-        _ if python => Lang::Python,
+        "julia" => Lang::Julia,
+        "rscript" | "r" => Lang::R,
+        "pwsh" | "powershell" | "pwsh-preview" => Lang::Pwsh,
+        "pypy" | "pypy3" | "ipython" | "ipython3" => Lang::Python,
+        "luajit" => Lang::Lua,
+        _ if versioned("python") || versioned("pythonw") => Lang::Python,
+        _ if versioned("perl") => Lang::Perl,
+        _ if versioned("ruby") => Lang::Ruby,
+        _ if versioned("php") => Lang::Php,
+        _ if versioned("lua") => Lang::Lua,
         _ => return None,
     })
 }
@@ -78,7 +93,11 @@ pub(super) fn lang_of(verb: &str) -> Option<Lang> {
 pub(super) fn source(seg: &[String]) -> Option<(Lang, Source)> {
     let lang = lang_of(seg.first()?)?;
     let mut args: &[String] = &seg[1..];
-    let verb = pyfs::basename(&seg[0]);
+    let lower = pyfs::basename(&seg[0]).to_ascii_lowercase();
+    let verb = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if lang == Lang::Pwsh {
+        return Some((lang, pwsh_source(args)));
+    }
     if verb == "deno" {
         match args.first().map(String::as_str) {
             Some("eval") => {
@@ -92,16 +111,35 @@ pub(super) fn source(seg: &[String]) -> Option<(Lang, Source)> {
     if verb == "bun" && args.first().is_some_and(|a| a == "run") {
         args = &args[1..];
     }
-    // (letters whose code follows, long forms, letters that take a value)
-    let (code_letters, code_long, value_letters): (&str, &[&str], &str) = match lang {
-        // perl's -l, -0, -i and -x take only an attached value; -I may take the next argument.
-        Lang::Perl => ("eE", &[], "I"),
-        Lang::Python => ("c", &[], "WXQ"),
-        Lang::Node => ("ep", &["--eval", "--print"], "r"),
-        Lang::Ruby => ("e", &[], "IrECFTxW"),
-        Lang::Php => ("rRBE", &[], "cdzF"),
-        Lang::Lua => ("e", &[], "l"),
-        Lang::Osa => ("e", &[], "ls"),
+    // (letters whose code follows, long forms, letters that take a value, letters whose value is the rest of their
+    // cluster)
+    let (code_letters, code_long, value_letters, rest_letters): (&str, &[&str], &str, &str) =
+        match lang {
+            // perl's -i, -x, -M, -m, -C, -F, -d and -D take the rest of their cluster (`-MFile::Path`, `-i.bak`); -l and
+            // -0 only the digits after them (`-lne`, `-0777`); -I may take the next argument.
+            Lang::Perl => ("eE", &[], "I", "CdDFimMx"),
+            Lang::Python => ("c", &[], "WXQ", ""),
+            Lang::Node => ("ep", &["--eval", "--print"], "rC", ""),
+            Lang::Ruby => ("e", &[], "IrECFTxW", ""),
+            Lang::Php => ("rRBE", &[], "cdzF", ""),
+            Lang::Lua => ("e", &[], "l", ""),
+            Lang::Osa => ("e", &[], "ls", ""),
+            Lang::Julia => ("eE", &["--eval", "--print"], "LJCtp", "O"),
+            Lang::R => ("e", &[], "", ""),
+            Lang::Pwsh => ("", &[], "", ""),
+        };
+    // A code option later in the arguments: a long option before it may take the next word as its value
+    // (`node --require ts-node/register -e CODE`), which is then not a script name.
+    let code_at = |from: usize| {
+        args[from..].iter().position(|a| {
+            code_long.contains(&a.split_once('=').map_or(a.as_str(), |(o, _)| o))
+                || (a.starts_with('-')
+                    && !a.starts_with("--")
+                    && a[1..]
+                        .chars()
+                        .take_while(|c| !value_letters.contains(*c) && !rest_letters.contains(*c))
+                        .any(|c| code_letters.contains(c)))
+        })
     };
     let mut inline: Vec<String> = Vec::new();
     let mut k = 0;
@@ -129,13 +167,24 @@ pub(super) fn source(seg: &[String]) -> Option<(Lang, Source)> {
             return Some((lang, Source::None)); // a module, not code
         }
         if a.starts_with("--") {
-            k += 1;
+            let valued = !a.contains('=')
+                && args.get(k + 1).is_some_and(|n| !n.starts_with('-'))
+                && code_at(k + 1).is_some_and(|at| at > 0);
+            k += if valued { 2 } else { 1 };
             continue;
         }
         if a.starts_with('-') && a.len() > 1 {
             let letters: Vec<char> = a[1..].chars().collect();
             let mut took_next = false;
+            let mut digits_of: Option<char> = None;
             for (li, c) in letters.iter().enumerate() {
+                if digits_of.is_some() && c.is_ascii_hexdigit() && !code_letters.contains(*c) {
+                    continue;
+                }
+                digits_of = (lang == Lang::Perl && matches!(c, 'l' | '0')).then_some(*c);
+                if digits_of.is_some() {
+                    continue;
+                }
                 if code_letters.contains(*c) {
                     let attached: String = letters[li + 1..].iter().collect();
                     if attached.is_empty() {
@@ -146,6 +195,9 @@ pub(super) fn source(seg: &[String]) -> Option<(Lang, Source)> {
                     } else {
                         inline.push(attached);
                     }
+                    break;
+                }
+                if rest_letters.contains(*c) {
                     break;
                 }
                 if value_letters.contains(*c) {
@@ -172,6 +224,47 @@ pub(super) fn source(seg: &[String]) -> Option<(Lang, Source)> {
     ))
 }
 
+/// Where PowerShell takes its code: `-Command` (any prefix: `-c`, `-Co`) and every word after it, `-File FILE` (or
+/// a first plain word), stdin with `-Command -`. Parameter names ignore case.
+fn pwsh_source(args: &[String]) -> Source {
+    const VALUED: &[&str] = &[
+        "-executionpolicy",
+        "-workingdirectory",
+        "-windowstyle",
+        "-inputformat",
+        "-outputformat",
+        "-configurationname",
+        "-settingsfile",
+        "-custompipename",
+        "-encodedcommand",
+        "-encodedarguments",
+    ];
+    let mut k = 0;
+    while k < args.len() {
+        let a = args[k].to_ascii_lowercase();
+        let name = a.split_once(':').map_or(a.as_str(), |(n, _)| n);
+        if !name.starts_with('-') || name.len() < 2 {
+            return Source::File(args[k].clone());
+        }
+        if "-command".starts_with(name) {
+            return match args.get(k + 1..) {
+                Some([one]) if one == "-" => Source::Stdin,
+                Some(rest) if !rest.is_empty() => Source::Inline(rest.join(" ")),
+                _ => Source::None,
+            };
+        }
+        if "-file".starts_with(name) {
+            return args
+                .get(k + 1)
+                .map_or(Source::None, |f| Source::File(f.clone()));
+        }
+        // `-EncodedCommand` (`-e`, `-ec`) and the rest take a value; base64 code isn't read.
+        let valued = VALUED.iter().any(|v| v.starts_with(name)) || name == "-ep";
+        k += if valued { 2 } else { 1 };
+    }
+    Source::None
+}
+
 /// The commands an interpreter command runs, for its inline code, or for `input` when it reads its code from stdin
 /// and the input is known (a heredoc or `echo` feeding it); also a `cat` of each key or credential file the code
 /// names (`key_files::code_reads`).
@@ -186,6 +279,8 @@ pub(super) fn commands(seg: &[String], input: Option<&str>) -> Vec<String> {
     };
     let mut out = code_commands(lang, &code);
     out.extend(super::key_files::code_reads(&code));
+    out.extend(super::persist::code_commands(&code));
+    out.extend(super::deletes::code_deletes(lang, &code, true));
     out
 }
 
@@ -202,6 +297,10 @@ enum Kind {
     Code,
     /// `new Function(..., body)`: the last argument is the code.
     CodeLast,
+    /// Python `os.exec*`, `os.posix_spawn`: the program, then an argv whose first word only names the process.
+    Exec,
+    /// The first argument is a command line; the rest are options (php `popen(CMD, MODE)`).
+    First,
 }
 
 /// How deep eval of built code is followed.
@@ -209,7 +308,8 @@ const MAX_CODE_DEPTH: usize = 4;
 
 /// The commands in one piece of code.
 pub(super) fn code_commands(lang: Lang, code: &str) -> Vec<String> {
-    code_commands_at(lang, code, 0)
+    // The home, temp and current folders as the paths they are (`"rm -rf " + os.homedir()`).
+    code_commands_at(lang, &super::deletes::normalize(code, lang), 0)
 }
 
 fn code_commands_at(lang: Lang, code: &str, depth: usize) -> Vec<String> {
@@ -230,7 +330,11 @@ fn code_commands_at(lang: Lang, code: &str, depth: usize) -> Vec<String> {
                 Kind::Cmd,
             ),
             (r"\bcommands\.getoutput\b", Kind::Cmd),
-            (r"\bos\.exec\w+\b", Kind::ProgArgs),
+            (
+                r"\basyncio\.create_subprocess_(?:shell|exec)\b|\bget_ipython\(\s*\)\.(?:system|getoutput)\b",
+                Kind::Cmd,
+            ),
+            (r"\bos\.(?:exec\w+|posix_spawnp?)\b", Kind::Exec),
             (r"\bos\.spawn\w+\b", Kind::Spawn),
             (
                 r#"\b__import__\(\s*["'](?:os|subprocess)["']\s*\)\.(?:system|popen|run|call|check_call|check_output|Popen|getoutput)\b"#,
@@ -264,12 +368,11 @@ fn code_commands_at(lang: Lang, code: &str, depth: usize) -> Vec<String> {
                 Kind::Code,
             ),
         ],
+        // PHP function names ignore case (`SYSTEM(...)`).
         Lang::Php => vec![
-            (
-                r"\b(?:exec|shell_exec|system|passthru|popen|proc_open)\b",
-                Kind::Cmd,
-            ),
-            (r"\beval\b", Kind::Code),
+            (r"(?i)\b(?:exec|shell_exec|system|passthru)\b", Kind::Cmd),
+            (r"(?i)\b(?:popen|proc_open)\b", Kind::First),
+            (r"(?i)\beval\b", Kind::Code),
         ],
         Lang::Lua => vec![
             (r"\bos\.execute\b", Kind::Cmd),
@@ -277,6 +380,14 @@ fn code_commands_at(lang: Lang, code: &str, depth: usize) -> Vec<String> {
             (r"\b(?:load|loadstring)\b", Kind::Code),
         ],
         Lang::Osa => vec![(r"\bdo\s+shell\s+script\b", Kind::Cmd)],
+        // Julia runs backtick commands (`run(`cmd`)`), read below.
+        Lang::Julia => vec![],
+        Lang::R => vec![
+            (r"(?:^|[^.\w])(?:system|shell)\b", Kind::Cmd),
+            (r"(?:^|[^.\w])system2\b", Kind::ProgArgs),
+        ],
+        // PowerShell code is itself a command line (`super::deletes::pwsh_lines`).
+        Lang::Pwsh => return super::deletes::pwsh_lines(code),
     };
     // Python: modules imported under another name (`import subprocess as sp`).
     let alias_pats: Vec<String> = if lang == Lang::Python {
@@ -344,11 +455,18 @@ fn code_commands_at(lang: Lang, code: &str, depth: usize) -> Vec<String> {
                         .unwrap_or_default()
                     {
                         out.extend(code_commands_at(lang, &v.text(), depth + 1));
+                        out.extend(super::deletes::code_deletes(lang, &v.text(), false));
                     }
                 }
-                _ => out.extend(command_of(&args, kind, lang, &env)),
+                _ => {
+                    let lines = command_of(&args, call_kind(kind, lang, &args), lang, &env);
+                    out.extend(with_executable(lines, &args, lang));
+                }
             }
         }
+    }
+    if lang == Lang::Python {
+        out.extend(ipython_commands(code, &env));
     }
     // Backtick and %x / qx substitutions.
     // Calls reached indirectly: getattr, aliases, bracket access, send, call_user_func, variable functions.
@@ -363,6 +481,7 @@ fn code_commands_at(lang: Lang, code: &str, depth: usize) -> Vec<String> {
     };
     match lang {
         Lang::Perl | Lang::Ruby | Lang::Php => out.extend(backticks(&bare).into_iter().map(fill)),
+        Lang::Julia => out.extend(backticks(code)),
         _ => {}
     }
     if lang == Lang::Perl {
@@ -382,6 +501,77 @@ fn code_commands_at(lang: Lang, code: &str, depth: usize) -> Vec<String> {
     }
     out.retain(|c| !c.trim().is_empty());
     out.dedup();
+    out
+}
+
+/// How a call's arguments read once its options are known: node `spawn(CMD, {shell: true})` runs a command line.
+fn call_kind(kind: Kind, lang: Lang, args: &str) -> Kind {
+    static SHELL: LazyLock<Regex> = LazyLock::new(|| super::re(r"\bshell\s*:\s*(?:true|['\x22`])"));
+    if lang == Lang::Node && kind == Kind::ProgArgs && SHELL.is_match(args) {
+        Kind::First
+    } else {
+        kind
+    }
+}
+
+/// Python `subprocess.run([...], executable=PATH)`: PATH runs, with the list's first word only as the process name.
+fn with_executable(lines: Vec<String>, args: &str, lang: Lang) -> Vec<String> {
+    static EXE: LazyLock<Regex> =
+        LazyLock::new(|| super::re(r#"\bexecutable\s*=\s*["']([^"']+)["']"#));
+    if lang != Lang::Python || !args.trim_start().starts_with(['[', '(']) {
+        return lines;
+    }
+    let Some(exe) = EXE.captures(args).map(|c| c[1].to_string()) else {
+        return lines;
+    };
+    lines
+        .into_iter()
+        .map(|l| match l.split_once(' ') {
+            Some((_, rest)) => format!("{} {rest}", super::wrappers::shell_quote(&exe)),
+            None => super::wrappers::shell_quote(&exe),
+        })
+        .collect()
+}
+
+/// IPython's shell escapes in python code: `!CMD` and `!!CMD` lines (also after `%time`), `%sx CMD`, `%system CMD`,
+/// and a `%%bash`, `%%sh`, `%%script sh|bash|zsh` or `%%!` cell, whose following lines are a shell script. `{name}`
+/// and `$name` read as the code's variables.
+fn ipython_commands(code: &str, env: &Env) -> Vec<String> {
+    if !code.contains('!') && !code.contains('%') {
+        return Vec::new();
+    }
+    static DOLLAR: LazyLock<Regex> = LazyLock::new(|| super::re(r"\$([A-Za-z_]\w*)"));
+    static CELL: LazyLock<Regex> =
+        LazyLock::new(|| super::re(r"^%%(?:bash|sh|zsh|!|script\s+(?:\S*/)?(?:ba|z|da|k)?sh)\b"));
+    let fill = |t: &str| {
+        let t = DOLLAR.replace_all(t, "{$1}");
+        values::interpolate(&t, Lang::Python, env)
+    };
+    let mut out = Vec::new();
+    let lines: Vec<&str> = code.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        let mut l = line.trim_start();
+        if CELL.is_match(l) {
+            out.push(fill(&lines[i + 1..].join("\n")));
+            break;
+        }
+        while let Some(rest) = ["%%time", "%time", "%%timeit", "%timeit", "%prun"]
+            .iter()
+            .find_map(|m| l.strip_prefix(m).filter(|r| r.starts_with([' ', '\t'])))
+        {
+            l = rest.trim_start();
+        }
+        let cmd = l
+            .strip_prefix("!!")
+            .or_else(|| l.strip_prefix('!'))
+            .or_else(|| l.strip_prefix("%sx "))
+            .or_else(|| l.strip_prefix("%system "));
+        if let Some(c) = cmd {
+            if !c.trim().is_empty() {
+                out.push(fill(c));
+            }
+        }
+    }
     out
 }
 
@@ -585,7 +775,7 @@ fn not_a_call(code: &str, start: usize, end: usize, lang: Lang) -> bool {
 
 /// For each byte of `code`, whether it sits inside a string literal (a call name in text, not code). One pass per
 /// piece of code, so checking every match stays linear.
-fn string_mask(code: &str, lang: Lang) -> Vec<bool> {
+pub(super) fn string_mask(code: &str, lang: Lang) -> Vec<bool> {
     let mut mask = vec![false; code.len()];
     let mut q: Option<char> = None;
     let mut esc = false;
@@ -615,7 +805,7 @@ fn string_mask(code: &str, lang: Lang) -> Vec<bool> {
 
 /// The argument text of a call whose name ends at byte `at`: inside its parentheses, or (perl, ruby, lua,
 /// osascript, php) to the end of the statement when there are none. Reads only as far as the call goes.
-fn call_args(code: &str, at: usize, lang: Lang) -> Option<String> {
+pub(super) fn call_args(code: &str, at: usize, lang: Lang) -> Option<String> {
     let rest = code.get(at..)?;
     let s = rest.trim_start_matches([' ', '\t']);
     if s.starts_with('(') {
@@ -657,7 +847,7 @@ fn call_args(code: &str, at: usize, lang: Lang) -> Option<String> {
 
 /// The text between the `open` that starts `s` and its matching `close`, quote-aware; the rest of `s` if it never
 /// closes.
-fn balanced(s: &str, open: char, close: char, lang: Lang) -> String {
+pub(super) fn balanced(s: &str, open: char, close: char, lang: Lang) -> String {
     let mut depth = 0;
     let mut q: Option<char> = None;
     let mut esc = false;
@@ -748,10 +938,17 @@ fn command_of(args: &str, kind: Kind, lang: Lang, env: &Env) -> Vec<String> {
     static KEYWORD: LazyLock<Regex> = LazyLock::new(|| super::re(r"^\w+\s*[=:]\s*[^=]"));
     // Objects: the list under `cmd:` or `args:` (`Deno.run({cmd: [...]})`, `{args: [...]}`); other objects (an env
     // hash, options) and keyword arguments (`shell=True`, `cwd: x`) aren't part of the command.
+    static NAMED: LazyLock<Regex> = LazyLock::new(|| super::re(r"^\w+\s*:\s*[^:]"));
     let parts: Vec<String> = top_level_split(args)
         .iter()
         .filter_map(|p| {
             let t = p.trim();
+            // php named arguments (`shell_exec(command: 'ls')`).
+            let t = if lang == Lang::Php && NAMED.is_match(t) {
+                t.split_once(':').map_or(t, |(_, v)| v.trim())
+            } else {
+                t
+            };
             if t.starts_with('{') {
                 return KEY_LIST.captures(t).map(|c| c[1].to_string());
             }
@@ -760,6 +957,7 @@ fn command_of(args: &str, kind: Kind, lang: Lang, env: &Env) -> Vec<String> {
         .collect();
     let parts: Vec<String> = match kind {
         Kind::Spawn => parts.into_iter().skip(1).collect(),
+        Kind::First => parts.into_iter().take(1).collect(),
         _ => parts,
     };
     // Each argument's values; the command lines are their combinations (at most 8).
@@ -787,7 +985,7 @@ fn command_of(args: &str, kind: Kind, lang: Lang, env: &Env) -> Vec<String> {
         if combo.is_empty() {
             continue;
         }
-        if combo.len() == 1 && matches!(kind, Kind::Cmd) {
+        if combo.len() == 1 && matches!(kind, Kind::Cmd | Kind::First) {
             if let Val::Str(s) = &combo[0] {
                 out.push(s.clone()); // one string: a command line
                 continue;
@@ -800,8 +998,9 @@ fn command_of(args: &str, kind: Kind, lang: Lang, env: &Env) -> Vec<String> {
                 Val::Str(s) => argv.push(s),
             }
         }
-        // `os.execvp("sudo", ["sudo", "ls"])`: argv[0] repeats the program.
-        if argv.len() > 1 && argv[0] == argv[1] {
+        // `os.execvp("sudo", ["sudo", "ls"])`: argv[0] repeats the program; for os.exec* and posix_spawn it only
+        // names the process whatever it says (`os.execv("/bin/rm", ["ls", "-rf", "/"])` runs rm).
+        if argv.len() > 1 && (argv[0] == argv[1] || kind == Kind::Exec) {
             argv.remove(1);
         }
         if !argv.is_empty() {

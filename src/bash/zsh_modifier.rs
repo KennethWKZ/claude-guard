@@ -873,6 +873,24 @@ fn runs(s: &Scan, cwd: &Cwd, ctx: Shell) -> Vec<Run> {
         };
         out.extend(nested_commands(seg).into_iter().map(|t| run(t, shell)));
     }
+    // The shell that runs a pipeline from each segment on, and the filters before it, found in one pass from the
+    // end (a long pipeline is linear, not quadratic).
+    let readers: Vec<Option<Shell>> = segs.iter().map(|(s, _)| stdin_reader(s, ctx)).collect();
+    let mut first: Vec<Option<usize>> = vec![None; segs.len() + 1];
+    for j in (0..segs.len()).rev() {
+        first[j] = if readers[j].is_some() {
+            Some(j)
+        } else if segs[j].1 == "|" {
+            first[j + 1]
+        } else {
+            None
+        };
+    }
+    let shell_from = |from: usize| -> Option<(Shell, Vec<Vec<String>>)> {
+        let j = first.get(from).copied().flatten()?;
+        let chain = segs[from..j].iter().map(|(s, _)| s.clone()).collect();
+        Some((readers[j]?, chain))
+    };
     // `echo '...' | zsh`, `printf ... | sed ... | bash`.
     for (i, (seg, sep)) in segs.iter().enumerate() {
         if sep != "|" {
@@ -881,7 +899,7 @@ fn runs(s: &Scan, cwd: &Cwd, ctx: Shell) -> Vec<Run> {
         let Some(lines) = printed_lines(seg) else {
             continue;
         };
-        if let Pipe::Shell(shell, chain) = pipe_from(&segs, i + 1, Vec::new(), ctx) {
+        if let Some((shell, chain)) = shell_from(i + 1) {
             for t in super::filters::outputs(&chain, &lines.join("\n")) {
                 out.push(run(t, shell));
             }
@@ -908,7 +926,7 @@ fn runs(s: &Scan, cwd: &Cwd, ctx: Shell) -> Vec<Run> {
         if sep != "|" || pyfs::basename(&seg[0]) != "cat" {
             continue;
         }
-        if let Pipe::Shell(shell, chain) = pipe_from(&segs, i + 1, Vec::new(), ctx) {
+        if let Some((shell, chain)) = shell_from(i + 1) {
             for a in strip_redirs(&seg[1..])
                 .into_iter()
                 .filter(|a| !a.starts_with('-'))
