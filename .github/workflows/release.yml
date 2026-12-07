@@ -50,8 +50,56 @@ jobs:
             echo "published=false" >> "$GITHUB_OUTPUT"
           fi
 
-  macos-arm64:
+  # The test suite in three parallel jobs, so the release waits for the slowest third, not all of it. The three filters
+  # together select every test exactly once; the third takes everything the first two don't name.
+  test:
     needs: existing
+    if: needs.existing.outputs.published == 'false'
+    name: test (${{ matrix.part }})
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: corpus and session names
+            filter: binary(corpus) | binary(differential_session_name)
+          - part: husky and bash differentials
+            filter: binary(differential_husky) | binary(differential_bash)
+          - part: the rest
+            filter: not (binary(corpus) | binary(differential_session_name) | binary(differential_husky) | binary(differential_bash))
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+
+      # No build cache here either: the tests run on the tag's checkout and fresh dependencies.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - name: Test
+        # The DNS blocklist differential test is the slowest at its default 300 cases (about 6 minutes here); 100 is
+        # what ci.yml runs it with. Every other test keeps its full default count.
+        env:
+          CLAUDE_GUARD_DNSBL_CASES: "100"
+        run: cargo nextest run --release --locked --no-fail-fast -E "${{ matrix.filter }}"
+
+  macos-arm64:
+    needs: [existing, test]
     if: needs.existing.outputs.published == 'false'
     runs-on: macos-15
     timeout-minutes: 30
@@ -90,19 +138,8 @@ jobs:
           rustc --version
           cargo --version
 
-      # No build cache here: the attested binary is built only from this checkout and fresh dependencies.
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
-        with:
-          tool: cargo-nextest@0.9.152
-
-      - name: Test
-        # The DNS blocklist differential test is the slowest at its default 300 cases (about 6 minutes here); 100 is
-        # what ci.yml runs it with. Every other test keeps its full default count.
-        env:
-          CLAUDE_GUARD_DNSBL_CASES: "100"
-        run: cargo nextest run --release --locked --no-fail-fast
-
+      # No build cache here: the attested binary is built only from this checkout and fresh dependencies. The tests ran
+      # in the test jobs above, on the same tag.
       - name: Build
         run: |
           CLAUDE_GUARD_COMMIT="$(git rev-parse --short HEAD)" cargo build --release --locked
