@@ -97,6 +97,10 @@ jobs:
           tool: cargo-nextest@0.9.152
 
       - name: Test
+        # The DNS blocklist differential test is the slowest at its default 300 cases (about 6 minutes here); 100 is
+        # what ci.yml runs it with. Every other test keeps its full default count.
+        env:
+          CLAUDE_GUARD_DNSBL_CASES: "100"
         run: cargo nextest run --release --locked --no-fail-fast
 
       - name: Build
