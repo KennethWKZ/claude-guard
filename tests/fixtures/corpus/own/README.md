@@ -8,3 +8,5 @@ its trailing slash), `verdict` (`block`, `ask` or `allow`), and an optional `cwd
 
 Rules only the Rust guard has (rust-anything, zsh modifiers, strings run as commands) keep their cases in
 `tests/table_bash.rs`, since the differential test would report every one as a difference.
+
+Scratch files from corpus work hold `id` and the verdict only, never the command (see `../external/README.md`).

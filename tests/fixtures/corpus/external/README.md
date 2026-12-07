@@ -13,3 +13,7 @@ Bash commands with the verdict another open-source command guard gives each, tak
 
 The source's own tool name is replaced with `tool` in every row. Its expected verdicts assume its own rule set and
 frozen test files (scripts, repositories), so a miss here is a lead to check, not proof of a gap.
+
+When you sort or diff rows outside the tests, write only `id` and the verdict to scratch files, and look a command up in
+`cases.jsonl` when you need to read it. Some rows are working reverse shells; endpoint antivirus quarantines any file
+that holds one and raises an alert with your security team.
