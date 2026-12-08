@@ -5152,6 +5152,86 @@ fn local_test_database_loop_lists() {
 }
 
 #[test]
+fn local_test_database_names_from_parts() {
+    // `${P}_${d}_test`: P set once in the command or in a sourced project or temp file, d from a `for` list. Only
+    // plain identifiers ending `_test` pass; a `;`, a quote or an unset name still asks.
+    let dir = format!("{}/cg-db-parts-{}", tmpdir(), std::process::id());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        format!("{dir}/db-setup.sh"),
+        "P=app_triage\nexport DB_PORT=3307\n",
+    )
+    .unwrap();
+    std::fs::write(format!("{dir}/semi-setup.sh"), "P='app;x'\n").unwrap();
+    std::fs::write(format!("{dir}/twice-setup.sh"), "P=app_one\nP=app_two\n").unwrap();
+    let verdict = |cmd: &str| {
+        let input =
+            serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": dir})
+                .to_string();
+        let out = run(&["bash"], &input).stdout;
+        if out.contains("\"permissionDecision\": \"ask\"") {
+            "ask"
+        } else if out.contains("\"permissionDecision\": \"deny\"") {
+            "deny"
+        } else {
+            "allow"
+        }
+    };
+    let m = "mysql -h127.0.0.1 -P3307 -uroot";
+    for (cmd, want) in [
+        (
+            format!(
+                ". {dir}/db-setup.sh && for d in users app; do {m} -e \"DROP DATABASE IF EXISTS ${{P}}_${{d}}_test; CREATE DATABASE ${{P}}_${{d}}_test\"; done && {m} ${{P}}_users_test < /dev/null"
+            ),
+            "allow",
+        ),
+        (
+            format!("source {dir}/db-setup.sh; {m} -e \"DROP DATABASE ${{P}}_users_test\""),
+            "allow",
+        ),
+        (
+            format!("P=app_triage; {m} -e \"DROP DATABASE IF EXISTS ${{P}}_users_test\""),
+            "allow",
+        ),
+        (
+            format!("P=app_triage; {m} ${{P}}_users_test -e 'DROP TABLE t'"),
+            "allow",
+        ),
+        (
+            format!("P=app_triage; for d in a b; do {m} -e \"DROP DATABASE $P_$d\"; done"),
+            "ask",
+        ),
+        (
+            format!("{m} -e \"DROP DATABASE IF EXISTS ${{P}}_users_test\""),
+            "ask",
+        ),
+        (format!("{m} ${{P}}_users_test -e 'DROP TABLE t'"), "ask"),
+        (
+            format!(". {dir}/semi-setup.sh && {m} -e \"DROP DATABASE ${{P}}_users_test\""),
+            "ask",
+        ),
+        (
+            format!(". {dir}/twice-setup.sh && {m} -e \"DROP DATABASE ${{P}}_users_test\""),
+            "ask",
+        ),
+        (
+            format!(
+                ". {dir}/db-setup.sh && P=prod_main; {m} -e \"DROP DATABASE ${{P}}_users_test\""
+            ),
+            "ask",
+        ),
+        (format!("P=prod; {m} -e \"DROP DATABASE ${{P}}\""), "ask"),
+        (
+            format!("P=app; {m} -e \"DROP DATABASE ${{P}}-users_test\""),
+            "ask",
+        ),
+    ] {
+        assert_eq!(verdict(&cmd), want, "{cmd}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn env_block_reason_says_plain_rm_works() {
     for c in ["cat .env", "mv .env x", "xargs -a .env echo"] {
         let o = run(&["bash"], &bash_input(c));

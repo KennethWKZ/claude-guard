@@ -62,14 +62,18 @@ static MONGO: LazyLock<Regex> = LazyLock::new(|| {
 static FLUSH: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\bflush(?:all|db)\b"));
 /// Databases a statement switches to or drops, for the local test container check.
 static NAMES_DB: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)\b(?:use|connect|drop\s+(?:database|schema)(?:\s+if\s+exists)?)\s+[`'\x22]?([\w$-]+)")
+    re(
+        r"(?i)\b(?:use|connect|drop\s+(?:database|schema)(?:\s+if\s+exists)?)\s+[`'\x22]?((?:\$\{\w+\}|[\w$-])+)",
+    )
 });
 /// A `for NAME in WORD…; do` loop: group 1 the name, group 2 its word list.
 static FOR_LIST: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?:^|[;&|(\s])for\s+([A-Za-z_]\w*)\s+in\s+([^;\n]*?)\s*(?:;|\n)\s*do\b"));
 /// A table named with its database (`FROM app.users`, `TRUNCATE TABLE `app`.`t``): group 1 is the database.
 static QUALIFIED_DB: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)\b(?:from|into|join|update|table|truncate)\s+(?:table\s+)?`?([\w$]+)`?\.`?\w")
+    re(
+        r"(?i)\b(?:from|into|join|update|table|truncate)\s+(?:table\s+)?`?((?:\$\{\w+\}|[\w$])+)`?\.`?\w",
+    )
 });
 static TF_ENV: LazyLock<Regex> =
     LazyLock::new(|| re(r"\bTF_CLI_ARGS(?:_apply)?=(?:'([^']*)'|\x22([^\x22]*)\x22|(\S*))"));
@@ -207,7 +211,7 @@ fn segment_db(
     }
     let (texts, too_big) = client_texts(segs, k, whole, lang, read);
     if matches!(name, "mysql" | "mariadb") {
-        let names = Names::of(whole);
+        let names = Names::with_sourced(whole, segs, read);
         // Redirections (`< dump.sql`) are the shell's, not the client's options or database.
         let args = &super::strip_redirs(args);
         let (_, _, operands, db) = mysql_options(args);
@@ -459,8 +463,43 @@ pub(super) struct Names {
 }
 
 impl Names {
+    #[cfg(test)]
     pub(super) fn of(command: &str) -> Self {
-        let vars = env_vars(command).0;
+        Self::with_sourced(command, &[], &mut |_| Script::Skip)
+    }
+
+    /// `of`, plus the plain values a file the command sources (`. f`, `source f`) assigns, read through `read` (the
+    /// project or a temp folder). A name the command and a file, or two files, set differently is unknown.
+    pub(super) fn with_sourced(
+        command: &str,
+        segs: &[(Vec<String>, String)],
+        read: &mut dyn FnMut(&str) -> Script,
+    ) -> Self {
+        let mut vars = env_vars(command).0;
+        let mut unknown: Vec<String> = Vec::new();
+        for (seg, _) in segs {
+            if !matches!(seg.first().map(String::as_str), Some("." | "source")) {
+                continue;
+            }
+            let Some(file) = seg.get(1) else { continue };
+            let Script::Text(text, _) = read(file) else {
+                continue;
+            };
+            let (file_vars, assigned) = env_vars(&text);
+            for n in assigned {
+                if !file_vars.iter().any(|(v, _)| *v == n) {
+                    unknown.push(n);
+                }
+            }
+            for (n, v) in file_vars {
+                match vars.iter().find(|(m, _)| *m == n) {
+                    Some((_, old)) if *old != v => unknown.push(n),
+                    Some(_) => {}
+                    None => vars.push((n, v)),
+                }
+            }
+        }
+        vars.retain(|(n, _)| !unknown.contains(n));
         let loops = loop_lists(command);
         let both = |n: &str| vars.iter().any(|(v, _)| v == n) && loops.iter().any(|(l, _)| l == n);
         Names {
@@ -469,22 +508,47 @@ impl Names {
         }
     }
 
-    /// Every value a word may take: a `$NAME` or `${NAME}` the command sets replaced by its value, or by each word of
-    /// its loop list; an unknown one stays as written.
+    /// Every value a word may take: each `$NAME` or `${NAME}` in it (`${P}_${d}_test`) replaced by the value the
+    /// command sets, or by each word of its loop list. A word with a name the command doesn't set, or with more than
+    /// `MAX` values, stays as written.
     fn values(&self, word: &str) -> Vec<String> {
-        let name = word
-            .strip_prefix("${")
-            .and_then(|w| w.strip_suffix('}'))
-            .or_else(|| word.strip_prefix('$'));
-        if let Some(n) = name {
-            if let Some((_, v)) = self.vars.iter().find(|(v, _)| v == n) {
-                return vec![v.clone()];
+        const MAX: usize = 64;
+        let mut out = vec![String::new()];
+        let mut rest = word;
+        while let Some(at) = rest.find('$') {
+            let (lit, tail) = rest.split_at(at);
+            let tail = &tail[1..];
+            let (name, after) = match tail.strip_prefix('{') {
+                Some(t) => match t.find('}') {
+                    Some(e) => (&t[..e], &t[e + 1..]),
+                    None => return vec![word.to_string()],
+                },
+                None => {
+                    let e = tail
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(tail.len());
+                    (&tail[..e], &tail[e..])
+                }
+            };
+            let named = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            let choices: Vec<String> = match self.vars.iter().find(|(v, _)| v == name) {
+                Some((_, v)) if named => vec![v.clone()],
+                _ => match self.loops.iter().find(|(l, _)| l == name) {
+                    Some((_, l)) if named => l.clone(),
+                    _ => return vec![word.to_string()],
+                },
+            };
+            if out.len() * choices.len() > MAX {
+                return vec![word.to_string()];
             }
-            if let Some((_, l)) = self.loops.iter().find(|(l, _)| l == n) {
-                return l.clone();
-            }
+            out = out
+                .iter()
+                .flat_map(|o| choices.iter().map(move |c| format!("{o}{lit}{c}")))
+                .collect();
+            rest = after;
         }
-        vec![word.to_string()]
+        out.into_iter().map(|o| o + rest).collect()
     }
 
     /// The plain value the command gives `name` once, if any.
@@ -1103,8 +1167,11 @@ fn big_sql_names(path: &std::path::Path, names: &Names) -> Option<(bool, bool)> 
     Some((test_only, named))
 }
 
+/// A plain identifier (letters, digits, `_`) ending `_test`: no quote, `;`, space or `$` left in it.
 fn test_db(name: &str) -> bool {
-    name.len() > "_test".len() && name.ends_with("_test")
+    name.len() > "_test".len()
+        && name.ends_with("_test")
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Whether every database the text switches to, drops or names a table in is a test one (`_test`), with the
