@@ -585,8 +585,20 @@ fn container_inner(seg: &[String]) -> Option<Vec<String>> {
             };
             let rest = &args[k + 1..];
             let j = skip_opts(rest, short_val, long_val);
-            rest.get(j)?; // container, image or service
+            let target = rest.get(j)?; // container, image or service
             let mut inner = rest[j + 1..].to_vec();
+            // The shared local test MySQL container: its own client reaches the same server as
+            // 127.0.0.1:3307 from the Mac, so it is read that way (a host or port the command gives itself, later,
+            // still wins). Rust only.
+            if sub == "exec"
+                && verb != "docker-compose"
+                && target == "local-mysql"
+                && inner.first().is_some_and(|c| {
+                    matches!(pyfs::basename(c), "mysql" | "mariadb" | "mysqladmin")
+                })
+            {
+                inner.splice(1..1, ["-h127.0.0.1".to_string(), "-P3307".to_string()]);
+            }
             if sub == "run" {
                 if let Some((_, ep)) = opt_value(&rest[..j], '\0', "--entrypoint") {
                     inner.insert(0, ep);

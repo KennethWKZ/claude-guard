@@ -4043,6 +4043,128 @@ fn copies_keeping_links_and_find_follow_deletes() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
+/// Framework wipes and `docker exec local-mysql` drops on the shared local test MySQL (127.0.0.1:3307, `_test`
+/// databases) set by the command itself don't ask; anything else that wipes still does.
+#[test]
+fn local_test_db_wipes_skip_the_ask() {
+    let cases: &[(&str, bool)] = &[
+        // (command, asks)
+        (
+            "DB_PORT=3307 DB_DATABASE=app_test php artisan migrate:fresh",
+            false,
+        ),
+        (
+            "export DB_HOST=127.0.0.1 DB_PORT=3307 DB_DATABASE=app_test && php artisan migrate:fresh --seed",
+            false,
+        ),
+        (
+            "export DB_PORT=3307 DB_DS_PORT=3307 DB_DATABASE=app_test DB_DS_DATABASE=app_ds_test && php artisan db:wipe",
+            false,
+        ),
+        (
+            "APPDB_PORT=3307 APPDB_DATABASE=app_test php artisan migrate:fresh --database=appdb",
+            false,
+        ),
+        (
+            "DATABASE_URL=mysql://root@127.0.0.1:3307/app_test bin/rails db:drop",
+            false,
+        ),
+        (
+            "DATABASE_URL='mysql://root:pw@127.0.0.1:3307/app_test?ssl=false' prisma migrate reset --force",
+            false,
+        ),
+        (
+            "dbmate --url mysql://root@127.0.0.1:3307/app_test drop",
+            false,
+        ),
+        (
+            "docker exec -e MYSQL_PWD local-mysql mysql -uroot -e 'DROP DATABASE app_test'",
+            false,
+        ),
+        (
+            "docker exec -e MYSQL_PWD local-mysql mysql -uroot -e 'DROP DATABASE `a_test`; DROP DATABASE `b_test`'",
+            false,
+        ),
+        (
+            "docker exec local-mysql mysqladmin -uroot -f drop app_test",
+            false,
+        ),
+        ("php artisan migrate:fresh", true),
+        ("DB_PORT=3307 php artisan migrate:fresh", true),
+        (
+            "DB_PORT=3306 DB_DATABASE=app_test php artisan migrate:fresh",
+            true,
+        ),
+        (
+            "DB_HOST=db.example.invalid DB_PORT=3307 DB_DATABASE=app_test php artisan migrate:fresh",
+            true,
+        ),
+        (
+            "DB_HOST=localhost DB_PORT=3307 DB_DATABASE=app_test php artisan migrate:fresh",
+            true,
+        ),
+        (
+            "DB_PORT=3307 DB_DATABASE=app php artisan migrate:fresh",
+            true,
+        ),
+        (
+            "DB_PORT=3307 DB_DATABASE=app_test APPDB_DATABASE=app php artisan migrate:fresh",
+            true,
+        ),
+        (
+            "DB_PORT=3307 DB_DATABASE=app_test php artisan migrate:fresh --database=appdb",
+            true,
+        ),
+        (
+            "DB_PORT=3307 DB_DATABASE=$X php artisan migrate:fresh",
+            true,
+        ),
+        (
+            "DB_PORT=3307 DB_DATABASE=app_test DB_SOCKET=/tmp/mysql.sock php artisan migrate:fresh",
+            true,
+        ),
+        ("DB_PORT=3307 DB_DATABASE=app_test bin/rails db:drop", true),
+        (
+            "DATABASE_URL=mysql://root@127.0.0.1:3306/app_test bin/rails db:drop",
+            true,
+        ),
+        (
+            "DATABASE_URL=postgres://u@127.0.0.1:3307/app_test bin/rails db:drop",
+            true,
+        ),
+        (
+            "DATABASE_URL=mysql://root@127.0.0.1:3307/app bin/rails db:drop",
+            true,
+        ),
+        (
+            "docker exec -e MYSQL_PWD local-mysql mysql -uroot -e 'DROP DATABASE app'",
+            true,
+        ),
+        (
+            "docker exec other-mysql mysql -uroot -e 'DROP DATABASE app_test'",
+            true,
+        ),
+        (
+            "docker exec local-mysql mysql -h db.example.invalid -uroot -e 'DROP DATABASE app_test'",
+            true,
+        ),
+        ("dropdb app_test", true),
+    ];
+    let mut fails = Vec::new();
+    for (cmd, asks) in cases {
+        let o = run(&["bash"], &bash_input(cmd));
+        let got_ask = o.stdout.contains("\"ask\"");
+        let clean = o.stdout.trim().is_empty();
+        if (*asks && !got_ask) || (!*asks && !clean) {
+            fails.push(format!(
+                "cmd={cmd:?} want_ask={asks} got={}",
+                o.stdout.trim()
+            ));
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
 /// git discards and cleans ask only when `git status` (or `git clean --dry-run`) in the hook's cwd shows something to
 /// lose, and that check never runs code the repository configures (a clean filter, core.fsmonitor).
 #[test]

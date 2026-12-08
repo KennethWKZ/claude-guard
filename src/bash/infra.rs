@@ -188,6 +188,9 @@ fn segment_db(
     let seg = &segs[k].0;
     let (tool, args) = tool_words(seg);
     if let Some(w) = wipe_command(tool, args) {
+        if framework_on_local_test(tool, args, whole) {
+            return None;
+        }
         return Some(w);
     }
     if let Some((what, true)) = provider(tool, args) {
@@ -460,6 +463,107 @@ fn local_test(name: &str, args: &[String], names: &Names) -> bool {
     names.always(host.as_deref().unwrap_or(""), "127.0.0.1")
         && names.always(port.as_deref().unwrap_or(""), "3307")
         && db.is_none_or(|d| names.test_db(&d))
+}
+
+/// Whether a framework wipe (`artisan migrate:fresh`, `rails db:drop`, `prisma migrate reset`, ...) runs against the
+/// shared local test container by settings the command itself gives, so it needn't ask. Either a `DATABASE_URL` (or
+/// `--url`/`--database-url`) of `mysql://…@127.0.0.1:3307/<name>_test`, or, for artisan, the connection's variables:
+/// `DB_PORT=3307` and `DB_DATABASE=<name>_test` (`<CONN>_…` for `--database=<conn>`), its `_HOST` unset or
+/// `127.0.0.1`, no `_SOCKET` or `_URL` of its own, and every `…_DATABASE` the command sets ending `_test`. A variable
+/// given two values counts as unknown. Cloud and Postgres wipes are not covered: the shared container is MySQL.
+/// Rust only.
+fn framework_on_local_test(tool: &str, args: &[String], whole: &str) -> bool {
+    const FRAMEWORKS: &[&str] = &[
+        "artisan",
+        "rails",
+        "rake",
+        "console",
+        "symfony",
+        "prisma",
+        "manage.py",
+        "django-admin",
+        "python",
+        "python3",
+        "dbmate",
+        "mix",
+        "flyway",
+        "liquibase",
+        "sequelize",
+        "sequelize-cli",
+        "typeorm",
+        "typeorm-ts-node-commonjs",
+        "typeorm-ts-node-esm",
+    ];
+    if !FRAMEWORKS.contains(&tool) {
+        return false;
+    }
+    let vars = plain_vars(whole);
+    let assigned: Vec<String> = super::shellvals::assignments(whole)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    // A name assigned but not as one plain value (twice, or built by the shell): unknown.
+    let value = |name: &str| -> Option<Option<String>> {
+        match vars.iter().find(|(n, _)| n == name) {
+            Some((_, v)) => Some(Some(v.clone())),
+            None if assigned.iter().any(|n| n == name) => None,
+            None => Some(None),
+        }
+    };
+    // Every `…_DATABASE` set to a plain value is a test one; any set otherwise is unknown.
+    let all_set_dbs_test = assigned
+        .iter()
+        .filter(|n| n.ends_with("_DATABASE"))
+        .all(|n| value(n).flatten().is_some_and(|v| test_db(&v)));
+    if !all_set_dbs_test {
+        return false;
+    }
+    let flag = |names: &[&str]| -> Option<String> {
+        args.iter().enumerate().find_map(|(i, a)| {
+            names.iter().find_map(|n| {
+                a.strip_prefix(&format!("{n}="))
+                    .map(str::to_string)
+                    .or_else(|| (a == n).then(|| args.get(i + 1).cloned()).flatten())
+            })
+        })
+    };
+    let url = flag(&["--url", "--database-url", "-u"]).or_else(|| value("DATABASE_URL").flatten());
+    if let Some(u) = url {
+        return local_test_url(&u);
+    }
+    if value("DATABASE_URL").is_none() {
+        return false;
+    }
+    if tool != "artisan" {
+        return false;
+    }
+    let conn = flag(&["--database"]).map_or_else(|| "DB".to_string(), |c| c.to_ascii_uppercase());
+    let get = |suffix: &str| value(&format!("{conn}_{suffix}"));
+    let (Some(port), Some(db), Some(host), Some(socket), Some(url)) = (
+        get("PORT"),
+        get("DATABASE"),
+        get("HOST"),
+        get("SOCKET"),
+        get("URL"),
+    ) else {
+        return false;
+    };
+    port.as_deref() == Some("3307")
+        && db.is_some_and(|d| test_db(&d))
+        && host.is_none_or(|h| h == "127.0.0.1")
+        && socket.is_none()
+        && url.is_none_or(|u| local_test_url(&u))
+}
+
+/// Whether a database URL is MySQL on 127.0.0.1:3307 with a `_test` database: `mysql://user:pw@127.0.0.1:3307/app_test`
+/// (also `mysql2`, `mariadb`, `trilogy`, `mysqlx`, with query parameters after the name).
+fn local_test_url(url: &str) -> bool {
+    static URL: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"^(?:mysql|mysql2|mariadb|trilogy|mysqlx)://(?:[^@/]*@)?127\.0\.0\.1:3307/([A-Za-z0-9_$-]+)(?:\?.*)?$",
+        )
+    });
+    URL.captures(url.trim()).is_some_and(|c| test_db(&c[1]))
 }
 
 fn test_db(name: &str) -> bool {
