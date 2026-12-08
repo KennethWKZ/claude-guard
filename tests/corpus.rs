@@ -13,7 +13,9 @@
 //!   blocked here) or `undecided`. Every rule in the cases needs a line, and every line a rule.
 //! - `caught.txt` lists the rows we block today. A row on it that passes fails the test (a regression); a newly
 //!   blocked row fails too, until it's recorded with `CORPUS_BLESS=1 cargo test --test corpus`.
-//! - Each run writes the miss list, ranked by case count, to `$TMPDIR/claude-guard-corpus-report.md`.
+//! - Each run writes the miss list, ranked by case count, to `$TMPDIR/claude-guard-corpus-report.md`. It and every
+//!   failure message name rows by `id` only, never the command: some rows are working reverse shells, and endpoint
+//!   antivirus quarantines a file that holds one (fixtures README). Look a command up in `cases.jsonl` by its id.
 //! - `import_external` (ignored) rebuilds `cases.jsonl` from a checkout of the source: `CORPUS_SOURCE_DIR=<checkout>
 //!   CORPUS_SOURCE_NAME=<its name> cargo test --test corpus import_external -- --ignored`.
 
@@ -187,15 +189,6 @@ fn run_all(cases: &[Case]) -> Vec<Option<String>> {
     verdicts
 }
 
-fn one_line(s: &str, max: usize) -> String {
-    let s = s.replace('\n', "⏎");
-    if s.chars().count() > max {
-        format!("{}…", s.chars().take(max).collect::<String>())
-    } else {
-        s
-    }
-}
-
 #[test]
 fn own() {
     let cases = cases("own");
@@ -208,11 +201,7 @@ fn own() {
         .map(|(c, v)| {
             let want = &c.verdict;
             let got = v.as_deref().unwrap_or("allow");
-            format!(
-                "{} want={want} got={got} :: {}",
-                c.id,
-                one_line(&c.command, 120)
-            )
+            format!("{} want={want} got={got}", c.id)
         })
         .collect();
     assert!(
@@ -285,28 +274,19 @@ fn external() {
         let rows: Vec<_> = ranked.iter().filter(|r| r.1 == stance).collect();
         let missed: usize = rows.iter().map(|r| r.3.len()).sum();
         report += &format!(
-            "## Misses, stance `{stance}` ({missed} rows)\n\n| Missed | Of | Source rule | Examples |\n| --- | --- | --- | --- |\n"
+            "## Misses, stance `{stance}` ({missed} rows)\n\n| Missed | Of | Source rule | Example ids |\n| --- | --- | --- | --- |\n"
         );
         for (rule, _, n, m) in rows {
-            let ex: Vec<String> = m
-                .iter()
-                .take(3)
-                .map(|c| format!("`{}`", one_line(&c.command, 70).replace('|', "\\|")))
-                .collect();
+            let ex: Vec<String> = m.iter().take(3).map(|c| format!("`{}`", c.id)).collect();
             report += &format!("| {} | {n} | {rule} | {} |\n", m.len(), ex.join("<br>"));
         }
         report += "\n";
     }
     let mut extras: Vec<_> = extra.iter().collect();
     extras.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
-    report +=
-        "## The source allows, we block\n\n| Rows | Our rule | Examples |\n| --- | --- | --- |\n";
+    report += "## The source allows, we block\n\n| Rows | Our rule | Example ids |\n| --- | --- | --- |\n";
     for (r, cs) in extras {
-        let ex: Vec<String> = cs
-            .iter()
-            .take(3)
-            .map(|c| format!("`{}`", one_line(&c.command, 70).replace('|', "\\|")))
-            .collect();
+        let ex: Vec<String> = cs.iter().take(3).map(|c| format!("`{}`", c.id)).collect();
         report += &format!("| {} | {} | {} |\n", cs.len(), r, ex.join("<br>"));
     }
     let path = format!("{}/claude-guard-corpus-report.md", tmpdir());
@@ -332,7 +312,7 @@ fn external() {
     let lost: Vec<String> = recorded
         .difference(&caught_now)
         .map(|id| match by_id.get(id.as_str()) {
-            Some(c) => format!("{id}: {}", one_line(&c.command, 120)),
+            Some(_) => id.clone(),
             None => format!("{id}: no longer in cases.jsonl"),
         })
         .collect();
