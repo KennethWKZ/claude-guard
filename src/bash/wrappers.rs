@@ -715,6 +715,17 @@ fn container_inner(seg: &[String]) -> Option<Vec<String>> {
                 })
             {
                 inner.splice(1..1, ["-h127.0.0.1".to_string(), "-P3307".to_string()]);
+            } else if sub == "exec"
+                && verb != "docker-compose"
+                && target == "local-mysql"
+                && inner.len() >= 3
+                && matches!(pyfs::basename(&inner[0]), "sh" | "bash" | "dash" | "zsh")
+                && inner[1] == "-c"
+            {
+                // `sh -c '… mysql …'` in the same container: each client call in the string reaches it too.
+                if let Some(s) = local_mysql_string(&inner[2]) {
+                    inner[2] = s;
+                }
             }
             if sub == "run" {
                 if let Some((_, ep)) = opt_value(&rest[..j], '\0', "--entrypoint") {
@@ -1161,6 +1172,33 @@ fn db_shell_escapes(verb: &str, args: &[String]) -> Vec<String> {
 /// CMD`, `nice CMD`, `docker exec C CMD`): the command's own variables reach those words. Rust only.
 pub(super) fn expands_on_host(seg: &[String]) -> bool {
     container_inner(seg).is_some() || argv_wrapper_inner(seg).is_some()
+}
+
+/// A shell string run inside the local-mysql container with `-h127.0.0.1 -P3307` put after each `mysql`, `mariadb`
+/// or `mysqladmin` that starts a command, so it reads as the local test container (a host or port it gives later
+/// still wins). None when it doesn't lex. Rust only.
+fn local_mysql_string(text: &str) -> Option<String> {
+    let tokens = super::lex_lines(text).ok()?;
+    let mut out: Vec<String> = Vec::new();
+    let mut starts = true;
+    for t in &tokens {
+        let op = t == "\n" || super::OPERATORS.contains(&t.as_str());
+        out.push(if op { t.clone() } else { shell_quote(t) });
+        if op {
+            starts = !matches!(
+                t.as_str(),
+                "<" | ">" | ">>" | "<<" | "<<<" | ">&" | "<&" | "&>" | "&>>" | ">|" | "<>"
+            );
+            continue;
+        }
+        if starts && matches!(pyfs::basename(t), "mysql" | "mariadb" | "mysqladmin") {
+            out.push("-h127.0.0.1".into());
+            out.push("-P3307".into());
+        }
+        // An assignment in front (`MYSQL_PWD=x mysql …`) keeps the command position.
+        starts = starts && t.contains('=') && !t.starts_with('=') && !t.starts_with('-');
+    }
+    Some(out.join(" "))
 }
 
 /// Every command line a wrapper in this simple command runs.

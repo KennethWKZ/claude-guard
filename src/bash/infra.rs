@@ -212,8 +212,20 @@ fn segment_db(
     let (texts, too_big) = client_texts(segs, k, whole, lang, read);
     if matches!(name, "mysql" | "mariadb") {
         let names = Names::with_sourced(whole, segs, read);
-        // Redirections (`< dump.sql`) are the shell's, not the client's options or database.
-        let args = &super::strip_redirs(args);
+        // Redirections (`< dump.sql`, `2>&1`, `2>/dev/null`) are the shell's, not the client's options or database:
+        // the descriptor number the lexer leaves in front of the operator goes too.
+        let no_fd: Vec<String> = args
+            .iter()
+            .enumerate()
+            .filter(|(i, w)| {
+                !(w.chars().all(|c| c.is_ascii_digit())
+                    && args
+                        .get(i + 1)
+                        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| "<>&".contains(c))))
+            })
+            .map(|(_, w)| w.clone())
+            .collect();
+        let args = &super::strip_redirs(&no_fd);
         let (_, _, operands, db) = mysql_options(args);
         let no_default = db.is_none() && operands.is_empty();
         // A file too big to read whole is scanned for the databases it names (`big_sql_names`).
@@ -430,7 +442,7 @@ pub(super) fn env_vars(command: &str) -> (Vec<(String, String)>, Vec<String>) {
 }
 
 /// The word lists of the command's `for NAME in WORD…; do` loops, as plain text; a list with a word the shell
-/// expands (`$x`, `$(…)`, a glob, quotes inside) is left out, and so is a name looped over twice.
+/// expands (`$x`, `$(…)`, a glob, quotes inside) is left out, and so is a name looped over twice with different lists.
 pub(super) fn loop_lists(command: &str) -> Vec<(String, Vec<String>)> {
     let mut out: Vec<(String, Option<Vec<String>>)> = Vec::new();
     for c in FOR_LIST.captures_iter(command) {
@@ -447,7 +459,10 @@ pub(super) fn loop_lists(command: &str) -> Vec<(String, Vec<String>)> {
             })
             .collect();
         let words = words.filter(|w| !w.is_empty());
+        // A name looped over again counts only when both lists are the same words (`for d in a b` to create, then
+        // to drop).
         match out.iter_mut().find(|(n, _)| *n == c[1]) {
+            Some(slot) if slot.1.is_some() && slot.1 == words => {}
             Some(slot) => slot.1 = None,
             None => out.push((c[1].to_string(), words)),
         }

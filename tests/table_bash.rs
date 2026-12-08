@@ -5197,6 +5197,28 @@ fn local_test_database_loop_lists() {
                 .to_string(),
             "ask",
         ),
+        // A descriptor redirect (`2>&1`, `2>/dev/null`) isn't the client's database, wrapped or not.
+        (format!("{m} -e 'DROP DATABASE app_test' 2>&1"), "allow"),
+        (format!("timeout 30 {m} -e 'DROP DATABASE app_test' 2>/dev/null | tail -1"), "allow"),
+        ("docker exec local-mysql mysql -uroot -e 'DROP DATABASE app_test' 2>&1".to_string(), "allow"),
+        (format!("{m} -e 'DROP DATABASE prod' 2>&1"), "ask"),
+        // The same loop list twice (create, then drop) still counts; different lists don't.
+        (
+            "P=app; for d in a b; do docker exec local-mysql mysql -uroot -e \"CREATE DATABASE ${P}_${d}_test\"; done; for d in a b; do docker exec local-mysql mysql -uroot -e \"DROP DATABASE IF EXISTS ${P}_${d}_test\"; done".to_string(),
+            "allow",
+        ),
+        (
+            format!("for d in app_test b_test; do :; done; for d in app_test prod; do {m} -e \"DROP DATABASE $d\"; done"),
+            "ask",
+        ),
+        // `sh -c` inside the local-mysql container reaches it too; another host given in the string doesn't.
+        (
+            "docker exec local-mysql sh -c 'MYSQL_PWD=\"$MYSQL_ROOT_PASSWORD\" mysql -uroot -e \"DROP DATABASE app_test\"'".to_string(),
+            "allow",
+        ),
+        ("docker exec local-mysql sh -c 'mysql -uroot -e \"DROP DATABASE prod\"'".to_string(), "ask"),
+        ("docker exec local-mysql sh -c 'mysql -h db.prod -uroot -e \"DROP DATABASE app_test\"'".to_string(), "ask"),
+        ("docker exec other sh -c 'mysql -uroot -e \"DROP DATABASE app_test\"'".to_string(), "ask"),
         // A string a shell runs (`bash -c`) gets no outer values, even double-quoted.
         (
             "for d in app_test; do bash -c \"mysql -h127.0.0.1 -P3307 -e 'DROP DATABASE $d'\"; done".to_string(),
