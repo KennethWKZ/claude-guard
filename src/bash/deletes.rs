@@ -210,7 +210,8 @@ pub(super) fn code_deletes(lang: Lang, code: &str, inline: bool) -> Vec<String> 
 /// Moves in code as `mv -- SRC DST` lines, so the shell rules see what the code moves into temp before a delete there
 /// (`moved_in`): Python `shutil.move(src, dst)`, `os.rename`, `os.replace`, `move` imported from shutil, and
 /// `Path(src).rename(dst)` / `.replace(dst)` (also on a name assigned from `Path(...)`); node `fs.renameSync(src, dst)`,
-/// `fs.rename`, `fs.promises.rename`. A source the guard can't work out becomes `$unknown`, which counts as outside
+/// `fs.rename`, `fs.promises.rename`, fs-extra `move`/`moveSync`; ruby `FileUtils.mv`/`move`, `File.rename`; perl
+/// `rename` and File::Copy `move`/`mv`. A source the guard can't work out becomes `$unknown`, which counts as outside
 /// temp; a move to an unknown destination is left out. Rust only.
 fn code_moves(lang: Lang, code: &str) -> Vec<String> {
     static PY_CALL: LazyLock<Regex> =
@@ -225,9 +226,19 @@ fn code_moves(lang: Lang, code: &str) -> Vec<String> {
     static AFTER_CALL: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*\.\s*(?:rename|replace)\b"));
     static NODE_CALL: LazyLock<Regex> =
         LazyLock::new(|| re(r"(?:^|[^\w$])(?:renameSync|rename)\b"));
+    static RUBY_CALL: LazyLock<Regex> = LazyLock::new(|| {
+        re(r"(?:^|[^\w])(?:FileUtils\s*(?:\.|::)\s*(?:mv|move)|File\s*(?:\.|::)\s*rename)\b")
+    });
+    static PERL_COPY: LazyLock<Regex> =
+        LazyLock::new(|| re(r"(?:^|[^\w$@%&>:])(?:File::Copy::)?(?:move|mv)\b"));
+    static PERL_RENAME: LazyLock<Regex> =
+        LazyLock::new(|| re(r"(?:^|[^\w$@%&>:])(?:CORE::)?rename\b"));
+    static NODE_EXTRA: LazyLock<Regex> = LazyLock::new(|| re(r"(?:^|[^\w$])(?:moveSync|move)\b"));
     let words: &[&str] = match lang {
         Lang::Python => &["move", "rename", "replace"],
-        Lang::Node => &["rename"],
+        Lang::Node => &["rename", "move"],
+        Lang::Ruby => &["mv", "move", "rename"],
+        Lang::Perl => &["move", "mv", "rename"],
         _ => return Vec::new(),
     };
     if !words.iter().any(|w| code.contains(w)) {
@@ -361,10 +372,28 @@ fn code_moves(lang: Lang, code: &str) -> Vec<String> {
                 }
             }
         }
-        Lang::Node => {
-            for m in NODE_CALL.find_iter(&code).filter(|m| in_code(m)) {
-                if let Some((src, dst)) = two_args(m.end()) {
-                    moves.push((Some(src), dst));
+        Lang::Node | Lang::Ruby | Lang::Perl => {
+            let mut calls: Vec<&Regex> = Vec::new();
+            match lang {
+                Lang::Node => {
+                    calls.push(&NODE_CALL);
+                    if code.contains("fs-extra") {
+                        calls.push(&NODE_EXTRA);
+                    }
+                }
+                Lang::Ruby => calls.push(&RUBY_CALL),
+                // File::Copy may be loaded on the command line (`perl -MFile::Copy`), out of the code's sight; a
+                // two-argument `move` is taken as its move either way.
+                _ => {
+                    calls.push(&PERL_RENAME);
+                    calls.push(&PERL_COPY);
+                }
+            }
+            for pat in calls {
+                for m in pat.find_iter(&code).filter(|m| in_code(m)) {
+                    if let Some((src, dst)) = two_args(m.end()) {
+                        moves.push((Some(src), dst));
+                    }
                 }
             }
         }

@@ -3669,8 +3669,8 @@ fn deletes_of_what_was_moved_into_temp() {
 }
 
 /// Moves in Python code (`shutil.move`, `os.rename`, `os.replace`, pathlib `rename`/`replace`), node `fs.rename*`
-/// and script files on disk count for deletes
-/// anywhere in the same command: in the shell line, in the code, or in another script it runs.
+/// and fs-extra `move*`, ruby `FileUtils.mv` and `File.rename`, perl `rename` and File::Copy `move`, and script files on
+/// disk count for deletes anywhere in the same command: in the shell line, in the code, or in another script it runs.
 #[test]
 fn deletes_of_what_code_or_scripts_moved_into_temp() {
     let dir = format!("{}/claude-guard-moved-in-{}", tmpdir(), std::process::id());
@@ -3782,6 +3782,69 @@ fn deletes_of_what_code_or_scripts_moved_into_temp() {
         ),
         (
             "node -e \"require('fs').renameSync('/srv/work/a', '/srv/work/b')\"",
+            false,
+        ),
+        // node fs-extra.
+        (
+            "node -e \"require('fs-extra').moveSync('/srv/work/a', '/tmp/r')\" && rm -rf /tmp/r",
+            true,
+        ),
+        (
+            "node -e \"const fse = require('fs-extra'); fse.move('/srv/work/a', '/tmp/r').then(() => fse.remove('/tmp/r'))\"",
+            true,
+        ),
+        (
+            "node -e \"require('fs-extra').moveSync('/tmp/a', '/tmp/r')\" && rm -rf /tmp/r",
+            false,
+        ),
+        (
+            "node -e \"const move = (a, b) => a; move('/srv/work/a', '/tmp/r')\" && rm -rf /tmp/r",
+            false,
+        ),
+        // ruby FileUtils and File.rename.
+        (
+            "ruby -e \"require 'fileutils'; FileUtils.mv('/srv/work/a', '/tmp/r')\" && rm -rf /tmp/r",
+            true,
+        ),
+        (
+            "ruby -e \"require 'fileutils'; FileUtils.move '/srv/work/a', '/tmp/r'\" && rm -rf /tmp/r/src",
+            true,
+        ),
+        (
+            "ruby -e \"File.rename(File.join(Dir.home, 'src'), '/tmp/r')\" && rm -rf /tmp/r",
+            true,
+        ),
+        (
+            "ruby -e \"require 'fileutils'; FileUtils.mv('/srv/work/a', '/tmp/r'); FileUtils.rm_rf('/tmp/r')\"",
+            true,
+        ),
+        (
+            "ruby -e \"require 'fileutils'; FileUtils.mv('/tmp/a', '/tmp/r')\" && rm -rf /tmp/r",
+            false,
+        ),
+        // perl File::Copy and rename.
+        (
+            "perl -MFile::Copy -e 'move(\"/srv/work/a\", \"/tmp/r\")' && rm -rf /tmp/r",
+            true,
+        ),
+        (
+            "perl -e 'use File::Copy; File::Copy::mv(\"/srv/work/a\", \"/tmp/r\")' && rm -rf /tmp/r",
+            true,
+        ),
+        (
+            "perl -e 'rename(\"/srv/work/a\", \"/tmp/r\")' && rm -rf /tmp/r",
+            true,
+        ),
+        (
+            "perl -e 'rename \"$ENV{HOME}/src\", \"/tmp/r\"' && rm -rf /tmp/r",
+            true,
+        ),
+        (
+            "perl -e 'use File::Copy; use File::Path qw(remove_tree); move(\"/srv/work/a\", \"/tmp/r\"); remove_tree(\"/tmp/r\")'",
+            true,
+        ),
+        (
+            "perl -e 'rename(\"/tmp/a\", \"/tmp/r\")' && rm -rf /tmp/r",
             false,
         ),
     ];
