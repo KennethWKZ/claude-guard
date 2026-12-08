@@ -3867,6 +3867,111 @@ fn deletes_of_what_code_or_scripts_moved_into_temp() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
+/// Archives unpacked into temp (tar, unzip, ditto, 7z, cpio, pax, Python's unpack_archive and tarfile), symlinks made
+/// by code, moves in the other interpreters and moves run by find -exec and xargs: a delete that goes through a link
+/// to outside temp, or through anything an unread archive unpacked, is blocked.
+#[test]
+fn deletes_through_what_is_unpacked_or_linked_into_temp() {
+    let dir = format!("{}/claude-guard-unpacked-{}", tmpdir(), std::process::id());
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(format!("{dir}/src/pkg")).unwrap();
+    std::fs::create_dir_all(format!("{dir}/plain/pkg")).unwrap();
+    std::os::unix::fs::symlink("/srv/outside", format!("{dir}/src/pkg/home")).unwrap();
+    std::os::unix::fs::symlink("../pkg", format!("{dir}/src/pkg/self")).unwrap();
+    std::fs::write(format!("{dir}/src/pkg/file"), "x").unwrap();
+    std::fs::write(format!("{dir}/plain/pkg/f"), "x").unwrap();
+    let sh = |c: &str| {
+        std::process::Command::new("/bin/sh")
+            .args(["-c", c])
+            .current_dir(&dir)
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    assert!(sh(
+        "tar -cf links.tar -C src pkg && tar -czf links.tgz -C src pkg && tar -cf plain.tar -C plain pkg"
+    ));
+    let zip = sh("cd src && zip -qry ../links.zip pkg");
+    let mut cases: Vec<(String, bool)> = [
+        ("tar -xf links.tar -C /tmp/x && rm -rf /tmp/x/pkg/home/data", true),
+        ("tar xf links.tar -C /tmp/x && rm -rf /tmp/x/pkg/home/", true),
+        ("tar -xzf links.tgz -C /tmp/x && rm -rf /tmp/x/pkg/home/data", true),
+        ("tar -xf links.tar -C /tmp/x --strip-components=1 && rm -rf /tmp/x/home/data", true),
+        ("pax -r -f links.tar && rm -rf ./pkg/home/x", true),
+        ("tar -xf links.tar -C /tmp/x && rm -rf /tmp/x/pkg", false),
+        ("tar -xf links.tar -C /tmp/x && rm -rf /tmp/x/pkg/file", false),
+        ("tar -xf links.tar -C /tmp/x && rm -rf /tmp/x/pkg/self/file", false),
+        ("tar -xf plain.tar -C /tmp/x && rm -rf /tmp/x/pkg/f", false),
+        // Archives the guard can't read: anything below what they unpack.
+        ("curl -s https://example.invalid/a.tgz | tar -xz -C /tmp/x && rm -rf /tmp/x/pkg/src", true),
+        ("curl -s https://example.invalid/a.tgz | tar -xz -C /tmp/x && rm -rf /tmp/x", false),
+        ("tar -xf missing.tar -C /tmp/x && rm -rf /tmp/x/a/b", true),
+        ("tar -xf missing.tar -C /tmp/x && rm -rf /tmp/x/a", false),
+        ("cd /tmp/x && cpio -id < a.cpio && rm -rf /tmp/x/a/b", true),
+        ("python3 -c \"import tarfile; tarfile.open('a.tgz').extractall('/tmp/x')\" && rm -rf /tmp/x/a/b", true),
+        // Symlinks made by code.
+        ("python3 -c \"import os; os.symlink('/srv/outside', '/tmp/l')\" && rm -rf /tmp/l/data", true),
+        ("python3 -c \"from pathlib import Path; Path('/tmp/l').symlink_to('/srv/outside')\" && rm -rf /tmp/l/data", true),
+        ("node -e \"require('fs').symlinkSync('/srv/outside', '/tmp/l')\" && rm -rf /tmp/l/data", true),
+        ("ruby -e \"require 'fileutils'; FileUtils.ln_s('/srv/outside', '/tmp/l')\" && rm -rf /tmp/l/data", true),
+        ("perl -e 'symlink(\"/srv/outside\", \"/tmp/l\")' && rm -rf /tmp/l/data", true),
+        ("php -r 'symlink(\"/srv/outside\", \"/tmp/l\");' && rm -rf /tmp/l/data", true),
+        ("python3 -c \"import os; os.symlink('/srv/outside', '/tmp/l')\" && rm -rf /tmp/l", false),
+        // Moves in the other interpreters.
+        ("php -r 'rename(\"/srv/work/a\", \"/tmp/r\");' && rm -rf /tmp/r", true),
+        ("lua -e 'os.rename(\"/srv/work/a\", \"/tmp/r\")' && rm -rf /tmp/r", true),
+        ("Rscript -e 'file.rename(\"/srv/work/a\", \"/tmp/r\")' && rm -rf /tmp/r", true),
+        ("julia -e 'mv(\"/srv/work/a\", \"/tmp/r\")' && rm -rf /tmp/r", true),
+        ("pwsh -c 'Move-Item -Path /srv/work/a -Destination /tmp/r' && rm -rf /tmp/r", true),
+        ("pwsh -c 'Move-Item /srv/work/a /tmp/r' && rm -rf /tmp/r", true),
+        ("python3 -c \"import os; os.renames('/srv/work/a', '/tmp/r')\" && rm -rf /tmp/r", true),
+        // Moves wrappers run, from sources the guard can't see.
+        (r"find /srv/work -name a -exec mv {} /tmp/r \; && rm -rf /tmp/r", true),
+        ("find /srv/work -name a -print0 | xargs -0 mv -t /tmp/r && rm -rf /tmp/r", true),
+        ("ls | xargs -I{} mv {} /tmp/r && rm -rf /tmp/r", true),
+        (r"find /tmp/a -name x -exec mv {} /tmp/r \; ; rm -rf /tmp/other", false),
+    ]
+    .iter()
+    .map(|(c, b)| (c.to_string(), *b))
+    .collect();
+    if zip {
+        cases.extend([
+            (
+                "unzip -q links.zip -d /tmp/x && rm -rf /tmp/x/pkg/home/data".to_string(),
+                true,
+            ),
+            (
+                "unzip -q links.zip -d /tmp/x && rm -rf /tmp/x/pkg".to_string(),
+                false,
+            ),
+            (
+                "ditto -x -k links.zip /tmp/x && rm -rf /tmp/x/pkg/home/data".to_string(),
+                true,
+            ),
+            (
+                "7z x links.zip -o/tmp/x && rm -rf /tmp/x/pkg/home/data".to_string(),
+                true,
+            ),
+        ]);
+    }
+    let mut fails = Vec::new();
+    for (cmd, blocked) in &cases {
+        let input =
+            serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": dir})
+                .to_string();
+        let o = run(&["bash"], &input);
+        let got = o.stdout.contains("\"deny\"")
+            && o.stdout.contains("moves or links it in from outside temp");
+        if got != *blocked || (!blocked && !o.stdout.trim().is_empty()) {
+            fails.push(format!(
+                "cmd={cmd:?} want_block={blocked} got={}",
+                o.stdout.trim()
+            ));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
 /// git discards and cleans ask only when `git status` (or `git clean --dry-run`) in the hook's cwd shows something to
 /// lose, and that check never runs code the repository configures (a clean filter, core.fsmonitor).
 #[test]

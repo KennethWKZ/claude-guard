@@ -1807,12 +1807,22 @@ fn delete_target_unsafe(arg: &str, cwd: &Cwd, cds: &[String]) -> Result<bool, Cr
     Ok(bases.is_empty() && !rebuildable)
 }
 
-/// A path this command fills from outside temp (`moved_in`): the real path, and whether it is a symlink to the
-/// outside rather than moved content.
+/// What a command put at a temp path from outside temp (`moved_in`).
+#[derive(Clone, Copy, PartialEq)]
+enum MovedKind {
+    /// Content moved in: deleting it, anything under it or a folder holding it deletes the original.
+    Moved,
+    /// A symlink to the outside: only a delete that goes through it reaches the target.
+    Link,
+    /// A folder an archive the guard couldn't read was unpacked into: any entry may be such a link.
+    LinksBelow,
+}
+
+/// A temp path this command fills from outside temp: the real path and what is there.
 #[derive(Clone, PartialEq)]
 struct MovedIn {
     path: String,
-    link: bool,
+    kind: MovedKind,
 }
 
 /// The words of a simple command after its verb with redirections (`2>/dev/null`, `> log`) taken out.
@@ -1856,14 +1866,17 @@ fn real_paths(arg: &str, bases: &[&str]) -> Result<Option<Vec<String>>, Crash> {
     Ok(Some(out))
 }
 
-/// What this command moves or links into a temp folder from outside it, so a delete there reaches the original:
-/// `mv ~/src/r /tmp/r` (or `rsync --remove-source-files`) puts the work itself in temp, `ln -s ~/src/r /tmp/r` makes a
-/// way into it. The destination counts, or the moved name under it when it is a temp folder itself (`mv ~/r /tmp/`).
-/// A source the guard can't read (`"$f"`) counts as outside; rebuildable folders (`mv node_modules /tmp/nm`) and
-/// sources already in temp don't. Every simple command counts, also after the delete (a loop runs it again) and in
-/// strings it runs (`bash -c 'mv ...'`). Rust only.
+/// What this command moves, links or unpacks into a temp folder from outside it, so a delete there reaches the
+/// original: `mv ~/src/r /tmp/r` (or `rsync --remove-source-files`) puts the work itself in temp, `ln -s ~/src/r
+/// /tmp/r` makes a way into it, and unpacking an archive (`tar -x`, `unzip`, `ditto -x`, `7z x`, `cpio -i`, `pax -r`)
+/// can make such links (`archive_links`). The destination counts, or the moved name under it when it is a temp folder
+/// itself (`mv ~/r /tmp/`). A source the guard can't read (`"$f"`, find's `{}`, xargs input) counts as outside;
+/// rebuildable folders (`mv node_modules /tmp/nm`) and sources already in temp don't. Every simple command counts, also
+/// after the delete (a loop runs it again), in strings it runs (`bash -c 'mv ...'`) and in what wrappers run
+/// (`find -exec mv`, `xargs mv`). Rust only.
 fn moved_in(
     segs: &[(Vec<String>, String)],
+    raw: &[Vec<String>],
     cwd: &Cwd,
     cds: &[String],
     depth: usize,
@@ -1873,15 +1886,61 @@ fn moved_in(
         .chain(cds.iter().map(String::as_str))
         .collect();
     let mut out = Vec::new();
-    for (seg, _) in segs {
-        if depth < 3 {
-            for inner in nested_commands(seg) {
-                if let Ok(tokens) = lex_lines(&inner) {
-                    out.extend(moved_in(&segments_with_seps(tokens), cwd, cds, depth + 1)?);
-                }
+    if depth < 3 {
+        let inner: Vec<String> = segs
+            .iter()
+            .flat_map(|(seg, _)| nested_commands(seg))
+            .chain(raw.iter().flat_map(|rs| wrappers::wrapped_commands(rs)))
+            .collect();
+        for text in inner {
+            if let Ok(tokens) = lex_lines(&text) {
+                let raw_inner = raw_segments(&tokens);
+                out.extend(moved_in(
+                    &segments_with_seps(tokens),
+                    &raw_inner,
+                    cwd,
+                    cds,
+                    depth + 1,
+                )?);
             }
         }
+    }
+    let in_temp = |d: &String| TEMP_ITEM.is_match(d) || is_temp_root(d);
+    for (seg, _) in segs {
         let verb = pyfs::basename(&seg[0]);
+        let words = words_without_redirs(&seg[1..]);
+        if let Some((archive, dest)) = extraction(verb, &words) {
+            let Some(dirs) = real_paths(&dest, &bases)? else {
+                continue;
+            };
+            let links = archive.as_deref().and_then(|a| {
+                let found = real_paths(a, &bases).ok()??;
+                found.iter().find_map(|f| archive_links(f, &words))
+            });
+            for d in dirs.iter().filter(|d| in_temp(d)) {
+                let Some(links) = &links else {
+                    out.push(MovedIn {
+                        path: d.clone(),
+                        kind: MovedKind::LinksBelow,
+                    });
+                    continue;
+                };
+                for (name, target) in links {
+                    let at = format!("{}/{}", d.trim_end_matches('/'), name.trim_end_matches('/'));
+                    let outside = match real_paths(target, &[pyfs::dirname(&at).as_str()])? {
+                        Some(r) => r.iter().any(|r| !TEMP_ITEM.is_match(r)),
+                        None => true,
+                    };
+                    if outside {
+                        out.push(MovedIn {
+                            path: at,
+                            kind: MovedKind::Link,
+                        });
+                    }
+                }
+            }
+            continue;
+        }
         let link = match verb {
             "mv" => false,
             "rsync" if seg.iter().any(|w| w == "--remove-source-files") => false,
@@ -1897,7 +1956,6 @@ fn moved_in(
             }
             _ => continue,
         };
-        let words = words_without_redirs(&seg[1..]);
         let mut operands = Vec::new();
         let mut target_dir: Option<String> = None;
         let mut ends = false;
@@ -1921,7 +1979,7 @@ fn moved_in(
             }
             i += 1;
         }
-        let (srcs, dst): (Vec<String>, String) = match target_dir {
+        let (mut srcs, dst): (Vec<String>, String) = match target_dir {
             Some(d) => (operands, d),
             None if operands.len() >= 2 => {
                 let d = operands.pop().unwrap_or_default();
@@ -1931,16 +1989,25 @@ fn moved_in(
             None if link && operands.len() == 1 => (operands, ".".to_string()),
             None => continue,
         };
+        // `xargs mv -t /tmp/r`: the sources come from input the guard can't see.
+        if srcs.is_empty() {
+            srcs.push("$unknown".to_string());
+        }
         let dirs = match real_paths(&dst, &bases)? {
             Some(d) => d,
             None => continue,
         };
-        for d in dirs
-            .iter()
-            .filter(|d| TEMP_ITEM.is_match(d) || is_temp_root(d))
-        {
+        for d in dirs.iter().filter(|d| in_temp(d)) {
             for src in &srcs {
-                let outside = if link {
+                let unreadable = {
+                    let p = home_path(src);
+                    p.starts_with(['$', '`', '~'])
+                        || p.starts_with("__substitution__")
+                        || p.contains("{}")
+                };
+                let outside = if unreadable {
+                    true
+                } else if link {
                     // A relative link target is read from the link's folder.
                     let from = if is_temp_root(d) || dst.ends_with('/') || dst == "." {
                         d.clone()
@@ -1952,25 +2019,264 @@ fn moved_in(
                         None => true,
                     }
                 } else {
-                    let p = home_path(src);
-                    p.starts_with(['$', '`', '~'])
-                        || p.starts_with("__substitution__")
-                        || delete_target_unsafe(src, cwd, cds)?
+                    delete_target_unsafe(src, cwd, cds)?
                 };
                 if !outside {
                     continue;
                 }
                 let name = pyfs::basename(src.trim_end_matches('/'));
-                let path = if is_temp_root(d) || dst == "." {
+                let path = if (is_temp_root(d) || dst == ".") && !unreadable {
                     format!("{}/{name}", d.trim_end_matches('/'))
+                } else if is_temp_root(d) || dst == "." {
+                    // An unknown name under a temp folder itself: whatever lands there.
+                    out.push(MovedIn {
+                        path: d.clone(),
+                        kind: MovedKind::LinksBelow,
+                    });
+                    continue;
                 } else {
                     d.clone()
                 };
-                out.push(MovedIn { path, link });
+                out.push(MovedIn {
+                    path,
+                    kind: if link {
+                        MovedKind::Link
+                    } else {
+                        MovedKind::Moved
+                    },
+                });
             }
         }
     }
     Ok(out)
+}
+
+/// The archive (None when it comes from stdin or the guard can't tell) and the folder a command unpacks it into:
+/// `tar`/`bsdtar`/`gtar` with `-x` (`-f FILE`, `-C DIR`, also bundled: `xzf FILE`), `unzip FILE [-d DIR]`,
+/// `ditto -x[k] ARCHIVE DIR`, `7z|7za|7zz x|e ARCHIVE [-oDIR]`, `cpio -i [-D DIR]` and `pax -r [-f FILE]`.
+fn extraction(verb: &str, words: &[String]) -> Option<(Option<String>, String)> {
+    let word = |i: usize| words.get(i).cloned();
+    match verb {
+        "tar" | "bsdtar" | "gtar" => {
+            let (mut extract, mut file, mut dir) = (false, None, None);
+            // Letters whose value is the next word (or the rest of a dashed bundle).
+            const VALUED: &str = "fCbTXINVgHKs";
+            let mut i = 0;
+            while i < words.len() {
+                let w = &words[i];
+                if let Some(long) = w.strip_prefix("--") {
+                    let (name, val) = match long.split_once('=') {
+                        Some((n, v)) => (n, Some(v.to_string())),
+                        None => (long, None),
+                    };
+                    let mut take = || {
+                        val.clone().or_else(|| {
+                            i += 1;
+                            word(i)
+                        })
+                    };
+                    match name {
+                        "extract" | "get" => extract = true,
+                        "file" => file = take(),
+                        "directory" | "cd" => dir = take(),
+                        "strip-components" | "exclude" | "include" | "transform" | "xform" => {
+                            take();
+                        }
+                        _ => {}
+                    }
+                } else if i == 0
+                    && !w.starts_with('-')
+                    && w.chars().all(|c| c.is_ascii_alphabetic())
+                {
+                    // Old style: `tar xzf FILE -C DIR`, values in the letters' order.
+                    for c in w.chars() {
+                        if c == 'x' {
+                            extract = true;
+                        } else if VALUED.contains(c) {
+                            i += 1;
+                            match c {
+                                'f' => file = word(i),
+                                'C' => dir = word(i),
+                                _ => {}
+                            }
+                        }
+                    }
+                } else if let Some(bundle) = w.strip_prefix('-').filter(|b| !b.is_empty()) {
+                    for (k, c) in bundle.char_indices() {
+                        if c == 'x' {
+                            extract = true;
+                        } else if VALUED.contains(c) {
+                            let rest = &bundle[k + 1..];
+                            let val = if rest.is_empty() {
+                                i += 1;
+                                word(i)
+                            } else {
+                                Some(rest.to_string())
+                            };
+                            match c {
+                                'f' => file = val,
+                                'C' => dir = val,
+                                _ => {}
+                            }
+                            break;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            extract.then(|| (file.filter(|f| f != "-"), dir.unwrap_or_else(|| ".".into())))
+        }
+        "unzip" => {
+            let (mut file, mut dir, mut listing) = (None, None, false);
+            let mut i = 0;
+            while i < words.len() {
+                let w = &words[i];
+                if w == "-d" {
+                    i += 1;
+                    dir = word(i);
+                } else if let Some(d) = w.strip_prefix("-d").filter(|d| !d.is_empty()) {
+                    dir = Some(d.to_string());
+                } else if w == "-x" {
+                    break;
+                } else if w.starts_with('-') {
+                    listing |= w.contains(['l', 't', 'v', 'Z', 'p', 'c', 'z']);
+                } else if file.is_none() {
+                    file = Some(w.clone());
+                }
+                i += 1;
+            }
+            // `-d` may come after the exclude list too.
+            if let Some(k) = words.iter().rposition(|w| w == "-d") {
+                dir = word(k + 1).or(dir);
+            }
+            (!listing).then(|| (file, dir.unwrap_or_else(|| ".".into())))
+        }
+        "ditto" => {
+            let flags: Vec<&String> = words.iter().filter(|w| w.starts_with('-')).collect();
+            if !flags.iter().any(|f| {
+                f.as_str() == "-x" || (f.len() > 1 && !f.starts_with("--") && f.contains('x'))
+            }) {
+                return None;
+            }
+            let ops: Vec<&String> = words.iter().filter(|w| !w.starts_with('-')).collect();
+            match ops.as_slice() {
+                [a, d] => Some((Some((*a).clone()), (*d).clone())),
+                [.., d] => Some((None, (*d).clone())),
+                [] => None,
+            }
+        }
+        "7z" | "7za" | "7zz" => {
+            if !matches!(words.first().map(String::as_str), Some("x" | "e")) {
+                return None;
+            }
+            let dir = words
+                .iter()
+                .find_map(|w| w.strip_prefix("-o").map(str::to_string))
+                .unwrap_or_else(|| ".".into());
+            let file = words[1..].iter().find(|w| !w.starts_with('-')).cloned();
+            Some((file, dir))
+        }
+        "cpio" => {
+            let extract = words.iter().any(|w| {
+                w == "--extract"
+                    || w == "--pass-through"
+                    || (w.starts_with('-') && !w.starts_with("--") && w.contains(['i', 'p']))
+            });
+            if !extract {
+                return None;
+            }
+            let ops: Vec<&String> = words.iter().filter(|w| !w.starts_with('-')).collect();
+            let dir = words
+                .iter()
+                .position(|w| w == "-D" || w == "--directory")
+                .and_then(|k| word(k + 1))
+                .or_else(|| ops.last().map(|d| (*d).clone()))
+                .unwrap_or_else(|| ".".into());
+            Some((None, dir))
+        }
+        "pax" => {
+            let flags: String = words
+                .iter()
+                .filter(|w| w.starts_with('-') && !w.starts_with("--"))
+                .map(|w| w[1..].to_string())
+                .collect();
+            if !flags.contains('r') {
+                return None;
+            }
+            let file = words
+                .iter()
+                .position(|w| w == "-f")
+                .and_then(|k| word(k + 1));
+            // `pax -rw SRC... DIR` copies into the last word.
+            let dir = if flags.contains('w') {
+                words.iter().rfind(|w| !w.starts_with('-')).cloned()?
+            } else {
+                ".".into()
+            };
+            Some((file.filter(|_| !flags.contains('w')), dir))
+        }
+        _ => None,
+    }
+}
+
+/// The symlinks an archive on disk holds, as (entry name after `--strip-components`, target), read with
+/// `tar -tvf` (bsdtar reads zip too) under the guard's subprocess budget. None when it can't be read: too big
+/// (over 64 MiB), not there yet, or not a format tar lists.
+fn archive_links(file: &str, words: &[String]) -> Option<Vec<(String, String)>> {
+    const TAR: &str = "/usr/bin/tar";
+    let meta = std::fs::metadata(file).ok()?;
+    if !meta.is_file() || meta.len() > 64 * 1024 * 1024 {
+        return None;
+    }
+    let (ok, names, _) = git_rules::run_checked(TAR, &["-tf".into(), file.into()], &[])?;
+    let (ok2, long, _) = git_rules::run_checked(TAR, &["-tvf".into(), file.into()], &[])?;
+    if !ok || !ok2 {
+        return None;
+    }
+    let strip: usize = words
+        .iter()
+        .enumerate()
+        .find_map(|(k, w)| {
+            w.strip_prefix("--strip-components=")
+                .map(str::to_string)
+                .or_else(|| {
+                    (w == "--strip-components")
+                        .then(|| words.get(k + 1).cloned())
+                        .flatten()
+                })
+        })
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    let junk = words.iter().any(|w| {
+        w == "-j"
+            || (w.starts_with('-') && !w.starts_with("--") && w.contains('j') && !w.contains('x'))
+    });
+    let names: Vec<&str> = names.lines().collect();
+    let mut out = Vec::new();
+    for line in long.lines().filter(|l| l.starts_with('l')) {
+        let Some((left, target)) = line.rsplit_once(" -> ") else {
+            continue;
+        };
+        let Some(name) = names
+            .iter()
+            .filter(|n| left.ends_with(&format!(" {n}")))
+            .max_by_key(|n| n.len())
+        else {
+            // A name the plain listing doesn't show the same way: can't tell which entry it is.
+            return None;
+        };
+        let parts: Vec<&str> = name.split('/').filter(|c| !c.is_empty()).collect();
+        let parts = if junk {
+            parts.last().map(|l| vec![*l]).unwrap_or_default()
+        } else {
+            parts
+        };
+        if parts.len() <= strip {
+            continue;
+        }
+        out.push((parts[strip..].join("/"), target.to_string()));
+    }
+    Some(out)
 }
 
 /// $TMPDIR or /tmp itself, after symlinks.
@@ -1994,13 +2300,16 @@ fn reaches_moved_in(arg: &str, bases: &[&str], moved: &[MovedIn]) -> Result<bool
     let through = arg.ends_with('/');
     Ok(paths.iter().any(|r| {
         moved.iter().any(|m| {
-            let under = r.starts_with(&format!("{}/", m.path));
-            if m.link {
-                under || (through && *r == m.path)
-            } else {
-                under
-                    || *r == m.path
-                    || m.path.starts_with(&format!("{}/", r.trim_end_matches('/')))
+            let below = r.strip_prefix(&format!("{}/", m.path.trim_end_matches('/')));
+            match m.kind {
+                MovedKind::Moved => {
+                    below.is_some()
+                        || *r == m.path
+                        || m.path.starts_with(&format!("{}/", r.trim_end_matches('/')))
+                }
+                MovedKind::Link => below.is_some() || (through && *r == m.path),
+                // Through an entry: below one (`/tmp/x/pkg/src`), or into one (`/tmp/x/pkg/`).
+                MovedKind::LinksBelow => below.is_some_and(|b| b.contains('/') || through),
             }
         })
     }))
@@ -3152,7 +3461,7 @@ fn check_mode(
     let mut disk: Vec<FileRun> = Vec::new();
     // Folders the command `cd`s to, for script paths relative to them (`cd sub && bash x.sh`).
     let cds = cd_targets(&segs, cwd);
-    let mut moved = moved_in(&segs, cwd, &cds, 0)?;
+    let mut moved = moved_in(&segs, &raw_segs, cwd, &cds, 0)?;
     MOVED.with(|m| {
         let mut all = m.borrow_mut();
         for x in &moved {

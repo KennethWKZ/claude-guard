@@ -207,43 +207,116 @@ pub(super) fn code_deletes(lang: Lang, code: &str, inline: bool) -> Vec<String> 
     out
 }
 
-/// Moves in code as `mv -- SRC DST` lines, so the shell rules see what the code moves into temp before a delete there
-/// (`moved_in`): Python `shutil.move(src, dst)`, `os.rename`, `os.replace`, `move` imported from shutil, and
-/// `Path(src).rename(dst)` / `.replace(dst)` (also on a name assigned from `Path(...)`); node `fs.renameSync(src, dst)`,
-/// `fs.rename`, `fs.promises.rename`, fs-extra `move`/`moveSync`; ruby `FileUtils.mv`/`move`, `File.rename`; perl
-/// `rename` and File::Copy `move`/`mv`. A source the guard can't work out becomes `$unknown`, which counts as outside
-/// temp; a move to an unknown destination is left out. Rust only.
+/// What a call in code does to the file tree, for the moved-into-temp delete check (`moved_in`).
+#[derive(Clone, Copy, PartialEq)]
+enum TreeOp {
+    /// `(src, dst)`: moves src to dst.
+    Move,
+    /// `(target, link)`: makes a symlink at link.
+    Link,
+    /// `(archive, dir)`: unpacks an archive into dir.
+    Extract,
+}
+
+/// The calls in a language's code that move, link or unpack, each with the order its first two arguments come in.
+fn tree_calls(lang: Lang, code: &str) -> Vec<(&'static str, TreeOp)> {
+    match lang {
+        Lang::Python => {
+            let mut v = vec![
+                (
+                    r"(?:^|[^\w.])(?:shutil\s*\.\s*move|os\s*\.\s*(?:renames|rename|replace))\b",
+                    TreeOp::Move,
+                ),
+                (r"(?:^|[^\w.])os\s*\.\s*symlink\b", TreeOp::Link),
+                (
+                    r"(?:^|[^\w.])(?:shutil\s*\.\s*)?unpack_archive\b",
+                    TreeOp::Extract,
+                ),
+            ];
+            if re(r"\bfrom\s+shutil\s+import\b[^\n]*\bmove\b").is_match(code) {
+                v.push((r"(?:^|[^\w.])move\b", TreeOp::Move));
+            }
+            v
+        }
+        Lang::Node => {
+            let mut v = vec![
+                (r"(?:^|[^\w$])(?:renameSync|rename)\b", TreeOp::Move),
+                (r"(?:^|[^\w$])(?:symlinkSync|symlink)\b", TreeOp::Link),
+            ];
+            if code.contains("fs-extra") {
+                v.push((r"(?:^|[^\w$])(?:moveSync|move)\b", TreeOp::Move));
+                v.push((
+                    r"(?:^|[^\w$])(?:ensureSymlinkSync|ensureSymlink|createSymlinkSync|createSymlink)\b",
+                    TreeOp::Link,
+                ));
+            }
+            v
+        }
+        Lang::Ruby => vec![
+            (
+                r"(?:^|[^\w])(?:FileUtils\s*(?:\.|::)\s*(?:mv|move)|File\s*(?:\.|::)\s*rename)\b",
+                TreeOp::Move,
+            ),
+            (
+                r"(?:^|[^\w])(?:File\s*(?:\.|::)\s*symlink|FileUtils\s*(?:\.|::)\s*(?:ln_sf|ln_s|symlink))\b",
+                TreeOp::Link,
+            ),
+        ],
+        // File::Copy may be loaded on the command line (`perl -MFile::Copy`), out of the code's sight; a
+        // two-argument `move` is taken as its move either way.
+        Lang::Perl => vec![
+            (r"(?:^|[^\w$@%&>:])(?:CORE::)?rename\b", TreeOp::Move),
+            (
+                r"(?:^|[^\w$@%&>:])(?:File::Copy::)?(?:move|mv)\b",
+                TreeOp::Move,
+            ),
+            (r"(?:^|[^\w$@%&>:])(?:CORE::)?symlink\b", TreeOp::Link),
+        ],
+        Lang::Php => vec![
+            (r"(?:^|[^\w$>:])rename\b", TreeOp::Move),
+            (r"(?:^|[^\w$>:])symlink\b", TreeOp::Link),
+        ],
+        Lang::Lua => vec![(r"(?:^|[^\w.])os\s*\.\s*rename\b", TreeOp::Move)],
+        Lang::R => vec![
+            (r"(?:^|[^\w.])file\.rename\b", TreeOp::Move),
+            (r"(?:^|[^\w.])file\.symlink\b", TreeOp::Link),
+        ],
+        Lang::Julia => vec![
+            (r"(?:^|[^\w.])mv\b", TreeOp::Move),
+            (r"(?:^|[^\w.])symlink\b", TreeOp::Link),
+        ],
+        Lang::Osa | Lang::Pwsh => Vec::new(),
+    }
+}
+
+/// Moves, symlinks and unpacking in code as shell lines (`mv -- SRC DST`, `ln -s -- TARGET LINK`,
+/// `tar -x -f ARCHIVE -C DIR`), so the shell rules see what the code puts into temp before a delete there
+/// (`moved_in`). The calls per language are in `tree_calls`; Python adds pathlib's `Path(src).rename(dst)` /
+/// `.replace(dst)` / `Path(link).symlink_to(target)` (also on a name assigned from `Path(...)`) and tarfile's
+/// `extractall`. A source, target or archive the guard can't work out becomes `$unknown`, which counts as outside temp
+/// or unreadable; an unknown destination, link or folder is left out. Rust only.
 fn code_moves(lang: Lang, code: &str) -> Vec<String> {
-    static PY_CALL: LazyLock<Regex> =
-        LazyLock::new(|| re(r"(?:^|[^\w.])(?:shutil\s*\.\s*move|os\s*\.\s*(?:rename|replace))\b"));
-    static PY_BARE: LazyLock<Regex> = LazyLock::new(|| re(r"(?:^|[^\w.])move\b"));
-    static PY_IMPORTED: LazyLock<Regex> =
-        LazyLock::new(|| re(r"\bfrom\s+shutil\s+import\b[^\n]*\bmove\b"));
+    const WORDS: &[&str] = &[
+        "move",
+        "mv",
+        "rename",
+        "replace",
+        "symlink",
+        "ln_s",
+        "unpack_archive",
+        "extractall",
+    ];
+    if matches!(lang, Lang::Osa | Lang::Pwsh) || !WORDS.iter().any(|w| code.contains(w)) {
+        return Vec::new();
+    }
     static PY_PATH: LazyLock<Regex> =
         LazyLock::new(|| re(r"(?:^|[^\w.])(?:pathlib\s*\.\s*)?Path\b"));
     static PY_NAMED: LazyLock<Regex> =
-        LazyLock::new(|| re(r"(?:^|[^\w.])([A-Za-z_]\w*)\s*\.\s*(?:rename|replace)\b"));
-    static AFTER_CALL: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*\.\s*(?:rename|replace)\b"));
-    static NODE_CALL: LazyLock<Regex> =
-        LazyLock::new(|| re(r"(?:^|[^\w$])(?:renameSync|rename)\b"));
-    static RUBY_CALL: LazyLock<Regex> = LazyLock::new(|| {
-        re(r"(?:^|[^\w])(?:FileUtils\s*(?:\.|::)\s*(?:mv|move)|File\s*(?:\.|::)\s*rename)\b")
-    });
-    static PERL_COPY: LazyLock<Regex> =
-        LazyLock::new(|| re(r"(?:^|[^\w$@%&>:])(?:File::Copy::)?(?:move|mv)\b"));
-    static PERL_RENAME: LazyLock<Regex> =
-        LazyLock::new(|| re(r"(?:^|[^\w$@%&>:])(?:CORE::)?rename\b"));
-    static NODE_EXTRA: LazyLock<Regex> = LazyLock::new(|| re(r"(?:^|[^\w$])(?:moveSync|move)\b"));
-    let words: &[&str] = match lang {
-        Lang::Python => &["move", "rename", "replace"],
-        Lang::Node => &["rename", "move"],
-        Lang::Ruby => &["mv", "move", "rename"],
-        Lang::Perl => &["move", "mv", "rename"],
-        _ => return Vec::new(),
-    };
-    if !words.iter().any(|w| code.contains(w)) {
-        return Vec::new();
-    }
+        LazyLock::new(|| re(r"(?:^|[^\w.])([A-Za-z_]\w*)\s*\.\s*(rename|replace|symlink_to)\b"));
+    static AFTER_CALL: LazyLock<Regex> =
+        LazyLock::new(|| re(r"^\s*\.\s*(rename|replace|symlink_to)\b"));
+    static METHOD: LazyLock<Regex> = LazyLock::new(|| re(r"\.\s*(?:rename|replace)\b"));
+    static EXTRACTALL: LazyLock<Regex> = LazyLock::new(|| re(r"\.\s*extractall\b"));
     // `normalize` unwraps `Path(...)`, so the pathlib forms are found in the code as written.
     let raw = code;
     let raw_in_str = string_mask(raw, lang);
@@ -252,10 +325,24 @@ fn code_moves(lang: Lang, code: &str) -> Vec<String> {
     let env = values::strict(|| values::env_of(&code, lang));
     let paths = |expr: &str| -> Option<Vec<String>> {
         let expr = expr.trim();
-        let expr = ["src=", "dst=", "target="]
-            .iter()
-            .find_map(|k| expr.strip_prefix(k))
-            .unwrap_or(expr);
+        let expr = expr
+            .split_once('=')
+            .filter(|(k, _)| {
+                [
+                    "src",
+                    "dst",
+                    "target",
+                    "path",
+                    "extract_dir",
+                    "filename",
+                    "from",
+                    "to",
+                    "dest",
+                    "link",
+                ]
+                .contains(&k.trim())
+            })
+            .map_or(expr, |(_, v)| v);
         let expr = normalize(expr, lang);
         let vals = values::strict(|| values::eval(&expr, lang, &env, 0));
         let mut out = Vec::new();
@@ -273,143 +360,154 @@ fn code_moves(lang: Lang, code: &str) -> Vec<String> {
         }
         (!out.is_empty()).then_some(out)
     };
-    // The call's name starts outside a string literal.
-    let in_code = |m: &regex::Match| {
+    let name_in_code = |text: &str, mask: &[bool], m: &regex::Match| {
         let name_start = m.start()
-            + code[m.start()..]
+            + text[m.start()..]
                 .find(|c: char| c.is_alphabetic() || c == '_')
                 .unwrap_or(0);
-        !in_str.get(name_start).copied().unwrap_or(false)
+        !mask.get(name_start).copied().unwrap_or(false)
     };
-    // (source expression, or None when unreadable; destination expression)
-    let mut moves: Vec<(Option<String>, String)> = Vec::new();
-    let two_args = |at: usize| -> Option<(String, String)> {
-        let parts = top_level_split(&call_args(&code, at, lang)?);
-        Some((parts.first()?.clone(), parts.get(1)?.clone()))
+    let args_of = |text: &str, at: usize| -> Option<Vec<String>> {
+        Some(top_level_split(&call_args(text, at, lang)?))
     };
-    let raw_in_code = |m: &regex::Match| {
-        let name_start = m.start()
-            + raw[m.start()..]
-                .find(|c: char| c.is_alphabetic() || c == '_')
-                .unwrap_or(0);
-        !raw_in_str.get(name_start).copied().unwrap_or(false)
-    };
-    let one_arg = |at: usize| -> Option<String> {
-        let parts = top_level_split(&call_args(raw, at, lang)?);
-        (parts.len() == 1).then(|| parts[0].clone())
-    };
-    let mut handled: Vec<usize> = Vec::new();
-    match lang {
-        Lang::Python => {
-            let mut calls: Vec<&Regex> = vec![&PY_CALL];
-            if PY_IMPORTED.is_match(&code) {
-                calls.push(&PY_BARE);
-            }
-            for pat in calls {
-                for m in pat.find_iter(&code).filter(|m| in_code(m)) {
-                    if let Some((src, dst)) = two_args(m.end()) {
-                        moves.push((Some(src), dst));
-                    }
-                }
-            }
-            // `Path(src).rename(dst)`: the receiver is the source.
-            for m in PY_PATH.find_iter(raw).filter(|m| raw_in_code(m)) {
-                let rest = &raw[m.end()..];
-                let open = m.end() + (rest.len() - rest.trim_start_matches([' ', '\t']).len());
-                let Some(inner) = call_args(raw, m.end(), lang) else {
-                    continue;
-                };
-                let close = open + 1 + inner.len();
-                if raw.get(close..close + 1) != Some(")") {
-                    continue;
-                }
-                let Some(after) = AFTER_CALL.find(&raw[close + 1..]) else {
-                    continue;
-                };
-                let at = close + 1 + after.end();
-                if let Some(dst) = one_arg(at) {
-                    handled.push(at);
-                    moves.push((Some(inner), dst));
-                }
-            }
-            // `p = Path(src)` ... `p.rename(dst)`.
-            for c in PY_NAMED.captures_iter(raw) {
-                let (Some(whole), Some(name)) = (c.get(0), c.get(1)) else {
-                    continue;
-                };
-                if !raw_in_code(&whole) || ["os", "shutil", "self"].contains(&name.as_str()) {
-                    continue;
-                }
-                let assigned = re(&format!(
-                    r"(?:^|[^\w.]){}\s*=\s*(?:pathlib\s*\.\s*)?Path\s*\(",
-                    regex::escape(name.as_str())
-                ));
-                let Some(a) = assigned.find(raw) else {
-                    continue;
-                };
-                let Some(dst) = one_arg(whole.end()) else {
-                    continue;
-                };
-                handled.push(whole.end());
-                let src = call_args(raw, a.end() - 1, lang);
-                moves.push((src, dst));
-            }
-            // Any other one-argument `.rename(dst)` / `.replace(dst)` in a statement that uses `Path`
-            // (`Path.home().joinpath("src").rename(dst)`, `(Path.home() / "src").rename(dst)`): from a source the guard
-            // can't read.
-            static METHOD: LazyLock<Regex> = LazyLock::new(|| re(r"\.\s*(?:rename|replace)\b"));
-            for m in METHOD.find_iter(raw) {
-                if handled.contains(&m.end()) || raw_in_str.get(m.start()).copied().unwrap_or(false)
-                {
-                    continue;
-                }
-                let stmt_start = raw[..m.start()].rfind([';', '\n']).map_or(0, |i| i + 1);
-                if !raw[stmt_start..m.start()].contains("Path") {
-                    continue;
-                }
-                if let Some(dst) = one_arg(m.end()) {
-                    moves.push((None, dst));
-                }
+    // (op, first argument or None when unreadable, second argument)
+    let mut ops: Vec<(TreeOp, Option<String>, String)> = Vec::new();
+    for (pat, op) in tree_calls(lang, &code) {
+        for m in re(pat)
+            .find_iter(&code)
+            .filter(|m| name_in_code(&code, &in_str, m))
+        {
+            let Some(parts) = args_of(&code, m.end()) else {
+                continue;
+            };
+            match (op, parts.first(), parts.get(1)) {
+                (_, Some(a), Some(b)) => ops.push((op, Some(a.clone()), b.clone())),
+                // `shutil.unpack_archive(f)`: into the folder it runs in.
+                (TreeOp::Extract, Some(a), None) => ops.push((op, Some(a.clone()), ".".into())),
+                _ => {}
             }
         }
-        Lang::Node | Lang::Ruby | Lang::Perl => {
-            let mut calls: Vec<&Regex> = Vec::new();
-            match lang {
-                Lang::Node => {
-                    calls.push(&NODE_CALL);
-                    if code.contains("fs-extra") {
-                        calls.push(&NODE_EXTRA);
-                    }
-                }
-                Lang::Ruby => calls.push(&RUBY_CALL),
-                // File::Copy may be loaded on the command line (`perl -MFile::Copy`), out of the code's sight; a
-                // two-argument `move` is taken as its move either way.
-                _ => {
-                    calls.push(&PERL_RENAME);
-                    calls.push(&PERL_COPY);
-                }
+    }
+    if lang == Lang::Python {
+        let mut handled: Vec<usize> = Vec::new();
+        let receiver_op = |method: &str, receiver: Option<String>, arg: String| match method {
+            // `Path(link).symlink_to(target)`
+            "symlink_to" => receiver.map(|r| (TreeOp::Link, Some(arg), r)),
+            _ => Some((TreeOp::Move, receiver, arg)),
+        };
+        let one_arg = |at: usize| -> Option<String> {
+            let parts = args_of(raw, at)?;
+            (parts.len() == 1).then(|| parts[0].clone())
+        };
+        // `Path(x).rename(dst)`: the receiver is the source (or the link).
+        for m in PY_PATH
+            .find_iter(raw)
+            .filter(|m| name_in_code(raw, &raw_in_str, m))
+        {
+            let rest = &raw[m.end()..];
+            let open = m.end() + (rest.len() - rest.trim_start_matches([' ', '\t']).len());
+            let Some(inner) = call_args(raw, m.end(), lang) else {
+                continue;
+            };
+            let close = open + 1 + inner.len();
+            if raw.get(close..close + 1) != Some(")") {
+                continue;
             }
-            for pat in calls {
-                for m in pat.find_iter(&code).filter(|m| in_code(m)) {
-                    if let Some((src, dst)) = two_args(m.end()) {
-                        moves.push((Some(src), dst));
-                    }
-                }
+            let Some(after) = AFTER_CALL.captures(&raw[close + 1..]) else {
+                continue;
+            };
+            let (Some(all), Some(method)) = (after.get(0), after.get(1)) else {
+                continue;
+            };
+            let at = close + 1 + all.end();
+            if let Some(arg) = one_arg(at) {
+                handled.push(at);
+                ops.extend(receiver_op(method.as_str(), Some(inner), arg));
             }
         }
-        _ => {}
+        // `p = Path(x)` ... `p.rename(dst)`.
+        for c in PY_NAMED.captures_iter(raw) {
+            let (Some(whole), Some(name), Some(method)) = (c.get(0), c.get(1), c.get(2)) else {
+                continue;
+            };
+            if !name_in_code(raw, &raw_in_str, &whole)
+                || ["os", "shutil", "self"].contains(&name.as_str())
+            {
+                continue;
+            }
+            let assigned = re(&format!(
+                r"(?:^|[^\w.]){}\s*=\s*(?:pathlib\s*\.\s*)?Path\s*\(",
+                regex::escape(name.as_str())
+            ));
+            let Some(a) = assigned.find(raw) else {
+                continue;
+            };
+            let Some(arg) = one_arg(whole.end()) else {
+                continue;
+            };
+            handled.push(whole.end());
+            ops.extend(receiver_op(
+                method.as_str(),
+                call_args(raw, a.end() - 1, lang),
+                arg,
+            ));
+        }
+        // Any other one-argument `.rename(dst)` / `.replace(dst)` in a statement that uses `Path`
+        // (`(Path.home() / "src").rename(dst)`): from a source the guard can't read.
+        for m in METHOD.find_iter(raw) {
+            if handled.contains(&m.end()) || raw_in_str.get(m.start()).copied().unwrap_or(false) {
+                continue;
+            }
+            let stmt_start = raw[..m.start()].rfind([';', '\n']).map_or(0, |i| i + 1);
+            if !raw[stmt_start..m.start()].contains("Path") {
+                continue;
+            }
+            if let Some(dst) = one_arg(m.end()) {
+                ops.push((TreeOp::Move, None, dst));
+            }
+        }
+        // tarfile's `extractall(path)`: an archive the guard doesn't read, which may hold symlinks.
+        if code.contains("tarfile") {
+            for m in EXTRACTALL.find_iter(&code) {
+                if in_str.get(m.start()).copied().unwrap_or(false) {
+                    continue;
+                }
+                let dir = args_of(&code, m.end())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|a| {
+                        let a = a.trim();
+                        !a.is_empty() && (!a.contains('=') || a.starts_with("path"))
+                    })
+                    .unwrap_or_else(|| ".".to_string());
+                ops.push((TreeOp::Extract, None, dir));
+            }
+        }
     }
     let mut out = Vec::new();
-    for (src, dst) in moves {
-        let Some(dsts) = paths(&dst) else {
+    for (op, first, second) in ops {
+        let Some(seconds) = paths(&second) else {
             continue;
         };
-        let srcs = src
-            .and_then(|s| paths(&s))
+        let firsts = first
+            .and_then(|f| paths(&f))
             .unwrap_or_else(|| vec!["$unknown".to_string()]);
-        for d in &dsts {
-            for s in &srcs {
-                let line = shell_join(&["mv".into(), "--".into(), s.clone(), d.clone()]);
+        for b in &seconds {
+            for a in &firsts {
+                let line = match op {
+                    TreeOp::Move => shell_join(&["mv".into(), "--".into(), a.clone(), b.clone()]),
+                    TreeOp::Link => {
+                        shell_join(&["ln".into(), "-s".into(), "--".into(), a.clone(), b.clone()])
+                    }
+                    TreeOp::Extract => shell_join(&[
+                        "tar".into(),
+                        "-x".into(),
+                        "-f".into(),
+                        a.clone(),
+                        "-C".into(),
+                        b.clone(),
+                    ]),
+                };
                 if !out.contains(&line) {
                     out.push(line);
                 }
@@ -656,6 +754,10 @@ pub(super) fn pwsh_lines(code: &str) -> Vec<String> {
     };
     for (seg, _) in super::segments_with_seps(tokens) {
         let verb = seg[0].to_ascii_lowercase();
+        if ["move-item", "mv", "move", "mi"].contains(&verb.as_str()) {
+            out.extend(pwsh_move(&seg[1..]));
+            continue;
+        }
         if !REMOVERS.contains(&verb.as_str()) {
             continue;
         }
@@ -702,6 +804,51 @@ pub(super) fn pwsh_lines(code: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// `Move-Item [-Path] SRC [-Destination] DST` as `mv -- SRC DST`, for the moved-into-temp delete check (Rust only).
+fn pwsh_move(args: &[String]) -> Vec<String> {
+    let (mut srcs, mut dst, mut positional) = (Vec::new(), None, Vec::new());
+    let mut k = 0;
+    while k < args.len() {
+        let a = args[k].to_ascii_lowercase();
+        let name = a.split(':').next().unwrap_or(&a).to_string();
+        if name.starts_with('-') {
+            let takes = |full: &str| name.len() > 2 && full.starts_with(name.as_str());
+            if takes("-path") || takes("-literalpath") || name == "-lp" {
+                if let Some(v) = args.get(k + 1) {
+                    srcs.extend(v.split(',').map(str::to_string));
+                }
+                k += 2;
+            } else if takes("-destination") {
+                dst = args.get(k + 1).cloned();
+                k += 2;
+            } else {
+                k += 1;
+            }
+            continue;
+        }
+        positional.push(args[k].clone());
+        k += 1;
+    }
+    let mut positional = positional.into_iter();
+    if srcs.is_empty() {
+        srcs.extend(
+            positional
+                .next()
+                .into_iter()
+                .flat_map(|v| v.split(',').map(str::to_string).collect::<Vec<_>>()),
+        );
+    }
+    let Some(dst) = dst.or_else(|| positional.next()) else {
+        return Vec::new();
+    };
+    let dst = pwsh_path(dst.trim());
+    srcs.iter()
+        .map(|s| pwsh_path(s.trim()))
+        .filter(|s| !s.is_empty() && !dst.is_empty())
+        .map(|s| shell_join(&["mv".into(), "--".into(), s, dst.clone()]))
+        .collect()
 }
 
 fn pwsh_path(p: &str) -> String {
