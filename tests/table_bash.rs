@@ -4731,6 +4731,9 @@ fn git_rules_check_the_working_tree() {
     };
     let clean = repo("clean");
     let dirty = repo("dirty");
+    let stashed = repo("stashed");
+    std::fs::write(format!("{stashed}/f.txt"), "s\n").unwrap();
+    git(&stashed, &["stash", "-q"]);
     std::fs::write(format!("{dirty}/f.txt"), "b\n").unwrap();
     std::fs::write(format!("{dirty}/new.txt"), "u\n").unwrap();
     // A repository whose config would run commands on `git status`: the guard's check must not trigger them.
@@ -4886,7 +4889,10 @@ fn git_rules_check_the_working_tree() {
         (&dirty, "git restore --staged f.txt", "allow"),
         (&dirty, "git clean -fd", "ask"),
         (&dirty, "git clean -n", "allow"),
-        (&dirty, "git stash clear", "ask"),
+        // stash clear asks only when there are entries to lose.
+        (&stashed, "git stash clear", "ask"),
+        (&stashed, "git update-ref -d refs/stash", "ask"),
+        (&dirty, "git stash clear", "allow"),
         (&dirty, "git push --force origin main", "deny"),
         (&hostile, "git reset --hard", "ask"),
         (&clean, &format!("cd {dirty} && git reset --hard"), "ask"),
@@ -5396,6 +5402,10 @@ fn git_worktree_remove_and_fresh_checkouts() {
             "allow",
         ),
         (format!("git -C {temp_repo} reset --hard"), "allow"),
+        (
+            format!("cd {temp_repo} && git stash -q && git stash clear"),
+            "allow",
+        ),
     ];
     let mut fails = Vec::new();
     for (cmd, want) in cases {

@@ -703,7 +703,16 @@ pub(super) fn ask(
     let rest = call.rest.as_slice();
     let first = rest.first().map(String::as_str);
     match call.sub.as_str() {
-        "stash" if first == Some("clear") => Some(STASH_CLEAR.into()),
+        // Nothing to lose: no stash entries, or a repository in a temp folder.
+        "stash" if first == Some("clear") => {
+            let harmless = !dirs.is_empty()
+                && dirs.iter().all(|d| {
+                    (call.global.is_empty() && in_temp(d))
+                        || git(d, &call.global, &["stash", "list"])
+                            .is_some_and(|o| o.trim().is_empty())
+                });
+            (!harmless).then(|| STASH_CLEAR.into())
+        }
         "update-ref"
             if has(rest, &["--delete"], Some('d'))
                 && rest.iter().any(|a| a == "refs/stash" || a == "stash") =>
