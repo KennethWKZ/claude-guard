@@ -124,17 +124,17 @@ fn recursive_opt(lang: Lang, args: &str) -> bool {
 /// The `rm -rf` lines for the folder trees `code` deletes, so the nested check applies the `rm -rf` path policy.
 /// A target it can't work out asks when `inline` (code given on the command line or stdin).
 pub(super) fn code_deletes(lang: Lang, code: &str, inline: bool) -> Vec<String> {
+    let mut out = code_moves(lang, code);
     if !DELETE_WORDS.iter().any(|w| code.contains(w)) {
-        return Vec::new();
+        return out;
     }
     let calls = calls(lang, code);
     if calls.is_empty() {
-        return Vec::new();
+        return out;
     }
     let code = normalize(code, lang);
     let in_str = string_mask(&code, lang);
     let env = values::strict(|| values::env_of(&code, lang));
-    let mut out: Vec<String> = Vec::new();
     let mut unknown: Vec<String> = Vec::new();
     for (pat, rec, all_args) in calls {
         for m in super::re(pat).find_iter(&code) {
@@ -203,6 +203,86 @@ pub(super) fn code_deletes(lang: Lang, code: &str, inline: bool) -> Vec<String> 
     if inline && !unknown.is_empty() {
         unknown.dedup();
         out.push(shell_join(&[UNKNOWN_VERB.to_string(), unknown.join(", ")]));
+    }
+    out
+}
+
+/// Python moves (`shutil.move(src, dst)`, `os.rename`, `os.replace`, and `move` imported from shutil) as `mv -- SRC DST`
+/// lines, so the shell rules see what the code moves into temp before a delete there (`moved_in`). A source the
+/// guard can't work out becomes `$unknown`, which counts as outside temp; a move to an unknown destination is left
+/// out. Rust only.
+fn code_moves(lang: Lang, code: &str) -> Vec<String> {
+    static CALL: LazyLock<Regex> =
+        LazyLock::new(|| re(r"(?:^|[^\w.])(?:shutil\s*\.\s*move|os\s*\.\s*(?:rename|replace))\b"));
+    static BARE: LazyLock<Regex> = LazyLock::new(|| re(r"(?:^|[^\w.])move\b"));
+    static IMPORTED: LazyLock<Regex> =
+        LazyLock::new(|| re(r"\bfrom\s+shutil\s+import\b[^\n]*\bmove\b"));
+    if lang != Lang::Python
+        || !["move", "rename", "replace"]
+            .iter()
+            .any(|w| code.contains(w))
+    {
+        return Vec::new();
+    }
+    let code = normalize(code, lang);
+    let in_str = string_mask(&code, lang);
+    let env = values::strict(|| values::env_of(&code, lang));
+    let mut pats: Vec<&Regex> = vec![&CALL];
+    if IMPORTED.is_match(&code) {
+        pats.push(&BARE);
+    }
+    let paths = |expr: &str| -> Option<Vec<String>> {
+        let expr = expr.trim();
+        let expr = expr
+            .strip_prefix("src=")
+            .or_else(|| expr.strip_prefix("dst="))
+            .unwrap_or(expr);
+        let vals = values::strict(|| values::eval(expr, lang, &env, 0));
+        let mut out = Vec::new();
+        for v in vals {
+            let l = match v {
+                Val::Str(s) => vec![s],
+                Val::List(l) => l,
+            };
+            for p in l {
+                if p.contains(UNKNOWN) || p.trim().is_empty() {
+                    return None;
+                }
+                out.push(p.trim().to_string());
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    };
+    let mut out = Vec::new();
+    for pat in pats {
+        for m in pat.find_iter(&code) {
+            let name_start = m.start()
+                + code[m.start()..]
+                    .find(|c: char| c.is_alphabetic() || c == '_')
+                    .unwrap_or(0);
+            if in_str.get(name_start).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(args) = call_args(&code, m.end(), lang) else {
+                continue;
+            };
+            let parts = top_level_split(&args);
+            let (Some(src), Some(dst)) = (parts.first(), parts.get(1)) else {
+                continue;
+            };
+            let Some(dsts) = paths(dst) else {
+                continue;
+            };
+            let srcs = paths(src).unwrap_or_else(|| vec!["$unknown".to_string()]);
+            for d in &dsts {
+                for s in &srcs {
+                    let line = shell_join(&["mv".into(), "--".into(), s.clone(), d.clone()]);
+                    if !out.contains(&line) {
+                        out.push(line);
+                    }
+                }
+            }
+        }
     }
     out
 }

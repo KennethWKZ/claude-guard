@@ -308,6 +308,9 @@ thread_local! {
     static ASK: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static STARTED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    /// What any piece of this check moved or linked into temp from outside it (`moved_in`), for deletes in every
+    /// other piece: the outer command, strings it runs, interpreter code and script files.
+    static MOVED: std::cell::RefCell<Vec<MovedIn>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Script texts already checked clean in this hook call (file, text hash, cwd, home, mode, context): the variants
     /// of one command (loop values, flattened substitutions) would otherwise re-check the same script at every level.
     /// The value is the ask the script raised, if it was the first one, so a cache hit raises it again.
@@ -1806,6 +1809,7 @@ fn delete_target_unsafe(arg: &str, cwd: &Cwd, cds: &[String]) -> Result<bool, Cr
 
 /// A path this command fills from outside temp (`moved_in`): the real path, and whether it is a symlink to the
 /// outside rather than moved content.
+#[derive(Clone, PartialEq)]
 struct MovedIn {
     path: String,
     link: bool,
@@ -2972,8 +2976,27 @@ macro_rules! block {
 /// and a work budget (`MAX_CHECKS`) bounds the whole check.
 pub fn check(command: &str, cwd: &Cwd, depth: usize) -> Result<Option<String>, Crash> {
     if depth == 0 {
-        CHECKS.with(|c| c.set(0));
         STARTED.with(|t| t.set(Some(std::time::Instant::now())));
+        MOVED.with(|m| m.borrow_mut().clear());
+        let first = check_from_top(command, cwd)?;
+        // A piece read later (a script file, interpreter code) may move something in that an earlier piece deletes:
+        // with any move found, check once more knowing them all from the start, within the same deadline.
+        if first.is_some() || MOVED.with(|m| m.borrow().is_empty()) {
+            return Ok(first);
+        }
+        return check_from_top(command, cwd);
+    }
+    if let Some(r) = check_mode(command, cwd, depth, false, true)? {
+        return Ok(Some(r));
+    }
+    check_mode(command, cwd, depth, true, true)
+}
+
+/// One whole check from the top: both passes, with the per-check state reset (but `MOVED` and the clock kept).
+fn check_from_top(command: &str, cwd: &Cwd) -> Result<Option<String>, Crash> {
+    let depth = 0;
+    {
+        CHECKS.with(|c| c.set(0));
         SCRIPTS_CLEAN.with(|c| c.borrow_mut().clear());
         ASK.with(|a| a.borrow_mut().take());
         git_rules::reset();
@@ -3129,7 +3152,20 @@ fn check_mode(
     let mut disk: Vec<FileRun> = Vec::new();
     // Folders the command `cd`s to, for script paths relative to them (`cd sub && bash x.sh`).
     let cds = cd_targets(&segs, cwd);
-    let moved = moved_in(&segs, cwd, &cds, 0)?;
+    let mut moved = moved_in(&segs, cwd, &cds, 0)?;
+    MOVED.with(|m| {
+        let mut all = m.borrow_mut();
+        for x in &moved {
+            if !all.contains(x) {
+                all.push(x.clone());
+            }
+        }
+        for x in all.iter() {
+            if !moved.contains(x) {
+                moved.push(x.clone());
+            }
+        }
+    });
     if lines {
         // A script written in this command may hold this shell's expansion of `$HOME` or `~` (an unquoted heredoc,
         // `printf ~/x`): the home only applies when it names neither.

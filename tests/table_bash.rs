@@ -3668,6 +3668,87 @@ fn deletes_of_what_was_moved_into_temp() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
+/// Moves in Python code (`shutil.move`, `os.rename`, `os.replace`) and in script files on disk count for deletes
+/// anywhere in the same command: in the shell line, in the code, or in another script it runs.
+#[test]
+fn deletes_of_what_code_or_scripts_moved_into_temp() {
+    let dir = format!("{}/claude-guard-moved-in-{}", tmpdir(), std::process::id());
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, body) in [
+        ("move.sh", "mv ~/src/a /tmp/r\n"),
+        ("clean.sh", "rm -rf /tmp/r\n"),
+        (
+            "mv.py",
+            "import shutil\nshutil.move('/srv/work/a', '/tmp/r')\n",
+        ),
+        ("rt.py", "import shutil\nshutil.rmtree('/tmp/r')\n"),
+    ] {
+        std::fs::write(format!("{dir}/{name}"), body).unwrap();
+    }
+    let cases: &[(&str, bool)] = &[
+        (
+            "python3 -c \"import shutil; shutil.move('/srv/work/a', '/tmp/r')\" && rm -rf /tmp/r",
+            true,
+        ),
+        (
+            "python3 -c \"import shutil; shutil.move('/srv/work/a', '/tmp/r'); shutil.rmtree('/tmp/r')\"",
+            true,
+        ),
+        (
+            "python3 -c \"import os; os.rename(os.path.expanduser('~/src/a'), '/tmp/r')\" && rm -rf /tmp/r/src",
+            true,
+        ),
+        (
+            "python3 -c \"import os; os.replace('/srv/work/a', '/tmp/r')\" && rm -rf /tmp/r",
+            true,
+        ),
+        (
+            "python3 -c \"from shutil import move; move('/srv/work/a', '/tmp/r')\"; rm -rf /tmp/r",
+            true,
+        ),
+        (
+            "python3 -c \"import shutil, sys; shutil.move(sys.argv[1], '/tmp/r')\" x && rm -rf /tmp/r",
+            true,
+        ),
+        ("bash move.sh && rm -rf /tmp/r", true),
+        ("bash move.sh && python3 rt.py", true),
+        ("mv ~/src/a /tmp/r && bash clean.sh", true),
+        ("python3 mv.py && rm -rf /tmp/r", true),
+        ("python3 mv.py && bash clean.sh", true),
+        (
+            "python3 -c \"import shutil; shutil.move('/tmp/a', '/tmp/r')\" && rm -rf /tmp/r",
+            false,
+        ),
+        (
+            "python3 -c \"import shutil; shutil.move('/srv/work/a', '/tmp/r')\" && rm -rf /tmp/other",
+            false,
+        ),
+        (
+            "python3 -c \"import shutil; shutil.move('/srv/work/a', '/srv/work/b')\"",
+            false,
+        ),
+        ("python3 mv.py", false),
+        ("bash clean.sh", false),
+    ];
+    let mut fails = Vec::new();
+    for (cmd, blocked) in cases {
+        let input =
+            serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": dir})
+                .to_string();
+        let o = run(&["bash"], &input);
+        let got = o.stdout.contains("\"deny\"")
+            && o.stdout.contains("moves or links it in from outside temp");
+        if got != *blocked || (!blocked && !o.stdout.trim().is_empty()) {
+            fails.push(format!(
+                "cmd={cmd:?} want_block={blocked} got={}",
+                o.stdout.trim()
+            ));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
 /// git discards and cleans ask only when `git status` (or `git clean --dry-run`) in the hook's cwd shows something to
 /// lose, and that check never runs code the repository configures (a clean filter, core.fsmonitor).
 #[test]
