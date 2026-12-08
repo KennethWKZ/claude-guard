@@ -1583,6 +1583,15 @@ fn known_difference(
     {
         return Some("delete-safer-way");
     }
+    // A dotenv loader that names no file (`dotenv -- npm test`, `env-cmd npm test`, `dotenvx run -- …`) loads `.env`:
+    // a read in Rust, which the Python guard didn't see since the name isn't in the command.
+    if reference.stdout.trim().is_empty()
+        && rust.stdout.contains("reading a secrets file (.env)")
+        && rx(r"^(?:(?:npx|pnpx|bunx)\s+)?(?:dotenv|dotenv-cli|env-cmd|dotenvx)\b")
+            .is_match(&input_command(input))
+    {
+        return Some("dotenv-default-env");
+    }
     // Base64 written in the command and run (`echo LIT | base64 -d | sh`): Rust decodes it and checks the script
     // with every rule, where the Python guard allowed the command.
     if reference.stdout.trim().is_empty()
