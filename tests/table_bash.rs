@@ -3668,7 +3668,8 @@ fn deletes_of_what_was_moved_into_temp() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
-/// Moves in Python code (`shutil.move`, `os.rename`, `os.replace`) and in script files on disk count for deletes
+/// Moves in Python code (`shutil.move`, `os.rename`, `os.replace`, pathlib `rename`/`replace`), node `fs.rename*`
+/// and script files on disk count for deletes
 /// anywhere in the same command: in the shell line, in the code, or in another script it runs.
 #[test]
 fn deletes_of_what_code_or_scripts_moved_into_temp() {
@@ -3729,6 +3730,60 @@ fn deletes_of_what_code_or_scripts_moved_into_temp() {
         ),
         ("python3 mv.py", false),
         ("bash clean.sh", false),
+        // pathlib: the receiver is the source.
+        (
+            "python3 -c \"from pathlib import Path; Path('/srv/work/a').rename('/tmp/r')\" && rm -rf /tmp/r",
+            true,
+        ),
+        (
+            "python3 -c \"import pathlib; pathlib.Path('/srv/work/a').replace('/tmp/r')\" && rm -rf /tmp/r/src",
+            true,
+        ),
+        (
+            "python3 -c \"from pathlib import Path; p = Path('/srv/work/a'); p.rename('/tmp/r')\" && rm -rf /tmp/r",
+            true,
+        ),
+        (
+            "python3 -c \"from pathlib import Path; (Path.home() / 'src').rename('/tmp/r')\" && rm -rf /tmp/r",
+            true,
+        ),
+        (
+            "python3 -c \"from pathlib import Path; Path.home().joinpath('src').rename('/tmp/r')\" && rm -rf /tmp/r",
+            true,
+        ),
+        (
+            "python3 -c \"from pathlib import Path; Path('/tmp/a').rename('/tmp/r')\" && rm -rf /tmp/r",
+            false,
+        ),
+        (
+            "python3 -c \"s = 'abc'.replace('a', '/tmp/r')\" && rm -rf /tmp/r",
+            false,
+        ),
+        // node fs renames.
+        (
+            "node -e \"require('fs').renameSync('/srv/work/a', '/tmp/r')\" && rm -rf /tmp/r",
+            true,
+        ),
+        (
+            "node -e \"const fs = require('fs'); fs.rename('/srv/work/a', '/tmp/r', () => {})\" && rm -rf /tmp/r",
+            true,
+        ),
+        (
+            "node -e \"require('fs').promises.rename('/srv/work/a', '/tmp/r')\" && rm -rf /tmp/r",
+            true,
+        ),
+        (
+            "node -e \"const fs = require('fs'); fs.renameSync('/srv/work/a', '/tmp/r'); fs.rmSync('/tmp/r', {recursive: true})\"",
+            true,
+        ),
+        (
+            "node -e \"require('fs').renameSync('/tmp/a', '/tmp/r')\" && rm -rf /tmp/r",
+            false,
+        ),
+        (
+            "node -e \"require('fs').renameSync('/srv/work/a', '/srv/work/b')\"",
+            false,
+        ),
     ];
     let mut fails = Vec::new();
     for (cmd, blocked) in cases {

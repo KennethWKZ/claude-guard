@@ -207,37 +207,46 @@ pub(super) fn code_deletes(lang: Lang, code: &str, inline: bool) -> Vec<String> 
     out
 }
 
-/// Python moves (`shutil.move(src, dst)`, `os.rename`, `os.replace`, and `move` imported from shutil) as `mv -- SRC DST`
-/// lines, so the shell rules see what the code moves into temp before a delete there (`moved_in`). A source the
-/// guard can't work out becomes `$unknown`, which counts as outside temp; a move to an unknown destination is left
-/// out. Rust only.
+/// Moves in code as `mv -- SRC DST` lines, so the shell rules see what the code moves into temp before a delete there
+/// (`moved_in`): Python `shutil.move(src, dst)`, `os.rename`, `os.replace`, `move` imported from shutil, and
+/// `Path(src).rename(dst)` / `.replace(dst)` (also on a name assigned from `Path(...)`); node `fs.renameSync(src, dst)`,
+/// `fs.rename`, `fs.promises.rename`. A source the guard can't work out becomes `$unknown`, which counts as outside
+/// temp; a move to an unknown destination is left out. Rust only.
 fn code_moves(lang: Lang, code: &str) -> Vec<String> {
-    static CALL: LazyLock<Regex> =
+    static PY_CALL: LazyLock<Regex> =
         LazyLock::new(|| re(r"(?:^|[^\w.])(?:shutil\s*\.\s*move|os\s*\.\s*(?:rename|replace))\b"));
-    static BARE: LazyLock<Regex> = LazyLock::new(|| re(r"(?:^|[^\w.])move\b"));
-    static IMPORTED: LazyLock<Regex> =
+    static PY_BARE: LazyLock<Regex> = LazyLock::new(|| re(r"(?:^|[^\w.])move\b"));
+    static PY_IMPORTED: LazyLock<Regex> =
         LazyLock::new(|| re(r"\bfrom\s+shutil\s+import\b[^\n]*\bmove\b"));
-    if lang != Lang::Python
-        || !["move", "rename", "replace"]
-            .iter()
-            .any(|w| code.contains(w))
-    {
+    static PY_PATH: LazyLock<Regex> =
+        LazyLock::new(|| re(r"(?:^|[^\w.])(?:pathlib\s*\.\s*)?Path\b"));
+    static PY_NAMED: LazyLock<Regex> =
+        LazyLock::new(|| re(r"(?:^|[^\w.])([A-Za-z_]\w*)\s*\.\s*(?:rename|replace)\b"));
+    static AFTER_CALL: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*\.\s*(?:rename|replace)\b"));
+    static NODE_CALL: LazyLock<Regex> =
+        LazyLock::new(|| re(r"(?:^|[^\w$])(?:renameSync|rename)\b"));
+    let words: &[&str] = match lang {
+        Lang::Python => &["move", "rename", "replace"],
+        Lang::Node => &["rename"],
+        _ => return Vec::new(),
+    };
+    if !words.iter().any(|w| code.contains(w)) {
         return Vec::new();
     }
+    // `normalize` unwraps `Path(...)`, so the pathlib forms are found in the code as written.
+    let raw = code;
+    let raw_in_str = string_mask(raw, lang);
     let code = normalize(code, lang);
     let in_str = string_mask(&code, lang);
     let env = values::strict(|| values::env_of(&code, lang));
-    let mut pats: Vec<&Regex> = vec![&CALL];
-    if IMPORTED.is_match(&code) {
-        pats.push(&BARE);
-    }
     let paths = |expr: &str| -> Option<Vec<String>> {
         let expr = expr.trim();
-        let expr = expr
-            .strip_prefix("src=")
-            .or_else(|| expr.strip_prefix("dst="))
+        let expr = ["src=", "dst=", "target="]
+            .iter()
+            .find_map(|k| expr.strip_prefix(k))
             .unwrap_or(expr);
-        let vals = values::strict(|| values::eval(expr, lang, &env, 0));
+        let expr = normalize(expr, lang);
+        let vals = values::strict(|| values::eval(&expr, lang, &env, 0));
         let mut out = Vec::new();
         for v in vals {
             let l = match v {
@@ -253,33 +262,127 @@ fn code_moves(lang: Lang, code: &str) -> Vec<String> {
         }
         (!out.is_empty()).then_some(out)
     };
-    let mut out = Vec::new();
-    for pat in pats {
-        for m in pat.find_iter(&code) {
-            let name_start = m.start()
-                + code[m.start()..]
-                    .find(|c: char| c.is_alphabetic() || c == '_')
-                    .unwrap_or(0);
-            if in_str.get(name_start).copied().unwrap_or(false) {
-                continue;
+    // The call's name starts outside a string literal.
+    let in_code = |m: &regex::Match| {
+        let name_start = m.start()
+            + code[m.start()..]
+                .find(|c: char| c.is_alphabetic() || c == '_')
+                .unwrap_or(0);
+        !in_str.get(name_start).copied().unwrap_or(false)
+    };
+    // (source expression, or None when unreadable; destination expression)
+    let mut moves: Vec<(Option<String>, String)> = Vec::new();
+    let two_args = |at: usize| -> Option<(String, String)> {
+        let parts = top_level_split(&call_args(&code, at, lang)?);
+        Some((parts.first()?.clone(), parts.get(1)?.clone()))
+    };
+    let raw_in_code = |m: &regex::Match| {
+        let name_start = m.start()
+            + raw[m.start()..]
+                .find(|c: char| c.is_alphabetic() || c == '_')
+                .unwrap_or(0);
+        !raw_in_str.get(name_start).copied().unwrap_or(false)
+    };
+    let one_arg = |at: usize| -> Option<String> {
+        let parts = top_level_split(&call_args(raw, at, lang)?);
+        (parts.len() == 1).then(|| parts[0].clone())
+    };
+    let mut handled: Vec<usize> = Vec::new();
+    match lang {
+        Lang::Python => {
+            let mut calls: Vec<&Regex> = vec![&PY_CALL];
+            if PY_IMPORTED.is_match(&code) {
+                calls.push(&PY_BARE);
             }
-            let Some(args) = call_args(&code, m.end(), lang) else {
-                continue;
-            };
-            let parts = top_level_split(&args);
-            let (Some(src), Some(dst)) = (parts.first(), parts.get(1)) else {
-                continue;
-            };
-            let Some(dsts) = paths(dst) else {
-                continue;
-            };
-            let srcs = paths(src).unwrap_or_else(|| vec!["$unknown".to_string()]);
-            for d in &dsts {
-                for s in &srcs {
-                    let line = shell_join(&["mv".into(), "--".into(), s.clone(), d.clone()]);
-                    if !out.contains(&line) {
-                        out.push(line);
+            for pat in calls {
+                for m in pat.find_iter(&code).filter(|m| in_code(m)) {
+                    if let Some((src, dst)) = two_args(m.end()) {
+                        moves.push((Some(src), dst));
                     }
+                }
+            }
+            // `Path(src).rename(dst)`: the receiver is the source.
+            for m in PY_PATH.find_iter(raw).filter(|m| raw_in_code(m)) {
+                let rest = &raw[m.end()..];
+                let open = m.end() + (rest.len() - rest.trim_start_matches([' ', '\t']).len());
+                let Some(inner) = call_args(raw, m.end(), lang) else {
+                    continue;
+                };
+                let close = open + 1 + inner.len();
+                if raw.get(close..close + 1) != Some(")") {
+                    continue;
+                }
+                let Some(after) = AFTER_CALL.find(&raw[close + 1..]) else {
+                    continue;
+                };
+                let at = close + 1 + after.end();
+                if let Some(dst) = one_arg(at) {
+                    handled.push(at);
+                    moves.push((Some(inner), dst));
+                }
+            }
+            // `p = Path(src)` ... `p.rename(dst)`.
+            for c in PY_NAMED.captures_iter(raw) {
+                let (Some(whole), Some(name)) = (c.get(0), c.get(1)) else {
+                    continue;
+                };
+                if !raw_in_code(&whole) || ["os", "shutil", "self"].contains(&name.as_str()) {
+                    continue;
+                }
+                let assigned = re(&format!(
+                    r"(?:^|[^\w.]){}\s*=\s*(?:pathlib\s*\.\s*)?Path\s*\(",
+                    regex::escape(name.as_str())
+                ));
+                let Some(a) = assigned.find(raw) else {
+                    continue;
+                };
+                let Some(dst) = one_arg(whole.end()) else {
+                    continue;
+                };
+                handled.push(whole.end());
+                let src = call_args(raw, a.end() - 1, lang);
+                moves.push((src, dst));
+            }
+            // Any other one-argument `.rename(dst)` / `.replace(dst)` in a statement that uses `Path`
+            // (`Path.home().joinpath("src").rename(dst)`, `(Path.home() / "src").rename(dst)`): from a source the guard
+            // can't read.
+            static METHOD: LazyLock<Regex> = LazyLock::new(|| re(r"\.\s*(?:rename|replace)\b"));
+            for m in METHOD.find_iter(raw) {
+                if handled.contains(&m.end()) || raw_in_str.get(m.start()).copied().unwrap_or(false)
+                {
+                    continue;
+                }
+                let stmt_start = raw[..m.start()].rfind([';', '\n']).map_or(0, |i| i + 1);
+                if !raw[stmt_start..m.start()].contains("Path") {
+                    continue;
+                }
+                if let Some(dst) = one_arg(m.end()) {
+                    moves.push((None, dst));
+                }
+            }
+        }
+        Lang::Node => {
+            for m in NODE_CALL.find_iter(&code).filter(|m| in_code(m)) {
+                if let Some((src, dst)) = two_args(m.end()) {
+                    moves.push((Some(src), dst));
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut out = Vec::new();
+    for (src, dst) in moves {
+        let Some(dsts) = paths(&dst) else {
+            continue;
+        };
+        let srcs = src
+            .and_then(|s| paths(&s))
+            .unwrap_or_else(|| vec!["$unknown".to_string()]);
+        for d in &dsts {
+            for s in &srcs {
+                let line = shell_join(&["mv".into(), "--".into(), s.clone(), d.clone()]);
+                if !out.contains(&line) {
+                    out.push(line);
                 }
             }
         }
