@@ -174,15 +174,11 @@ pub(super) fn created_tree(seg: &[String]) -> Option<String> {
 
 /// A worktree the agent may drop whatever it holds: in $TMPDIR or /tmp, or under a `.claude/worktrees` folder.
 fn throwaway_tree(at: &str) -> bool {
-    let real = std::fs::canonicalize(at)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| at.to_string());
-    let in_temp = real.starts_with("/private/tmp/")
-        || real
-            .strip_prefix("/private/var/folders/")
-            .and_then(|r| r.splitn(3, '/').nth(2))
-            .is_some_and(|r| r.starts_with("T/"));
-    in_temp || real.contains("/.claude/worktrees/")
+    in_temp(at)
+        || std::fs::canonicalize(at)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| at.to_string())
+            .contains("/.claude/worktrees/")
 }
 
 /// Forget cached outputs and the spent budget (start of a hook call).
@@ -453,7 +449,7 @@ pub(super) fn push_block(seg: &[String]) -> Option<String> {
 }
 
 /// What a discard overwrites: the working tree only (staged changes survive), or the index too.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Loses {
     Worktree,
     All,
@@ -504,6 +500,122 @@ pub(super) fn stash_saves(seg: &[String]) -> Option<Stashed> {
     })
 }
 
+/// A `git diff [HEAD] [-- PATHS] > FILE` just before: the patch of the changes it saved. `head`: against HEAD, so
+/// staged changes are in it too. `key`: the `-C` folders and global options it ran with.
+pub(super) struct DiffSaved {
+    head: bool,
+    /// Where the patch went, as written.
+    target: String,
+    args: Vec<String>,
+    key: String,
+}
+
+/// The `DiffSaved` of a `git diff` whose patch goes to a file (`>`/`>>`, not /dev/null); None for options that
+/// change what it prints (`--stat`, `--name-only`, a revision other than HEAD, ...).
+pub(super) fn diff_saves(seg: &[String]) -> Option<DiffSaved> {
+    let call = parse(seg)?;
+    if call.sub != "diff" {
+        return None;
+    }
+    let rest = &call.rest;
+    let at = rest
+        .iter()
+        .position(|w| matches!(w.as_str(), ">" | ">>" | ">|"))?;
+    if at > 0 && rest[at - 1].chars().all(|c| c.is_ascii_digit()) && rest[at - 1] != "1" {
+        return None;
+    }
+    let target = rest.get(at + 1)?;
+    if target == "/dev/null" {
+        return None;
+    }
+    let mut words: Vec<String> = rest[..at].to_vec();
+    words.extend(rest[at + 2..].iter().cloned());
+    let (mut head, mut paths, mut after) = (false, Vec::new(), false);
+    for w in &words {
+        if after {
+            paths.push(w.clone());
+        } else if w == "--" {
+            after = true;
+        } else if w == "HEAD" && !head && paths.is_empty() {
+            head = true;
+        } else if matches!(
+            w.as_str(),
+            "--binary" | "--no-color" | "--no-ext-diff" | "--full-index"
+        ) || w
+            .strip_prefix("-U")
+            .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
+            || w.starts_with("--unified=")
+        {
+        } else if w.starts_with('-') {
+            return None;
+        } else {
+            paths.push(w.clone());
+        }
+    }
+    let mut args: Vec<String> = Vec::new();
+    if head {
+        args.push("HEAD".into());
+    }
+    args.push("--".into());
+    args.extend(paths);
+    Some(DiffSaved {
+        head,
+        target: target.clone(),
+        args,
+        key: format!("{:?}{:?}", call.c_dirs, call.global),
+    })
+}
+
+/// Whether every file `paths`/`loses` would lose in each folder is in the saved patch, as text (not "Binary files
+/// differ"): `git diff --numstat` with the same arguments lists them.
+fn diff_covers(
+    saved: &DiffSaved,
+    dirs: &[String],
+    global: &[String],
+    paths: &[String],
+    loses: Loses,
+) -> bool {
+    if dirs.is_empty() || (loses == Loses::All && !saved.head) {
+        return false;
+    }
+    dirs.iter().all(|d| {
+        let Some(lost) = changed(d, global, paths, loses, false) else {
+            return false;
+        };
+        let Some(extra) = filter_overrides(d, global) else {
+            return false;
+        };
+        let mut args: Vec<&str> = vec!["diff", "--numstat", "--no-ext-diff", "--no-textconv"];
+        args.extend(saved.args.iter().map(String::as_str));
+        let Some(out) = spend().and_then(|limit| run_git(d, global, &extra, &args, limit)) else {
+            return false;
+        };
+        let text: Vec<&str> = out
+            .lines()
+            .filter(|l| !l.starts_with("-\t-\t"))
+            .filter_map(|l| l.splitn(3, '\t').nth(2))
+            .collect();
+        // A patch written over a file the discard restores is lost with it.
+        let into = saved
+            .target
+            .strip_prefix(&format!("{}/", d.trim_end_matches('/')))
+            .unwrap_or(&saved.target);
+        lost.iter().all(|f| text.contains(&f.as_str()) && f != into)
+    })
+}
+
+/// A folder in $TMPDIR or /tmp (after symlinks).
+fn in_temp(at: &str) -> bool {
+    let real = std::fs::canonicalize(at)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| at.to_string());
+    real.starts_with("/private/tmp/")
+        || real
+            .strip_prefix("/private/var/folders/")
+            .and_then(|r| r.splitn(3, '/').nth(2))
+            .is_some_and(|r| r.starts_with("T/"))
+}
+
 /// `stashed`: a whole-tree `git stash` joined to this command by `&&` in the same folder, so the tracked changes
 /// (and with `-u`/`-a` the untracked or ignored files) a discard would drop are already saved.
 pub(super) fn ask(
@@ -513,6 +625,7 @@ pub(super) fn ask(
     env_repo: bool,
     command: &str,
     stashed: Option<&Stashed>,
+    diffed: Option<&DiffSaved>,
 ) -> Option<String> {
     if seg
         .first()
@@ -550,6 +663,39 @@ pub(super) fn ask(
         };
         if saved {
             return None;
+        }
+    }
+    // A repository inside a temp folder holds nothing a delete there couldn't drop anyway.
+    let discards = matches!(
+        call.sub.as_str(),
+        "reset"
+            | "switch"
+            | "checkout"
+            | "restore"
+            | "read-tree"
+            | "checkout-index"
+            | "clean"
+            | "show"
+            | "cat-file"
+    );
+    if discards && call.global.is_empty() && !dirs.is_empty() && dirs.iter().all(|d| in_temp(d)) {
+        return None;
+    }
+    if let Some(saved) = diffed.filter(|s| s.key == format!("{:?}{:?}", call.c_dirs, call.global)) {
+        let rest = call.rest.as_slice();
+        let target = match call.sub.as_str() {
+            "reset" if has(rest, &["--hard"], None) => Some((Vec::new(), Loses::All)),
+            "checkout" => checkout_paths(rest, |p| {
+                dirs.first()
+                    .is_some_and(|d| std::path::Path::new(&format!("{d}/{p}")).exists())
+            }),
+            "restore" => restore_paths(rest),
+            _ => None,
+        };
+        if let Some((paths, loses)) = target {
+            if diff_covers(saved, &dirs, &call.global, &paths, loses) {
+                return None;
+            }
         }
     }
     // `GIT_CONFIG_PARAMETERS="'gc.pruneExpire'='now'"`, `GIT_CONFIG_KEY_0=gc.pruneExpire GIT_CONFIG_VALUE_0=now`.

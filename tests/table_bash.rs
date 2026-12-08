@@ -4701,7 +4701,12 @@ fn dotenv_loaders_of_safe_test_files() {
 /// lose, and that check never runs code the repository configures (a clean filter, core.fsmonitor).
 #[test]
 fn git_rules_check_the_working_tree() {
-    let root = format!("{}/claude-guard-git-rules-{}", tmpdir(), std::process::id());
+    // Outside temp: repositories in a temp folder never ask.
+    let root = format!(
+        "{}/claude-guard-git-rules-{}",
+        env!("CARGO_TARGET_TMPDIR"),
+        std::process::id()
+    );
     let _ = std::fs::remove_dir_all(&root);
     let git = |dir: &str, args: &[&str]| {
         let ok = Command::new("git")
@@ -5290,6 +5295,14 @@ fn git_worktree_remove_and_fresh_checkouts() {
     std::fs::write(format!("{root}/wt-ignored/ign/a"), "").unwrap();
     std::fs::write(format!("{repo}/.claude/worktrees/agent/f.txt"), "c\n").unwrap();
     std::fs::write(format!("{repo}/f.txt"), "d\n").unwrap();
+    let temp_repo = format!("{}/cg-temp-repo-{}", tmpdir(), std::process::id());
+    std::fs::create_dir_all(&temp_repo).unwrap();
+    git(&temp_repo, &["init", "-q"]);
+    std::fs::write(format!("{temp_repo}/f.txt"), "a\n").unwrap();
+    git(&temp_repo, &["add", "f.txt"]);
+    git(&temp_repo, &["commit", "-qm", "x"]);
+    std::fs::write(format!("{temp_repo}/f.txt"), "b\n").unwrap();
+    std::fs::write(format!("{temp_repo}/new.txt"), "u\n").unwrap();
     let cases: &[(String, &str)] = &[
         (
             format!("git worktree remove --force {root}/wt-dirty"),
@@ -5334,6 +5347,55 @@ fn git_worktree_remove_and_fresh_checkouts() {
             "ask",
         ),
         (format!("cd {root}/wt-dirty && git reset --hard"), "ask"),
+        // A patch of the changes saved to a file just before (`&&`) covers a checkout of those files.
+        (
+            format!("cd {root}/wt-dirty && git diff > {root}/p.patch && git checkout -- f.txt"),
+            "allow",
+        ),
+        (
+            format!(
+                "cd {root}/wt-dirty && git diff -- f.txt > {root}/p.patch && git checkout -- ."
+            ),
+            "allow",
+        ),
+        (
+            format!("cd {root}/wt-dirty && git diff HEAD > {root}/p.patch && git reset --hard"),
+            "allow",
+        ),
+        (
+            format!("cd {root}/wt-dirty && git diff > {root}/p.patch && git reset --hard"),
+            "ask",
+        ),
+        (
+            format!(
+                "cd {root}/wt-dirty && git diff --stat > {root}/p.patch && git checkout -- f.txt"
+            ),
+            "ask",
+        ),
+        (
+            format!("cd {root}/wt-dirty && git diff > /dev/null && git checkout -- f.txt"),
+            "ask",
+        ),
+        (
+            format!("cd {root}/wt-dirty && git diff > {root}/p.patch; git checkout -- f.txt"),
+            "ask",
+        ),
+        (
+            format!(
+                "cd {root}/wt-dirty && git diff -- other.txt > {root}/p.patch && git checkout -- f.txt"
+            ),
+            "ask",
+        ),
+        (
+            format!("cd {root}/wt-dirty && git diff > f.txt && git checkout -- f.txt"),
+            "ask",
+        ),
+        // A repository inside a temp folder: its discards don't ask.
+        (
+            format!("cd {temp_repo} && git reset --hard && git checkout -- . && git clean -fd"),
+            "allow",
+        ),
+        (format!("git -C {temp_repo} reset --hard"), "allow"),
     ];
     let mut fails = Vec::new();
     for (cmd, want) in cases {
@@ -5353,6 +5415,7 @@ fn git_worktree_remove_and_fresh_checkouts() {
         }
     }
     let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&temp_repo);
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 

@@ -4641,6 +4641,8 @@ fn check_mode(
         cd_var.then(|| shellvals::Values::new(&command, whole, &segs_seps, &mut no_files));
     // A whole-tree `git stash` and the folders it ran in, when the next command follows it with `&&`.
     let mut stashed: Option<(git_rules::Stashed, Vec<String>)> = None;
+    // A `git diff … > FILE` and the folders it ran in, when the next command follows it with `&&`.
+    let mut diff_saved: Option<(git_rules::DiffSaved, Vec<String>)> = None;
     for (k, (seg, sep)) in segs_seps.iter().enumerate() {
         if past_deadline() {
             return Ok(Some(deadline_reason()));
@@ -4665,9 +4667,17 @@ fn check_mode(
             .as_ref()
             .filter(|(_, at)| !env_repo && *at == here)
             .map(|(s, _)| s);
-        if let Some(r) = git_rules::ask(seg, tee, dirs, env_repo, &command, saved) {
+        let diffed = diff_saved
+            .as_ref()
+            .filter(|(_, at)| !env_repo && *at == here)
+            .map(|(s, _)| s);
+        if let Some(r) = git_rules::ask(seg, tee, dirs, env_repo, &command, saved, diffed) {
             note_ask(r);
         }
+        diff_saved = (sep == "&&")
+            .then(|| git_rules::diff_saves(seg))
+            .flatten()
+            .map(|s| (s, here.clone()));
         stashed = (sep == "&&")
             .then(|| git_rules::stash_saves(seg))
             .flatten()
