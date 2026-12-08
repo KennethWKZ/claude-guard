@@ -142,7 +142,12 @@ impl Level {
             })
             .ok()?;
         let segs = super::segments_with_seps(tokens.clone());
-        let groups = super::segment_groups(&tokens);
+        // Only a command with a group (`{ …; } | cmd`, `( … ) | cmd`) can send a group's output somewhere.
+        let groups = if tokens.iter().any(|t| t == "}" || t == ")") {
+            super::segment_groups(&tokens)
+        } else {
+            vec![None; segs.len()]
+        };
         let raw = Some(super::raw_segments(&tokens)).filter(|r| r.len() == segs.len());
         Some(Level {
             tokens,

@@ -2912,19 +2912,24 @@ fn archive_links(file: &str, words: &[String]) -> Option<Vec<(String, String)>> 
     Some(out)
 }
 
-/// The plain values and `for` word lists `command` gives the names `inner` uses, as shell text to put in front of it
+/// The plain values and `for` word lists the command gives (`vars`, `loops`) for the names `inner` uses, as shell text to put in front of it
 /// (`d=a_test; for t in x y; do :; done; `), so rules that read a command's own values see them in a wrapped command
 /// the shell expanded here. HOME and PATH stay out: the home has its own handling. Rust only.
-fn outer_values(command: &str, inner: &str) -> String {
+/// The command's plain values and `for` word lists (`infra::plain_vars`, `infra::loop_lists`).
+type OuterValues = (Vec<(String, String)>, Vec<(String, Vec<String>)>);
+
+fn outer_values(vars: &[(String, String)], loops: &[(String, Vec<String>)], inner: &str) -> String {
     static NAME: LazyLock<Regex> = LazyLock::new(|| re(r"\$\{?([A-Za-z_]\w*)"));
     let used: Vec<String> = NAME
         .captures_iter(inner)
         .map(|c| c[1].to_string())
         .filter(|n| n != "HOME" && n != "PATH")
         .collect();
-    let vars = infra::plain_vars(command);
+    if used.is_empty() {
+        return String::new();
+    }
     let mut out = String::new();
-    for (n, v) in &vars {
+    for (n, v) in vars {
         if used.contains(n)
             && !v.is_empty()
             && v.chars()
@@ -2933,8 +2938,8 @@ fn outer_values(command: &str, inner: &str) -> String {
             out.push_str(&format!("{n}={v}; "));
         }
     }
-    for (n, words) in infra::loop_lists(command) {
-        if used.contains(&n) && !vars.iter().any(|(v, _)| *v == n) {
+    for (n, words) in loops {
+        if used.contains(n) && !vars.iter().any(|(v, _)| v == n) {
             out.push_str(&format!("for {n} in {}; do :; done; ", words.join(" ")));
         }
     }
@@ -4108,6 +4113,8 @@ fn check_mode(
         }
     }
     // What wrappers run: `timeout 9 CMD`, `ssh HOST CMD`, `docker exec C CMD`, `su -c STRING`, `find -exec CMD`.
+    // The command's own values for them, read once (`outer_values`).
+    let mut outer: Option<OuterValues> = None;
     for (i, rs) in raw_segs.iter().enumerate() {
         let h = home_of(raw_homes.get(i).cloned().flatten());
         // A dotenv loader's command, with the database keys of the safe test files it loads in front, so the
@@ -4133,14 +4140,17 @@ fn check_mode(
             };
             nested.push((wrappers::shell_join(&words), Some(r)));
         }
-        let on_host = wrappers::expands_on_host(rs);
         nested.extend(wrappers::wrapped_commands(rs).into_iter().map(|s| {
             let r = RunHome::Rebuilt {
                 home: h.clone(),
                 command: judged_by.clone(),
             };
-            let s = if on_host {
-                outer_values(&command, &s) + &s
+            // Only a wrapped command that uses a variable needs the command's own values.
+            let s = if s.contains('$') && wrappers::expands_on_host(rs) {
+                let (vars, loops) = outer.get_or_insert_with(|| {
+                    (infra::plain_vars(&command), infra::loop_lists(&command))
+                });
+                outer_values(vars, loops, &s) + &s
             } else {
                 s
             };
