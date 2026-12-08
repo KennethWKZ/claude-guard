@@ -1804,6 +1804,212 @@ fn delete_target_unsafe(arg: &str, cwd: &Cwd, cds: &[String]) -> Result<bool, Cr
     Ok(bases.is_empty() && !rebuildable)
 }
 
+/// A path this command fills from outside temp (`moved_in`): the real path, and whether it is a symlink to the
+/// outside rather than moved content.
+struct MovedIn {
+    path: String,
+    link: bool,
+}
+
+/// The words of a simple command after its verb with redirections (`2>/dev/null`, `> log`) taken out.
+fn words_without_redirs(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        let fd = a.bytes().all(|b| b.is_ascii_digit())
+            && args.get(i + 1).is_some_and(|n| is_redirect_op(n));
+        if fd {
+            i += 1;
+            continue;
+        }
+        if is_redirect_op(a) {
+            i += 2;
+            continue;
+        }
+        if !is_redirect_word(a) {
+            out.push(a.clone());
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The real paths `arg` names: an absolute one (`~` and `$HOME` expanded) as it is, a relative one under each of
+/// `bases`. None when the guard can't tell (a variable, a substitution, a stack tilde).
+fn real_paths(arg: &str, bases: &[&str]) -> Result<Option<Vec<String>>, Crash> {
+    let p = home_path(arg);
+    if p.starts_with(['$', '`', '~']) || p.starts_with("__substitution__") {
+        return Ok(None);
+    }
+    if p.starts_with('/') {
+        return Ok(Some(vec![pyfs::realpath(&p).map_err(Crash)?]));
+    }
+    let mut out = Vec::new();
+    for b in bases {
+        out.push(pyfs::realpath(&format!("{}/{p}", b.trim_end_matches('/'))).map_err(Crash)?);
+    }
+    Ok(Some(out))
+}
+
+/// What this command moves or links into a temp folder from outside it, so a delete there reaches the original:
+/// `mv ~/src/r /tmp/r` (or `rsync --remove-source-files`) puts the work itself in temp, `ln -s ~/src/r /tmp/r` makes a
+/// way into it. The destination counts, or the moved name under it when it is a temp folder itself (`mv ~/r /tmp/`).
+/// A source the guard can't read (`"$f"`) counts as outside; rebuildable folders (`mv node_modules /tmp/nm`) and
+/// sources already in temp don't. Every simple command counts, also after the delete (a loop runs it again) and in
+/// strings it runs (`bash -c 'mv ...'`). Rust only.
+fn moved_in(
+    segs: &[(Vec<String>, String)],
+    cwd: &Cwd,
+    cds: &[String],
+    depth: usize,
+) -> Result<Vec<MovedIn>, Crash> {
+    let bases: Vec<&str> = cwd_str(cwd)
+        .into_iter()
+        .chain(cds.iter().map(String::as_str))
+        .collect();
+    let mut out = Vec::new();
+    for (seg, _) in segs {
+        if depth < 3 {
+            for inner in nested_commands(seg) {
+                if let Ok(tokens) = lex_lines(&inner) {
+                    out.extend(moved_in(&segments_with_seps(tokens), cwd, cds, depth + 1)?);
+                }
+            }
+        }
+        let verb = pyfs::basename(&seg[0]);
+        let link = match verb {
+            "mv" => false,
+            "rsync" if seg.iter().any(|w| w == "--remove-source-files") => false,
+            "ln" => {
+                let symbolic = seg[1..].iter().take_while(|w| w.as_str() != "--").any(|w| {
+                    w == "--symbolic"
+                        || (w.starts_with('-') && !w.starts_with("--") && w.contains('s'))
+                });
+                if !symbolic {
+                    continue;
+                }
+                true
+            }
+            _ => continue,
+        };
+        let words = words_without_redirs(&seg[1..]);
+        let mut operands = Vec::new();
+        let mut target_dir: Option<String> = None;
+        let mut ends = false;
+        let mut i = 0;
+        while i < words.len() {
+            let w = &words[i];
+            if !ends && w == "--" {
+                ends = true;
+            } else if !ends && (w == "-t" || w == "--target-directory") {
+                target_dir = words.get(i + 1).cloned();
+                i += 1;
+            } else if let Some(d) = w.strip_prefix("--target-directory=").filter(|_| !ends) {
+                target_dir = Some(d.to_string());
+            } else if !ends && w.starts_with('-') && w.len() > 1 {
+                // `-S SUFFIX` (ln) and rsync's options with values are written `--x=v`; others take none.
+                if verb == "ln" && w == "-S" {
+                    i += 1;
+                }
+            } else {
+                operands.push(w.clone());
+            }
+            i += 1;
+        }
+        let (srcs, dst): (Vec<String>, String) = match target_dir {
+            Some(d) => (operands, d),
+            None if operands.len() >= 2 => {
+                let d = operands.pop().unwrap_or_default();
+                (operands, d)
+            }
+            // `ln -s /far/r`: a link named r in the folder it runs in.
+            None if link && operands.len() == 1 => (operands, ".".to_string()),
+            None => continue,
+        };
+        let dirs = match real_paths(&dst, &bases)? {
+            Some(d) => d,
+            None => continue,
+        };
+        for d in dirs
+            .iter()
+            .filter(|d| TEMP_ITEM.is_match(d) || is_temp_root(d))
+        {
+            for src in &srcs {
+                let outside = if link {
+                    // A relative link target is read from the link's folder.
+                    let from = if is_temp_root(d) || dst.ends_with('/') || dst == "." {
+                        d.clone()
+                    } else {
+                        pyfs::dirname(d)
+                    };
+                    match real_paths(src, &[from.as_str()])? {
+                        Some(r) => r.iter().any(|r| !TEMP_ITEM.is_match(r)),
+                        None => true,
+                    }
+                } else {
+                    let p = home_path(src);
+                    p.starts_with(['$', '`', '~'])
+                        || p.starts_with("__substitution__")
+                        || delete_target_unsafe(src, cwd, cds)?
+                };
+                if !outside {
+                    continue;
+                }
+                let name = pyfs::basename(src.trim_end_matches('/'));
+                let path = if is_temp_root(d) || dst == "." {
+                    format!("{}/{name}", d.trim_end_matches('/'))
+                } else {
+                    d.clone()
+                };
+                out.push(MovedIn { path, link });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// $TMPDIR or /tmp itself, after symlinks.
+fn is_temp_root(real: &str) -> bool {
+    let real = real.trim_end_matches('/');
+    real == "/private/tmp" || TEMP_ROOT.is_match(real)
+}
+
+static TEMP_ROOT: LazyLock<Regex> = LazyLock::new(|| re(r"^/private/var/folders/[^/]+/[^/]+/T$"));
+
+/// Whether deleting `arg` (resolved against `bases`) reaches something `moved` put in temp from outside: moved
+/// content when the delete is it, under it or above it; a link only when the delete goes through it (`/tmp/r/src`,
+/// `/tmp/r/`), since removing the link itself or a folder holding it leaves the target alone.
+fn reaches_moved_in(arg: &str, bases: &[&str], moved: &[MovedIn]) -> Result<bool, Crash> {
+    if moved.is_empty() {
+        return Ok(false);
+    }
+    let Some(paths) = real_paths(arg, bases)? else {
+        return Ok(false);
+    };
+    let through = arg.ends_with('/');
+    Ok(paths.iter().any(|r| {
+        moved.iter().any(|m| {
+            let under = r.starts_with(&format!("{}/", m.path));
+            if m.link {
+                under || (through && *r == m.path)
+            } else {
+                under
+                    || *r == m.path
+                    || m.path.starts_with(&format!("{}/", r.trim_end_matches('/')))
+            }
+        })
+    }))
+}
+
+/// The reason to block a recursive delete of what the same command moved or linked into temp from outside it.
+fn moved_in_reason(paths: &[String]) -> String {
+    format!(
+        "recursive force delete outside temp dirs ({}): this command first moves or links it in from outside temp, so the delete reaches the original. Move it to the Trash instead (`trash <path>`, recoverable); delete only what you made in temp. If it must be deleted for good, ask the user to run it after checking the path.",
+        paths.join(", ")
+    )
+}
+
 /// The starting folders of a `find` that deletes what it matches (`-delete`, or `-exec`/`-execdir`/`-ok`/`-okdir`
 /// running `rm` with recursive and force flags); `.` when it names none. None for a find that deletes nothing.
 fn find_delete_starts(args: &[String]) -> Option<Vec<String>> {
@@ -2923,6 +3129,7 @@ fn check_mode(
     let mut disk: Vec<FileRun> = Vec::new();
     // Folders the command `cd`s to, for script paths relative to them (`cd sub && bash x.sh`).
     let cds = cd_targets(&segs, cwd);
+    let moved = moved_in(&segs, cwd, &cds, 0)?;
     if lines {
         // A script written in this command may hold this shell's expansion of `$HOME` or `~` (an unquoted heredoc,
         // `printf ~/x`): the home only applies when it names neither.
@@ -2985,9 +3192,21 @@ fn check_mode(
         let args = &seg[1..];
         // After a gating `cd DIR &&` a relative path is resolved against DIR alone; otherwise against the hook's cwd
         // and every `cd` target.
-        let unsafe_here = |a: &str| match seg_cds.get(k).cloned().flatten().filter(|_| gate_ok) {
-            Some(d) => delete_target_unsafe(a, &Cwd::Path(d), &[]),
+        let gated = seg_cds.get(k).cloned().flatten().filter(|_| gate_ok);
+        let unsafe_here = |a: &str| match &gated {
+            Some(d) => delete_target_unsafe(a, &Cwd::Path(d.clone()), &[]),
             None => delete_target_unsafe(a, cwd, &cds),
+        };
+        // Deletes that reach what this command moved or linked in from outside temp.
+        let into_moved = |a: &str| -> Result<bool, Crash> {
+            let bases: Vec<&str> = match &gated {
+                Some(d) => vec![d.as_str()],
+                None => cwd_str(cwd)
+                    .into_iter()
+                    .chain(cds.iter().map(String::as_str))
+                    .collect(),
+            };
+            reaches_moved_in(a, &bases, &moved)
         };
         if verb == "sudo" {
             if !ssm::server_mode() {
@@ -3018,6 +3237,7 @@ fn check_mode(
             {
                 let mut seen = HashSet::new();
                 let mut bad = Vec::new();
+                let mut moved_bad = Vec::new();
                 let mut operands = false;
                 for (i, a) in args.iter().enumerate() {
                     // A redirect's target (`2>/dev/null`, `> out.log`) is a file the shell opens, not one rm
@@ -3040,7 +3260,12 @@ fn check_mode(
                     }
                     if unsafe_here(a)? {
                         bad.push(a.clone());
+                    } else if into_moved(a)? {
+                        moved_bad.push(a.clone());
                     }
+                }
+                if !moved_bad.is_empty() && bad.is_empty() {
+                    block!(moved_in_reason(&moved_bad));
                 }
                 if !bad.is_empty() {
                     block!(format!(
@@ -3056,6 +3281,17 @@ fn check_mode(
                 for s in &starts {
                     if unsafe_here(s)? && !bad.contains(s) {
                         bad.push(s.clone());
+                    }
+                }
+                if bad.is_empty() {
+                    let mut moved_bad = Vec::new();
+                    for s in &starts {
+                        if into_moved(s)? && !moved_bad.contains(s) {
+                            moved_bad.push(s.clone());
+                        }
+                    }
+                    if !moved_bad.is_empty() {
+                        block!(moved_in_reason(&moved_bad));
                     }
                 }
                 if !bad.is_empty() {

@@ -3609,6 +3609,60 @@ fn relative_deletes_follow_the_hook_cwd() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
+/// A recursive delete of what the same command moved or symlinked into temp from outside it reaches the original:
+/// blocked, with its own reason. Deleting the link itself, a copy, or something already in temp stays allowed.
+#[test]
+fn deletes_of_what_was_moved_into_temp() {
+    let cases: &[(&str, bool)] = &[
+        ("mv ~/src/other-repo /tmp/r && rm -rf /tmp/r", true),
+        ("mv ~/src/other-repo /tmp/r; rm -rf /tmp/r/src", true),
+        ("mv ~/src/other-repo /tmp/ && rm -rf /tmp/other-repo", true),
+        (
+            "mv ~/src/other-repo /tmp/ && find /tmp/other-repo -delete",
+            true,
+        ),
+        ("mv ~/src/a /tmp/claude-x/a && rm -rf /tmp/claude-x", true),
+        ("mv -t /tmp/r ~/src/a && rm -rf /tmp/r/a", true),
+        ("mv ~/x /tmp/r 2>/dev/null && rm -rf /tmp/r", true),
+        ("mv \"$f\" /tmp/r && rm -rf /tmp/r", true),
+        ("bash -c 'mv ~/src/a /tmp/r' && rm -rf /tmp/r", true),
+        (
+            "rsync -a --remove-source-files ~/src/a/ /tmp/r/ && rm -rf /tmp/r",
+            true,
+        ),
+        ("ln -s ~/src/x /tmp/r && rm -rf /tmp/r/src", true),
+        ("ln -s ~/src/x /tmp/r; rm -rf /tmp/r/", true),
+        ("ln -sf ~/src/x /tmp/r && find /tmp/r/ -delete", true),
+        ("ln -s ../../srv/data /tmp/r && rm -rf /tmp/r/db", true),
+        ("ln -s ~/src/x /tmp/r && rm -rf /tmp/r", false),
+        (
+            "ln -s ~/src/x /tmp/claude-x/l && rm -rf /tmp/claude-x",
+            false,
+        ),
+        ("ln -s /tmp/a /tmp/b && rm -rf /tmp/b/x", false),
+        ("ln ~/f /tmp/f && rm -rf /tmp/f", false),
+        ("mv /tmp/a /tmp/b && rm -rf /tmp/b", false),
+        ("mv node_modules /tmp/nm && rm -rf /tmp/nm", false),
+        ("cp -r ~/src/x /tmp/r && rm -rf /tmp/r", false),
+        ("mv ~/src/a /tmp/r && rm -rf /tmp/other", false),
+    ];
+    let mut fails = Vec::new();
+    for (cmd, blocked) in cases {
+        let input = serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": "/workspace/project"})
+            .to_string();
+        let o = run(&["bash"], &input);
+        let got = o.stdout.contains("\"deny\"")
+            && o.stdout.contains("moves or links it in from outside temp");
+        if got != *blocked || (!blocked && !o.stdout.trim().is_empty()) {
+            fails.push(format!(
+                "cmd={cmd:?} want_block={blocked} got={}",
+                o.stdout.trim()
+            ));
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
 /// git discards and cleans ask only when `git status` (or `git clean --dry-run`) in the hook's cwd shows something to
 /// lose, and that check never runs code the repository configures (a clean filter, core.fsmonitor).
 #[test]

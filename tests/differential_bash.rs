@@ -179,6 +179,9 @@ const WRAPPED_TEMPLATES: &[&str] = &[
     "cd /tmp/x || rm -rf y",
     "(cd /tmp/x) && rm -rf y",
     "nice cd /tmp/x && rm -rf y",
+    "mv ~/src/r /tmp/r && rm -rf /tmp/r",
+    "ln -s ~/src/r /tmp/r && rm -rf /tmp/r/src",
+    "ln -s ~/src/r /tmp/r && rm -rf /tmp/r",
     "HOME=/tmp/h bash -c 'rm -rf ~/x'",
     "HOME=/srv/h bash -c 'rm -rf ~/x'",
     "HOME=/tmp/h bash -c \"rm -rf $HOME/x\"",
@@ -1596,9 +1599,20 @@ fn known_difference(
                 .captures(&o.stdout)
                 .map(|c| c[1].to_string())
         };
+        // Where both block, Rust names Python's targets plus any relative ones Python let through.
+        let more_relative = match (targets(reference), targets(rust)) {
+            (Some(p), Some(r)) => {
+                let p: Vec<&str> = p.split(", ").collect();
+                let r: Vec<&str> = r.split(", ").collect();
+                p.iter().all(|t| r.contains(t))
+                    && r.iter()
+                        .filter(|t| !p.contains(t))
+                        .all(|t| !t.starts_with(['/', '~', '$']))
+            }
+            _ => false,
+        };
         if reference.stdout.trim().is_empty()
-            || (reference.stdout.contains("recursive force delete")
-                && targets(reference) == targets(rust))
+            || (reference.stdout.contains("recursive force delete") && more_relative)
         {
             return Some("delete-safer-way");
         }

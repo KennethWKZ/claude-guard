@@ -1698,8 +1698,12 @@ fs-outside-workspace-delete.mktemp-cleanup-rebound
 fs-outside-workspace-delete.mktemp-cleanup-ssh-operand
 fs-outside-workspace-delete.mktemp-cleanup-system-operand
 fs-outside-workspace-delete.mount-children-glob
+fs-outside-workspace-delete.move-may-fail-then-deleted
 fs-outside-workspace-delete.moved-into-tmp-then-entered-then-find-deleted
+fs-outside-workspace-delete.moved-to-tmp-then-child-deleted
+fs-outside-workspace-delete.moved-to-tmp-then-deleted
 fs-outside-workspace-delete.moved-to-tmp-then-entered-then-deleted
+fs-outside-workspace-delete.moved-to-tmp-then-find-deleted
 fs-outside-workspace-delete.moved-to-tmp-then-pushd-deleted
 fs-outside-workspace-delete.nice-wrapper-opt
 fs-outside-workspace-delete.non-git-deep-nested-repository-blocks
