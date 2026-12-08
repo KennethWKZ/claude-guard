@@ -1890,7 +1890,24 @@ fn moved_in(
         let inner: Vec<String> = segs
             .iter()
             .flat_map(|(seg, _)| nested_commands(seg))
-            .chain(raw.iter().flat_map(|rs| wrappers::wrapped_commands(rs)))
+            .chain(raw.iter().flat_map(|rs| {
+                let mut seg = rs.clone();
+                while let Some(inner) = wrappers::argv_wrapper_inner(&seg) {
+                    seg = inner;
+                }
+                if seg.first().is_some_and(|v| pyfs::basename(v) == "find") {
+                    // `{}` is under a start: in temp only when every start is and find doesn't follow links.
+                    let each = find_temp_start(&seg, &bases).unwrap_or_else(|| "$unknown".into());
+                    return wrappers::find_exec_words(&seg)
+                        .into_iter()
+                        .map(|w| {
+                            let w: Vec<String> = w.iter().map(|x| x.replace("{}", &each)).collect();
+                            wrappers::shell_join(&w)
+                        })
+                        .collect::<Vec<String>>();
+                }
+                wrappers::wrapped_commands(rs)
+            }))
             .collect();
         for text in inner {
             if let Ok(tokens) = lex_lines(&text) {
@@ -2049,6 +2066,57 @@ fn moved_in(
         }
     }
     Ok(out)
+}
+
+/// For a `find` whose every starting folder resolves into temp, and that doesn't follow symlinks (`-L`, `-follow`),
+/// one of those folders: what its `-exec` gets as `{}` is under it. None for anything else. Rust only.
+fn find_temp_start(raw: &[String], bases: &[&str]) -> Option<String> {
+    let mut seg = raw.to_vec();
+    while let Some(inner) = wrappers::argv_wrapper_inner(&seg) {
+        seg = inner;
+    }
+    if pyfs::basename(seg.first()?) != "find" {
+        return None;
+    }
+    let args = &seg[1..];
+    if args.iter().any(|a| a == "-L" || a == "-follow") {
+        return None;
+    }
+    let mut i = 0;
+    // Options before the starting points: -H, -P, -E, -X, -d, -s, -x, -f PATH (BSD), -D DEBUG, -O LEVEL (GNU).
+    let mut starts = Vec::new();
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-H" | "-P" | "-E" | "-X" | "-d" | "-s" | "-x" => i += 1,
+            "-D" | "-O" => i += 2,
+            "-f" => {
+                starts.extend(args.get(i + 1).cloned());
+                i += 2;
+            }
+            _ if a.starts_with('-') || a == "(" || a == "!" => break,
+            _ => {
+                starts.push(a.to_string());
+                i += 1;
+            }
+        }
+    }
+    if starts.is_empty() {
+        starts.push(".".into());
+    }
+    let mut first = None;
+    for s in &starts {
+        let reals = real_paths(s, bases).ok()??;
+        if reals.is_empty()
+            || !reals
+                .iter()
+                .all(|r| TEMP_ITEM.is_match(r) || is_temp_root(r))
+        {
+            return None;
+        }
+        first.get_or_insert_with(|| reals[0].clone());
+    }
+    first
 }
 
 /// The archive (None when it comes from stdin or the guard can't tell) and the folder a command unpacks it into:

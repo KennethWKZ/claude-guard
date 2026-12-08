@@ -598,16 +598,50 @@ fn container_inner(seg: &[String]) -> Option<Vec<String>> {
     }
 }
 
+/// The words of each `-exec`/`-execdir`/`-ok`/`-okdir` command of a `find`, `{}` left in (`moved_in`). Rust only.
+pub(super) fn find_exec_words(seg: &[String]) -> Vec<Vec<String>> {
+    if seg.first().is_none_or(|v| pyfs::basename(v) != "find") {
+        return Vec::new();
+    }
+    let args = &seg[1..];
+    args.iter()
+        .enumerate()
+        .filter(|(_, a)| ["-exec", "-execdir", "-ok", "-okdir"].contains(&a.as_str()))
+        .map(|(i, _)| {
+            args[i + 1..]
+                .iter()
+                .take_while(|w| *w != "+" && *w != ";")
+                .cloned()
+                .collect::<Vec<String>>()
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
 /// `find ... -exec CMD... {} +`: each command, `{}` read as each start path.
 fn find_execs(seg: &[String]) -> Vec<String> {
     if pyfs::basename(&seg[0]) != "find" {
         return Vec::new();
     }
     let args = &seg[1..];
-    let starts: Vec<&String> = args
-        .iter()
-        .take_while(|a| !a.starts_with('-') && *a != "(" && *a != "!")
-        .collect();
+    // Options before the starting points: -H, -L, -P, -E, -X, -d, -s, -x, -f PATH (BSD), -D DEBUG, -O LEVEL (GNU).
+    let mut starts: Vec<&String> = Vec::new();
+    let mut k = 0;
+    while k < args.len() {
+        match args[k].as_str() {
+            "-H" | "-L" | "-P" | "-E" | "-X" | "-d" | "-s" | "-x" => k += 1,
+            "-D" | "-O" => k += 2,
+            "-f" => {
+                starts.extend(args.get(k + 1));
+                k += 2;
+            }
+            a if a.starts_with('-') || a == "(" || a == "!" => break,
+            _ => {
+                starts.push(&args[k]);
+                k += 1;
+            }
+        }
+    }
     let mut out = Vec::new();
     for (i, a) in args.iter().enumerate() {
         if !["-exec", "-execdir", "-ok", "-okdir"].contains(&a.as_str()) {

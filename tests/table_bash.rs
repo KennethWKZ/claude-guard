@@ -3929,6 +3929,19 @@ fn deletes_through_what_is_unpacked_or_linked_into_temp() {
         ("find /srv/work -name a -print0 | xargs -0 mv -t /tmp/r && rm -rf /tmp/r", true),
         ("ls | xargs -I{} mv {} /tmp/r && rm -rf /tmp/r", true),
         (r"find /tmp/a -name x -exec mv {} /tmp/r \; ; rm -rf /tmp/other", false),
+        // find's `{}` is in temp when every start is and find doesn't follow symlinks.
+        (r"find /tmp/a -name x -exec mv {} /tmp/r \; && rm -rf /tmp/r", false),
+        (r"find /tmp/a /tmp/b -exec mv {} /tmp/r \; && rm -rf /tmp/r", false),
+        (r"nice find /tmp/a -exec mv {} /tmp/r \; && rm -rf /tmp/r", false),
+        ("find -H /tmp/a -exec mv -t /tmp/r {} + && rm -rf /tmp/r", false),
+        (r"find /tmp/a -execdir mv {} /tmp/r \; && rm -rf /tmp/r", false),
+        (r"find /tmp/a -exec ln -s {} /tmp/l \; && rm -rf /tmp/l/x", false),
+        ("find -H /srv/work -exec mv -t /tmp/r {} + && rm -rf /tmp/r", true),
+        (r"find /tmp/a /srv/work -exec mv {} /tmp/r \; && rm -rf /tmp/r", true),
+        (r"find -L /tmp/a -exec mv {} /tmp/r \; && rm -rf /tmp/r", true),
+        (r"find /tmp/a -follow -exec mv {} /tmp/r \; && rm -rf /tmp/r", true),
+        (r"find /srv/work -exec ln -s {} /tmp/l \; && rm -rf /tmp/l/x", true),
+        ("find /tmp/a -print0 | xargs -0 mv -t /tmp/r && rm -rf /tmp/r", true),
     ]
     .iter()
     .map(|(c, b)| (c.to_string(), *b))
