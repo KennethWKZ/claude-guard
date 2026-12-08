@@ -4031,6 +4031,41 @@ pub fn emit(v: &Verdict) -> i32 {
 }
 
 #[cfg(test)]
+mod work_budget_tests {
+    use super::*;
+
+    /// Start a check as `check` does at depth 0, with `done` pieces already read and the clock `ago` in the past.
+    fn started(done: usize, ago: std::time::Duration) {
+        CHECKS.with(|c| c.set(done));
+        STARTED.with(|t| t.set(std::time::Instant::now().checked_sub(ago)));
+    }
+
+    #[test]
+    fn piece_limit_blocks_with_its_reason() {
+        started(MAX_CHECKS, std::time::Duration::ZERO);
+        let r = check_mode("ls", &Cwd::Falsy, 1, false, true).unwrap();
+        assert!(
+            r.as_deref()
+                .is_some_and(|r| r.contains("more nested commands, strings and scripts")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn deadline_blocks_with_its_reason() {
+        started(0, MAX_CHECK_TIME + std::time::Duration::from_secs(1));
+        let r = check_mode("ls", &Cwd::Falsy, 1, false, true).unwrap();
+        assert_eq!(r, Some(deadline_reason()));
+    }
+
+    #[test]
+    fn under_both_limits_a_plain_command_passes() {
+        started(MAX_CHECKS - 10, std::time::Duration::ZERO);
+        assert_eq!(check_mode("ls", &Cwd::Falsy, 1, false, true).unwrap(), None);
+    }
+}
+
+#[cfg(test)]
 mod crash_log_tests {
     use super::*;
 

@@ -2836,7 +2836,8 @@ fn nesting_and_work_budget() {
             o.stdout
         );
     }
-    // More pieces than one check reads: blocked with a plain reason, never left to time out.
+    // More pieces than one check reads: blocked, never left to time out. The piece limit usually fires first, but on
+    // a loaded machine the 10 s deadline can; both block, and the unit tests `work_budget_tests` pin each reason.
     let wide = format!(
         "echo {}",
         (0..12_000)
@@ -2846,8 +2847,12 @@ fn nesting_and_work_budget() {
     );
     let o = run(&["bash"], &bash_input(&wide));
     assert!(
-        o.stdout
-            .contains("more nested commands, strings and scripts"),
+        o.stdout.contains("\"deny\"")
+            && (o
+                .stdout
+                .contains("more nested commands, strings and scripts")
+                || o.stdout
+                    .contains("took longer to check than the guard allows")),
         "{}",
         o.stdout
     );
