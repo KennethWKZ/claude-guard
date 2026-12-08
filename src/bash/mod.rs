@@ -1923,15 +1923,71 @@ fn moved_in(
         }
     }
     let in_temp = |d: &String| TEMP_ITEM.is_match(d) || is_temp_root(d);
-    for (seg, _) in segs {
+    for (k, (seg, _)) in segs.iter().enumerate() {
         let verb = pyfs::basename(&seg[0]);
         let words = words_without_redirs(&seg[1..]);
+        if let Some(found) = mount_point(verb, &words) {
+            for d in real_paths(&found, &bases)?
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|d| in_temp(d))
+            {
+                out.push(MovedIn {
+                    path: d,
+                    kind: MovedKind::Moved,
+                });
+            }
+            continue;
+        }
+        if let Some((links, dest)) = git_checkout_links(verb, &words, &bases) {
+            let Some(dirs) = real_paths(&dest, &bases)? else {
+                continue;
+            };
+            for d in dirs.iter().filter(|d| in_temp(d)) {
+                match &links {
+                    Some(paths) => out.extend(paths.iter().map(|rel| MovedIn {
+                        path: format!("{}/{rel}", d.trim_end_matches('/')),
+                        kind: MovedKind::Link,
+                    })),
+                    None => out.push(MovedIn {
+                        path: d.clone(),
+                        kind: MovedKind::LinksBelow,
+                    }),
+                }
+            }
+            continue;
+        }
+        if let Some(names) = package_links(verb, &words) {
+            for base in &bases {
+                let Some(dirs) = real_paths(base, &[])? else {
+                    continue;
+                };
+                for d in dirs.iter().filter(|d| in_temp(d)) {
+                    let nm = format!("{}/node_modules", d.trim_end_matches('/'));
+                    match &names {
+                        Some(list) => out.extend(list.iter().map(|n| MovedIn {
+                            path: format!("{nm}/{n}"),
+                            kind: MovedKind::Link,
+                        })),
+                        None => out.push(MovedIn {
+                            path: nm.clone(),
+                            kind: MovedKind::LinksBelow,
+                        }),
+                    }
+                }
+            }
+            continue;
+        }
         if let Some((archive, dest)) = extraction(verb, &words) {
             let Some(dirs) = real_paths(&dest, &bases)? else {
                 continue;
             };
+            // An archive another command on the line writes is read as unknown: what's on disk now isn't it.
             let links = archive.as_deref().and_then(|a| {
                 let found = real_paths(a, &bases).ok()??;
+                if found.iter().any(|f| touched_by_others(f, segs, k, &bases)) {
+                    return None;
+                }
                 found.iter().find_map(|f| archive_links(f, &words))
             });
             for d in dirs.iter().filter(|d| in_temp(d)) {
@@ -1967,12 +2023,14 @@ fn moved_in(
                 for d in dirs.iter().filter(|d| in_temp(d)) {
                     let d = d.trim_end_matches('/');
                     for (src, suffixes) in &srcs {
+                        // A source another command on the line writes into or links: unknown, as for archives.
                         let found = match real_paths(src, &bases)? {
-                            Some(r) => r
-                                .iter()
-                                .map(|r| tree_links(r.trim_end_matches('/')))
-                                .collect::<Option<Vec<_>>>(),
-                            None => None,
+                            Some(r) if !r.iter().any(|r| touched_by_others(r, segs, k, &bases)) => {
+                                r.iter()
+                                    .map(|r| tree_links(r.trim_end_matches('/')))
+                                    .collect::<Option<Vec<_>>>()
+                            }
+                            _ => None,
                         };
                         let Some(found) = found else {
                             out.push(MovedIn {
@@ -2325,6 +2383,260 @@ fn link_copy(verb: &str, words: &[String]) -> Option<(CopySources, String)> {
         })
         .collect();
     Some((srcs, dst))
+}
+
+/// Whether a simple command other than `segs[k]` names `path` or something under it, except commands that only read,
+/// print or delete (`ls`, `cat`, `rm`, ...): one that may write it (`tar -czf`, `ln -s`, `cp`, `> file`) makes what's
+/// on disk now unreliable. Rust only.
+fn touched_by_others(path: &str, segs: &[(Vec<String>, String)], k: usize, bases: &[&str]) -> bool {
+    const CANT_WRITE: &[&str] = &[
+        "ls",
+        "cat",
+        "echo",
+        "printf",
+        "test",
+        "[",
+        "stat",
+        "du",
+        "wc",
+        "head",
+        "tail",
+        "grep",
+        "rg",
+        "file",
+        "less",
+        "true",
+        "sleep",
+        "cd",
+        "pwd",
+        "rm",
+        "rmdir",
+        "trash",
+        "unlink",
+        "shasum",
+        "sha256sum",
+        "md5",
+        "md5sum",
+    ];
+    let path = path.trim_end_matches('/');
+    segs.iter().enumerate().any(|(j, (s, _))| {
+        j != k
+            && !CANT_WRITE.contains(&pyfs::basename(&s[0]))
+            && s[1..].iter().any(|w| {
+                real_paths(w, bases).ok().flatten().is_some_and(|rs| {
+                    rs.iter().any(|r| {
+                        r.trim_end_matches('/') == path || r.starts_with(&format!("{path}/"))
+                    })
+                })
+            })
+    })
+}
+
+/// The mount point a command mounts something on, which then holds content from outside temp: `bindfs`, `sshfs`,
+/// `rclone mount|nfsmount`, `archivemount`, `squashfuse`, `fuse-zip`, `mount`, `mount_smbfs|nfs|afp|webdav`
+/// (the last word), and `hdiutil attach -mountpoint DIR`. Rust only.
+fn mount_point(verb: &str, words: &[String]) -> Option<String> {
+    let operands = |valued: &[&str]| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < words.len() {
+            let w = &words[i];
+            if valued.contains(&w.as_str()) {
+                i += 2;
+                continue;
+            }
+            if !w.starts_with('-') {
+                out.push(w.clone());
+            }
+            i += 1;
+        }
+        out
+    };
+    match verb {
+        "bindfs" | "sshfs" | "archivemount" | "squashfuse" | "fuse-zip" | "mount_smbfs"
+        | "mount_nfs" | "mount_afp" | "mount_webdav" | "mount_9p" => {
+            operands(&["-o", "-p", "-u", "-g", "-M", "-F"]).pop()
+        }
+        "mount" => {
+            let ops = operands(&["-o", "-t", "-F"]);
+            (ops.len() >= 2).then(|| ops.last().cloned()).flatten()
+        }
+        "rclone" => {
+            let ops = operands(&["--config", "--vfs-cache-mode", "--cache-dir", "--log-file"]);
+            matches!(ops.first().map(String::as_str), Some("mount" | "nfsmount"))
+                .then(|| ops.get(2).cloned())
+                .flatten()
+        }
+        "hdiutil" => {
+            (words.first().map(String::as_str) == Some("attach")).then_some(())?;
+            words
+                .iter()
+                .position(|w| w == "-mountpoint")
+                .and_then(|i| words.get(i + 1).cloned())
+        }
+        _ => None,
+    }
+}
+
+/// For `git clone [opts] REPO [DIR]` and `git worktree add [opts] PATH [COMMIT]`: the symlinks the checkout makes, as
+/// paths under it (every one counts: the guard doesn't read where they point), and the checkout folder. The links of
+/// a local repository come from `git ls-tree -r` of the branch or commit (read-only, under the guard's git budget);
+/// None (unknown) for a remote, unreadable or `--recurse-submodules` checkout, or one with more than 500 links.
+/// Rust only.
+fn git_checkout_links(
+    verb: &str,
+    words: &[String],
+    bases: &[&str],
+) -> Option<(Option<Vec<String>>, String)> {
+    if verb != "git" {
+        return None;
+    }
+    // Global options before the subcommand: -C DIR, -c NAME=VALUE, --git-dir=..., --work-tree=...
+    let mut i = 0;
+    let mut repo_dir: Option<String> = None;
+    while i < words.len() && words[i].starts_with('-') {
+        match words[i].as_str() {
+            "-C" => {
+                repo_dir = words.get(i + 1).cloned();
+                i += 2;
+            }
+            "-c" | "--git-dir" | "--work-tree" | "--namespace" => i += 2,
+            _ => i += 1,
+        }
+    }
+    let sub = words.get(i)?.as_str();
+    let rest = &words[i + 1..];
+    let positional = |valued: &[&str]| -> (Vec<String>, Vec<(String, String)>, Vec<String>) {
+        let (mut pos, mut vals, mut flags) = (Vec::new(), Vec::new(), Vec::new());
+        let mut j = 0;
+        while j < rest.len() {
+            let w = &rest[j];
+            if let Some((k, v)) = w.split_once('=').filter(|_| w.starts_with("--")) {
+                vals.push((k.to_string(), v.to_string()));
+            } else if valued.contains(&w.as_str()) {
+                vals.push((w.clone(), rest.get(j + 1).cloned().unwrap_or_default()));
+                j += 1;
+            } else if w.starts_with('-') {
+                flags.push(w.clone());
+            } else {
+                pos.push(w.clone());
+            }
+            j += 1;
+        }
+        (pos, vals, flags)
+    };
+    let (repo, dest, reference) = match sub {
+        "clone" => {
+            let (pos, vals, flags) = positional(&[
+                "-b",
+                "--branch",
+                "-o",
+                "--origin",
+                "-u",
+                "--upload-pack",
+                "--depth",
+                "--reference",
+                "--reference-if-able",
+                "--separate-git-dir",
+                "-c",
+                "--config",
+                "--template",
+                "-j",
+                "--jobs",
+                "--filter",
+                "--shallow-since",
+                "--shallow-exclude",
+                "--bundle-uri",
+                "--server-option",
+            ]);
+            let src = pos.first()?.clone();
+            let dest = pos.get(1).cloned().unwrap_or_else(|| {
+                pyfs::basename(src.trim_end_matches('/').trim_end_matches(".git")).to_string()
+            });
+            if flags
+                .iter()
+                .any(|f| f == "--recurse-submodules" || f == "--recursive")
+                || vals.iter().any(|(k, _)| k == "--recurse-submodules")
+            {
+                return Some((None, dest));
+            }
+            let branch = vals
+                .iter()
+                .find(|(k, _)| k == "-b" || k == "--branch")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| "HEAD".into());
+            let local = src.strip_prefix("file://").map(str::to_string).or_else(|| {
+                let scp = src.split_once(':').is_some_and(|(h, _)| !h.contains('/'));
+                (!src.contains("://") && !scp).then(|| src.clone())
+            });
+            (local, dest, branch)
+        }
+        "worktree" => {
+            if rest.first().map(String::as_str) != Some("add") {
+                return None;
+            }
+            let rest2 = &rest[1..];
+            let mut pos = Vec::new();
+            let mut j = 0;
+            while j < rest2.len() {
+                let w = &rest2[j];
+                if matches!(w.as_str(), "-b" | "-B" | "--reason") {
+                    j += 2;
+                    continue;
+                }
+                if !w.starts_with('-') {
+                    pos.push(w.clone());
+                }
+                j += 1;
+            }
+            let dest = pos.first()?.clone();
+            let commit = pos.get(1).cloned().unwrap_or_else(|| "HEAD".into());
+            (
+                Some(repo_dir.clone().unwrap_or_else(|| ".".into())),
+                dest,
+                commit,
+            )
+        }
+        _ => return None,
+    };
+    let links = repo.and_then(|r| {
+        let dir = real_paths(&r, bases).ok()??.into_iter().next()?;
+        let tree = git_rules::git_read(&dir, &["ls-tree", "-r", "--full-tree", &reference])?;
+        let mut out = Vec::new();
+        for line in tree.lines() {
+            let (meta, path) = line.split_once('\t')?;
+            if meta.starts_with("160000") {
+                // A submodule: what it checks out isn't read.
+                return None;
+            }
+            if meta.starts_with("120000") {
+                out.push(path.to_string());
+            }
+        }
+        (out.len() <= 500).then_some(out)
+    });
+    Some((links, dest))
+}
+
+/// The packages a link command puts into the project's `node_modules` as symlinks to elsewhere: `npm|pnpm|yarn|bun
+/// link|ln NAME...`; Some(None) when one is a path (`pnpm link ../lib`), whose package name isn't read. None for no
+/// names (`npm link` in a package links it globally, not into this project) and other commands. Rust only.
+fn package_links(verb: &str, words: &[String]) -> Option<Option<Vec<String>>> {
+    if !matches!(verb, "npm" | "pnpm" | "yarn" | "bun") {
+        return None;
+    }
+    let pos: Vec<&String> = words.iter().filter(|w| !w.starts_with('-')).collect();
+    if !matches!(pos.first().map(|s| s.as_str()), Some("link" | "ln")) || pos.len() < 2 {
+        return None;
+    }
+    let names: Vec<String> = pos[1..].iter().map(|s| s.to_string()).collect();
+    if names
+        .iter()
+        .any(|n| n.starts_with(['.', '/', '~']) || n.starts_with("file:") || n.starts_with("link:"))
+    {
+        return Some(None);
+    }
+    Some(Some(names))
 }
 
 /// The archive (None when it comes from stdin or the guard can't tell) and the folder a command unpacks it into:
@@ -4357,7 +4669,7 @@ fn check_mode(
                     return Ok(Some(r));
                 }
             }
-            scripts::Script::TooBig(f) => return Ok(Some(scripts::too_big_reason(&f))),
+            scripts::Script::TooBig(f, _) => return Ok(Some(scripts::too_big_reason(&f))),
             scripts::Script::Skip => {}
         }
     }

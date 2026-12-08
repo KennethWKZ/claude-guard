@@ -4270,6 +4270,335 @@ fn local_aws_test_deletes_skip_the_ask() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
+/// The next batch of moved-into-temp and test-database cases: copies in code that keep symlinks, archives and copy
+/// sources the same command writes, mounts, git checkouts, package links, archive libraries in code; and test-database
+/// wipes through `host.docker.internal`, container `-e` values, `MYSQL_HOST`/`MYSQL_TCP_PORT`, `--protocol=TCP`, big
+/// dumps, Laravel's `.env.<env>` and Rails' `database.yml`.
+#[test]
+fn next_batch_moves_and_test_db_cases() {
+    let dir = format!("{}/claude-guard-batch-{}", tmpdir(), std::process::id());
+    let _ = std::fs::remove_dir_all(&dir);
+    for d in [
+        "src/pkg",
+        "plain/pkg",
+        "repo/sub",
+        "laravel",
+        "rails/config",
+        "rails/bin",
+        "proj",
+    ] {
+        std::fs::create_dir_all(format!("{dir}/{d}")).unwrap();
+    }
+    std::os::unix::fs::symlink("/srv/outside", format!("{dir}/src/pkg/home")).unwrap();
+    std::fs::write(format!("{dir}/plain/pkg/f"), "x").unwrap();
+    std::fs::write(format!("{dir}/plain.tar"), "").unwrap();
+    let sh = |c: &str| {
+        std::process::Command::new("/bin/sh")
+            .args(["-c", c])
+            .current_dir(&dir)
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    assert!(sh("tar -cf plain.tar -C plain pkg"));
+    // A local repo with a committed symlink; hooks off so no global hook runs.
+    assert!(sh(
+        "cd repo && git init -q && ln -s /srv/outside lnk && echo x > sub/f \
+         && git -c core.hooksPath=/dev/null add -A \
+         && git -c core.hooksPath=/dev/null -c user.name=t -c user.email=t@example.invalid commit -qm t"
+    ));
+    std::fs::write(format!("{dir}/laravel/artisan"), "").unwrap();
+    std::fs::write(
+        format!("{dir}/laravel/.env.testing"),
+        "APP_ENV=testing\nDB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_PORT=3307\nDB_DATABASE=app_test\nAPP_KEY=base64:x\n",
+    )
+    .unwrap();
+    std::fs::write(
+        format!("{dir}/laravel/.env.ci"),
+        "DB_HOST=127.0.0.1\nDB_PORT=3307\nDB_DATABASE=app\n",
+    )
+    .unwrap();
+    std::fs::write(
+        format!("{dir}/laravel/.env.mem"),
+        "DB_CONNECTION=sqlite\nDB_DATABASE=:memory:\n",
+    )
+    .unwrap();
+    std::fs::write(format!("{dir}/rails/bin/rails"), "").unwrap();
+    std::fs::write(
+        format!("{dir}/rails/config/database.yml"),
+        "default: &default\n  adapter: mysql2\n  host: 127.0.0.1\n  port: 3307\n\n\
+         test:\n  <<: *default\n  database: app_test\n\n\
+         development:\n  <<: *default\n  database: app_dev\n\n\
+         erb:\n  <<: *default\n  database: <%= ENV.fetch(\"TEST_DB\") { \"app_erb_test\" } %>\n\n\
+         multi:\n  primary:\n    <<: *default\n    database: app_test\n  cache:\n    <<: *default\n    database: app_cache\n",
+    )
+    .unwrap();
+    let filler = "INSERT INTO t VALUES (1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');\n"
+        .repeat(7000);
+    std::fs::write(
+        format!("{dir}/big_ok.sql"),
+        format!("CREATE DATABASE IF NOT EXISTS app_test;\nUSE app_test;\nDROP TABLE IF EXISTS t;\n{filler}"),
+    )
+    .unwrap();
+    std::fs::write(
+        format!("{dir}/big_bad.sql"),
+        format!("USE app_test;\n{filler}USE other_db;\nDROP TABLE users;\n"),
+    )
+    .unwrap();
+    const MOVED: &str = "moves or links it in from outside temp";
+    // (cwd under dir, command, verdict: "" allow, "ask", or a deny reason part)
+    let cases: &[(&str, &str, &str)] = &[
+        // 1: copies in code that keep symlinks.
+        (
+            "",
+            r#"python3 -c "import shutil; shutil.copytree('src', '/tmp/r', symlinks=True)" && rm -rf /tmp/r/pkg/home/data"#,
+            MOVED,
+        ),
+        (
+            "",
+            r#"python3 -c "import shutil; shutil.copytree('src', '/tmp/r')" && rm -rf /tmp/r/pkg/home/data"#,
+            "",
+        ),
+        (
+            "",
+            r#"node -e "require('fs').cpSync('src', '/tmp/r', {recursive: true})" && rm -rf /tmp/r/pkg/home/data"#,
+            MOVED,
+        ),
+        (
+            "",
+            r#"node -e "require('fs').cpSync('src', '/tmp/r', {recursive: true, dereference: true})" && rm -rf /tmp/r/pkg/home/data"#,
+            "",
+        ),
+        (
+            "",
+            r#"ruby -e "require 'fileutils'; FileUtils.cp_r('src', '/tmp/r')" && rm -rf /tmp/r/src/pkg/home/data"#,
+            MOVED,
+        ),
+        (
+            "",
+            r#"perl -MFile::Copy::Recursive=dircopy -e 'dircopy("src", "/tmp/r")' && rm -rf /tmp/r/pkg/home/data"#,
+            MOVED,
+        ),
+        // 2: an archive or copy source another command on the line writes.
+        (
+            "",
+            "tar -cf plain.tar src && tar -xf plain.tar -C /tmp/x && rm -rf /tmp/x/pkg/home/data",
+            MOVED,
+        ),
+        (
+            "",
+            "tar -xf plain.tar -C /tmp/x && rm -rf /tmp/x/pkg/home/data",
+            "",
+        ),
+        (
+            "",
+            "ln -s /srv/outside plain/pkg/l && cp -R plain /tmp/r && rm -rf /tmp/r/plain/pkg/l/x",
+            MOVED,
+        ),
+        ("", "cp -R plain /tmp/r && rm -rf /tmp/r/plain/pkg/l/x", ""),
+        (
+            "",
+            "ls plain && cp -R plain /tmp/r && rm -rf /tmp/r/plain/pkg/l/x",
+            "",
+        ),
+        // 3: mounts.
+        ("", "bindfs ~/src /tmp/m && rm -rf /tmp/m/x", MOVED),
+        ("", "bindfs ~/src /tmp/m && rm -rf /tmp/m", MOVED),
+        (
+            "",
+            "sshfs host.example.invalid:/srv /tmp/m -o reconnect && rm -rf /tmp/m/a",
+            MOVED,
+        ),
+        (
+            "",
+            "hdiutil attach x.dmg -mountpoint /tmp/m && rm -rf /tmp/m/a",
+            MOVED,
+        ),
+        (
+            "",
+            "rclone mount remote:bucket /tmp/m --daemon && rm -rf /tmp/m/a",
+            MOVED,
+        ),
+        ("", "bindfs ~/src /tmp/m && rm -rf /tmp/other", ""),
+        // 4: git checkouts.
+        ("", "git clone repo /tmp/c && rm -rf /tmp/c/lnk/x", MOVED),
+        ("", "git clone repo /tmp/c && rm -rf /tmp/c/sub/x", ""),
+        (
+            "",
+            "git clone https://example.invalid/r.git /tmp/c && rm -rf /tmp/c/a/b",
+            MOVED,
+        ),
+        (
+            "",
+            "git clone https://example.invalid/r.git /tmp/c && rm -rf /tmp/c/node_modules",
+            "",
+        ),
+        (
+            "",
+            "git clone --recurse-submodules repo /tmp/c && rm -rf /tmp/c/sub/x",
+            MOVED,
+        ),
+        (
+            "",
+            "git -C repo worktree add /tmp/w && rm -rf /tmp/w/lnk/x",
+            MOVED,
+        ),
+        (
+            "",
+            "git -C repo worktree add /tmp/w && rm -rf /tmp/w/sub/x",
+            "",
+        ),
+        // 5: package links into a temp project.
+        (
+            "proj",
+            "npm link mylib && rm -rf node_modules/mylib/src",
+            MOVED,
+        ),
+        (
+            "proj",
+            "npm link mylib && rm -rf node_modules/other/src",
+            "",
+        ),
+        ("proj", "pnpm link ../lib && rm -rf node_modules/x/y", MOVED),
+        ("proj", "npm link && rm -rf node_modules/a/b", ""),
+        // 6: archive libraries in code.
+        (
+            "",
+            r#"node -e "require('tar').x({file: 'a.tgz', cwd: '/tmp/x'})" && rm -rf /tmp/x/a/b"#,
+            MOVED,
+        ),
+        (
+            "",
+            r#"node -e "new (require('adm-zip'))('a.zip').extractAllTo('/tmp/x')" && rm -rf /tmp/x/a/b"#,
+            MOVED,
+        ),
+        (
+            "",
+            r#"node -e "const extract = require('extract-zip'); extract('a.zip', { dir: '/tmp/x' })" && rm -rf /tmp/x/a/b"#,
+            MOVED,
+        ),
+        (
+            "",
+            r#"php -r '$p = new PharData("a.tar"); $p->extractTo("/tmp/x");' && rm -rf /tmp/x/a/b"#,
+            MOVED,
+        ),
+        (
+            "",
+            r#"php -r '$p = new PharData("a.tar"); $p->extractTo("/tmp/x");' && rm -rf /tmp/x"#,
+            "",
+        ),
+        // Test DB 1: host.docker.internal and container -e values.
+        (
+            "",
+            "docker exec -e DB_HOST=host.docker.internal -e DB_PORT=3307 -e DB_DATABASE=app_test app php artisan migrate:fresh",
+            "",
+        ),
+        (
+            "",
+            "docker compose exec -e DB_PORT=3307 -e DB_DATABASE=app_test app php artisan migrate:fresh",
+            "",
+        ),
+        (
+            "",
+            "docker exec -e DB_PORT=3307 app php artisan migrate:fresh",
+            "ask",
+        ),
+        (
+            "",
+            "mysql -h host.docker.internal -P3307 -e 'DROP DATABASE app_test'",
+            "",
+        ),
+        (
+            "",
+            "aws dynamodb delete-table --table-name app_test --endpoint-url http://host.docker.internal:8000",
+            "",
+        ),
+        // Test DB 4: client environment and --protocol=TCP.
+        (
+            "",
+            "MYSQL_HOST=127.0.0.1 MYSQL_TCP_PORT=3307 mysql -e 'DROP DATABASE app_test'",
+            "",
+        ),
+        (
+            "",
+            "MYSQL_TCP_PORT=3307 mysql -e 'DROP DATABASE app_test'",
+            "ask",
+        ),
+        (
+            "",
+            "mysql --protocol=TCP -hlocalhost -P3307 -e 'DROP DATABASE app_test'",
+            "",
+        ),
+        (
+            "",
+            "mysql -hlocalhost -P3307 -e 'DROP DATABASE app_test'",
+            "ask",
+        ),
+        // Test DB 5: big dumps.
+        ("", "mysql -h127.0.0.1 -P3307 app_test < big_ok.sql", ""),
+        ("", "mysql -h127.0.0.1 -P3307 < big_ok.sql", ""),
+        ("", "mysql -h127.0.0.1 -P3307 app_test < big_bad.sql", "ask"),
+        // Test DB 2: Laravel's .env.<env>.
+        ("laravel", "php artisan migrate:fresh --env=testing", ""),
+        (
+            "laravel",
+            "APP_ENV=testing php artisan migrate:fresh --seed",
+            "",
+        ),
+        (
+            "laravel",
+            "DB_DATABASE=app php artisan migrate:fresh --env=testing",
+            "ask",
+        ),
+        ("laravel", "php artisan migrate:fresh --env=ci", "ask"),
+        ("laravel", "php artisan migrate:fresh --env=missing", "ask"),
+        ("laravel", "php artisan migrate:fresh --env=mem", ""),
+        ("laravel", "php artisan migrate:fresh", "ask"),
+        // Test DB 3: Rails' database.yml.
+        ("rails", "RAILS_ENV=test bin/rails db:drop", ""),
+        ("rails", "bin/rails db:drop -e test", ""),
+        ("rails", "RAILS_ENV=test bin/rake db:reset", ""),
+        ("rails", "RAILS_ENV=development bin/rails db:drop", "ask"),
+        ("rails", "RAILS_ENV=erb bin/rails db:drop", ""),
+        (
+            "rails",
+            "TEST_DB=prod RAILS_ENV=erb bin/rails db:drop",
+            "ask",
+        ),
+        ("rails", "RAILS_ENV=multi bin/rails db:drop", "ask"),
+        ("rails", "bin/rails db:drop", "ask"),
+    ];
+    let mut fails = Vec::new();
+    for (sub, cmd, want) in cases {
+        let cwd = if sub.is_empty() {
+            dir.clone()
+        } else {
+            format!("{dir}/{sub}")
+        };
+        let input =
+            serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": cwd})
+                .to_string();
+        let o = run(&["bash"], &input);
+        let ok = match *want {
+            "" => o.stdout.trim().is_empty(),
+            "ask" => o.stdout.contains("\"ask\""),
+            w => o.stdout.contains("\"deny\"") && o.stdout.contains(w),
+        };
+        if !ok {
+            fails.push(format!(
+                "cwd={sub:?} cmd={cmd:?} want={want:?} got={}",
+                o.stdout.trim()
+            ));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        fails.is_empty(),
+        "{} failed:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+}
+
 /// git discards and cleans ask only when `git status` (or `git clean --dry-run`) in the hook's cwd shows something to
 /// lose, and that check never runs code the repository configures (a clean filter, core.fsmonitor).
 #[test]

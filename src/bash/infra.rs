@@ -189,7 +189,7 @@ fn segment_db(
     let seg = &segs[k].0;
     let (tool, args) = tool_words(seg);
     if let Some(w) = wipe_command(tool, args) {
-        if framework_on_local_test(tool, args, whole) {
+        if framework_on_local_test(tool, args, seg, whole, read) {
             return None;
         }
         return Some(w);
@@ -208,14 +208,26 @@ fn segment_db(
     let (texts, too_big) = client_texts(segs, k, whole, lang, read);
     if matches!(name, "mysql" | "mariadb") {
         let names = Names::of(whole);
+        // Redirections (`< dump.sql`) are the shell's, not the client's options or database.
+        let args = &super::strip_redirs(args);
         let (_, _, operands, db) = mysql_options(args);
         let no_default = db.is_none() && operands.is_empty();
+        // A file too big to read whole is scanned for the databases it names (`big_sql_names`).
+        let big = match &too_big {
+            None => Some((true, false)),
+            Some((_, path)) => big_sql_names(path, &names),
+        };
         // With no default database, some text must name a test one.
-        if local_test(name, args, &names)
-            && texts.iter().all(|t| names_test_dbs_only(t, &names, false))
-            && (!no_default || texts.iter().any(|t| names_test_dbs_only(t, &names, true)))
-        {
-            return None;
+        if let Some((big_test_only, big_named)) = big {
+            if local_test(name, args, &names)
+                && big_test_only
+                && texts.iter().all(|t| names_test_dbs_only(t, &names, false))
+                && (!no_default
+                    || big_named
+                    || texts.iter().any(|t| names_test_dbs_only(t, &names, true)))
+            {
+                return None;
+            }
         }
     }
     let found = texts.iter().find_map(|t| match lang {
@@ -226,7 +238,7 @@ fn segment_db(
     });
     match (found, too_big) {
         (Some(f), _) => Some(format!("{name}: {f}")),
-        (None, Some(f)) => Some(format!(
+        (None, Some((f, _))) => Some(format!(
             "{name}: {f} is over {} KiB, too big to check",
             MAX_SCRIPT / 1024
         )),
@@ -269,7 +281,7 @@ fn client_texts(
     whole: &str,
     lang: Lang,
     read: &mut dyn FnMut(&str) -> Script,
-) -> (Vec<String>, Option<String>) {
+) -> (Vec<String>, Option<(String, std::path::PathBuf)>) {
     let seg = &segs[k].0;
     let mut texts: Vec<String> = seg[1..].to_vec();
     let mut files: Vec<String> = Vec::new();
@@ -319,8 +331,8 @@ fn client_texts(
             read_count += 1;
             match read(&f) {
                 Script::Text(t, _) => texts.push(t),
-                Script::TooBig(f) => {
-                    too_big.get_or_insert(f);
+                Script::TooBig(f, path) => {
+                    too_big.get_or_insert((f, path));
                 }
                 Script::Skip => {}
             }
@@ -377,6 +389,42 @@ pub(super) fn plain_vars(command: &str) -> Vec<(String, String)> {
     out.into_iter().filter_map(|(n, v)| Some((n, v?))).collect()
 }
 
+/// The command's plain variables (`plain_vars`) plus the ones a container command passes in with `-e NAME=value` /
+/// `--env NAME=value` (`docker exec -e DB_PORT=3307 app php artisan …`), and every name it assigns at all. A name given
+/// two different values counts as assigned but unknown. Rust only.
+pub(super) fn env_vars(command: &str) -> (Vec<(String, String)>, Vec<String>) {
+    static ENV_FLAG: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r#"(?:^|\s)(?:-e|--env)(?:\s+|=)(['"]?)([A-Z_][A-Z0-9_]*)=([^\s'"$`\\]*)(['"]?)(?:\s|$)"#,
+        )
+    });
+    let mut vars = plain_vars(command);
+    let mut assigned: Vec<String> = super::shellvals::assignments(command)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    let containers = ["docker", "podman", "nerdctl", "compose", "sail"]
+        .iter()
+        .any(|w| command.contains(w));
+    if containers {
+        let mut bad: Vec<String> = Vec::new();
+        for c in ENV_FLAG.captures_iter(command) {
+            let (name, value) = (c[2].to_string(), c[3].to_string());
+            if c[1] != c[4] {
+                bad.push(name.clone());
+            }
+            assigned.push(name.clone());
+            match vars.iter().find(|(n, _)| *n == name) {
+                Some((_, v)) if *v != value => bad.push(name),
+                Some(_) => {}
+                None => vars.push((name, value)),
+            }
+        }
+        vars.retain(|(n, _)| !bad.contains(n));
+    }
+    (vars, assigned)
+}
+
 /// The word lists of the command's `for NAME in WORD…; do` loops, as plain text; a list with a word the shell
 /// expands (`$x`, `$(…)`, a glob, quotes inside) is left out, and so is a name looped over twice.
 pub(super) fn loop_lists(command: &str) -> Vec<(String, Vec<String>)> {
@@ -412,7 +460,7 @@ pub(super) struct Names {
 
 impl Names {
     pub(super) fn of(command: &str) -> Self {
-        let vars = plain_vars(command);
+        let vars = env_vars(command).0;
         let loops = loop_lists(command);
         let both = |n: &str| vars.iter().any(|(v, _)| v == n) && loops.iter().any(|(l, _)| l == n);
         Names {
@@ -439,6 +487,14 @@ impl Names {
         vec![word.to_string()]
     }
 
+    /// The plain value the command gives `name` once, if any.
+    fn var(&self, name: &str) -> Option<String> {
+        self.vars
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+    }
+
     /// Whether every value the word may take is `value`.
     fn always(&self, word: &str, value: &str) -> bool {
         self.values(word).iter().all(|v| v == value)
@@ -455,6 +511,19 @@ impl Names {
 /// drops). Values the command sets (`-D "$S"` after `S=app_test`, or each word of `for S in a_test b_test`) count.
 fn local_test(name: &str, args: &[String], names: &Names) -> bool {
     let (host, port, operands, db) = mysql_options(args);
+    // The client reads MYSQL_HOST and MYSQL_TCP_PORT when the command line gives none.
+    let host = host.or_else(|| names.var("MYSQL_HOST"));
+    let port = port.or_else(|| names.var("MYSQL_TCP_PORT"));
+    // `localhost` means the socket, unless `--protocol=TCP` sends it to the port.
+    let tcp = args.iter().enumerate().any(|(i, a)| {
+        a.strip_prefix("--protocol=")
+            .or_else(|| {
+                (a == "--protocol")
+                    .then(|| args.get(i + 1).map(String::as_str))
+                    .flatten()
+            })
+            .is_some_and(|v| v.eq_ignore_ascii_case("tcp"))
+    });
     let db = if name == "mysqladmin" {
         let at = operands.iter().position(|o| drop_word(o));
         match at.and_then(|i| operands.get(i + 1)) {
@@ -464,7 +533,10 @@ fn local_test(name: &str, args: &[String], names: &Names) -> bool {
     } else {
         db.or_else(|| operands.first().cloned())
     };
-    names.always(host.as_deref().unwrap_or(""), "127.0.0.1")
+    let h = host.as_deref().unwrap_or("");
+    (names.always(h, "127.0.0.1")
+        || names.always(h, "host.docker.internal")
+        || (tcp && names.always(h, "localhost")))
         && names.always(port.as_deref().unwrap_or(""), "3307")
         && db.is_none_or(|d| names.test_db(&d))
 }
@@ -476,7 +548,13 @@ fn local_test(name: &str, args: &[String], names: &Names) -> bool {
 /// `127.0.0.1`, no `_SOCKET` or `_URL` of its own, and every `…_DATABASE` the command sets ending `_test`. A variable
 /// given two values counts as unknown. Cloud and Postgres wipes are not covered: the shared container is MySQL.
 /// Rust only.
-fn framework_on_local_test(tool: &str, args: &[String], whole: &str) -> bool {
+fn framework_on_local_test(
+    tool: &str,
+    args: &[String],
+    seg: &[String],
+    whole: &str,
+    read: &mut dyn FnMut(&str) -> Script,
+) -> bool {
     const FRAMEWORKS: &[&str] = &[
         "artisan",
         "rails",
@@ -501,17 +579,68 @@ fn framework_on_local_test(tool: &str, args: &[String], whole: &str) -> bool {
     if !FRAMEWORKS.contains(&tool) {
         return false;
     }
-    let vars = plain_vars(whole);
-    let assigned: Vec<String> = super::shellvals::assignments(whole)
-        .into_iter()
-        .map(|(n, _)| n)
-        .collect();
+    let (vars, assigned) = env_vars(whole);
+    let flag = |names: &[&str]| -> Option<String> {
+        args.iter().enumerate().find_map(|(i, a)| {
+            names.iter().find_map(|n| {
+                a.strip_prefix(&format!("{n}="))
+                    .map(str::to_string)
+                    .or_else(|| (a == n).then(|| args.get(i + 1).cloned()).flatten())
+            })
+        })
+    };
+    let cmd_var = |name: &str| vars.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
+    // Rails: the environment's entry in config/database.yml decides on its own (`rails_test_config`).
+    if matches!(tool, "rails" | "rake") && !assigned.iter().any(|n| n == "DATABASE_URL") {
+        let env = cmd_var("RAILS_ENV").or_else(|| {
+            (tool == "rails")
+                .then(|| flag(&["-e", "--environment"]))
+                .flatten()
+        });
+        if let Some(env) = env {
+            let root = seg
+                .iter()
+                .find(|w| pyfs::basename(w) == tool && w.contains('/'))
+                .map(|w| pyfs::dirname(&pyfs::dirname(w)))
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| ".".into());
+            return rails_test_config(&root, &env, &cmd_var, read);
+        }
+    }
+    // Laravel: `--env=X` or `APP_ENV=X` loads `.env.X` next to artisan; its DB keys count after the command's own.
+    let mut file_vars: Vec<(String, String)> = Vec::new();
+    let mut file_unknown: Vec<String> = Vec::new();
+    if tool == "artisan" {
+        if let Some(env) = flag(&["--env"]).or_else(|| cmd_var("APP_ENV")) {
+            let dir = seg
+                .iter()
+                .find(|w| pyfs::basename(w) == "artisan" && w.contains('/'))
+                .map(|w| pyfs::dirname(w))
+                .unwrap_or_else(|| ".".into());
+            let file = if dir == "." {
+                format!(".env.{env}")
+            } else {
+                format!("{dir}/.env.{env}")
+            };
+            match read(&file) {
+                Script::Text(text, _) => (file_vars, file_unknown) = env_file_db_keys(&text),
+                // Without it Laravel reads `.env`, which the guard doesn't read.
+                _ => return false,
+            }
+        }
+    }
     // A name assigned but not as one plain value (twice, or built by the shell): unknown.
     let value = |name: &str| -> Option<Option<String>> {
         match vars.iter().find(|(n, _)| n == name) {
             Some((_, v)) => Some(Some(v.clone())),
             None if assigned.iter().any(|n| n == name) => None,
-            None => Some(None),
+            None if file_unknown.iter().any(|n| n == name) => None,
+            None => Some(
+                file_vars
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, v)| v.clone()),
+            ),
         }
     };
     // Every `…_DATABASE` set to a plain value is a test one; any set otherwise is unknown.
@@ -522,15 +651,6 @@ fn framework_on_local_test(tool: &str, args: &[String], whole: &str) -> bool {
     if !all_set_dbs_test {
         return false;
     }
-    let flag = |names: &[&str]| -> Option<String> {
-        args.iter().enumerate().find_map(|(i, a)| {
-            names.iter().find_map(|n| {
-                a.strip_prefix(&format!("{n}="))
-                    .map(str::to_string)
-                    .or_else(|| (a == n).then(|| args.get(i + 1).cloned()).flatten())
-            })
-        })
-    };
     let url = flag(&["--url", "--database-url", "-u"]).or_else(|| value("DATABASE_URL").flatten());
     if let Some(u) = url {
         return local_test_url(&u);
@@ -540,6 +660,18 @@ fn framework_on_local_test(tool: &str, args: &[String], whole: &str) -> bool {
     }
     if tool != "artisan" {
         return false;
+    }
+    // The default connection reads DB_*; another driver (`DB_CONNECTION=sqlite`) can't be checked here, except an
+    // in-memory sqlite database, which lives in the test process only.
+    if flag(&["--database"]).is_none() {
+        match value("DB_CONNECTION") {
+            None => return false,
+            Some(Some(c)) if c == "sqlite" => {
+                return value("DB_DATABASE") == Some(Some(":memory:".into()));
+            }
+            Some(Some(c)) if !matches!(c.as_str(), "mysql" | "mariadb") => return false,
+            _ => {}
+        }
     }
     let conn = flag(&["--database"]).map_or_else(|| "DB".to_string(), |c| c.to_ascii_uppercase());
     let get = |suffix: &str| value(&format!("{conn}_{suffix}"));
@@ -554,9 +686,255 @@ fn framework_on_local_test(tool: &str, args: &[String], whole: &str) -> bool {
     };
     port.as_deref() == Some("3307")
         && db.is_some_and(|d| test_db(&d))
-        && host.is_none_or(|h| h == "127.0.0.1")
+        && host.is_none_or(|h| h == "127.0.0.1" || h == "host.docker.internal")
         && socket.is_none()
         && url.is_none_or(|u| local_test_url(&u))
+}
+
+/// The database keys of a dotenv file (`…_HOST`, `…_PORT`, `…_DATABASE`, `…_SOCKET`, `…_URL`, `DB_CONNECTION`), plain
+/// values only, and the names of those whose value it builds (`${OTHER}`, `$X`): unknown. Nothing else is kept, and the
+/// values never leave this check. Rust only.
+fn env_file_db_keys(text: &str) -> (Vec<(String, String)>, Vec<String>) {
+    let (mut vars, mut unknown) = (Vec::new(), Vec::new());
+    for line in text.lines() {
+        let line = line.trim();
+        let line = line.strip_prefix("export ").unwrap_or(line).trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let k = k.trim();
+        let wanted = k == "DB_CONNECTION"
+            || ["_HOST", "_PORT", "_DATABASE", "_SOCKET", "_URL"]
+                .iter()
+                .any(|s| k.ends_with(s));
+        if !wanted
+            || !k
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        {
+            continue;
+        }
+        let v = v.trim();
+        let v = if let Some(q) = v
+            .strip_prefix('"')
+            .and_then(|r| r.split_once('"'))
+            .map(|(a, _)| a)
+        {
+            q.to_string()
+        } else if let Some(q) = v
+            .strip_prefix('\'')
+            .and_then(|r| r.split_once('\''))
+            .map(|(a, _)| a)
+        {
+            q.to_string()
+        } else {
+            v.split(" #").next().unwrap_or("").trim().to_string()
+        };
+        if v.contains('$') {
+            unknown.push(k.to_string());
+        } else {
+            vars.retain(|(n, _): &(String, String)| n != k);
+            vars.push((k.to_string(), v));
+        }
+    }
+    (vars, unknown)
+}
+
+/// A value in the YAML subset `config/database.yml` uses: a scalar, a mapping, or something the guard doesn't read.
+#[derive(Clone)]
+enum Yaml {
+    Scalar(String),
+    Map(Vec<(String, Yaml)>),
+    Unknown,
+}
+
+impl Yaml {
+    fn get(&self, key: &str) -> Option<&Yaml> {
+        match self {
+            Yaml::Map(m) => m.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+}
+
+/// Parses the YAML subset a Rails `database.yml` uses: `key: value`, nested blocks by indent, `&anchor`, `*alias` and
+/// `<<: *alias` merges (explicit keys win), comments, quoted scalars. Lists and flow collections read as `Unknown`.
+/// Rust only.
+fn parse_yaml_subset(text: &str) -> Yaml {
+    let lines: Vec<(usize, &str)> = text
+        .lines()
+        .map(|l| (l.len() - l.trim_start().len(), l.trim_end()))
+        .filter(|(_, l)| {
+            let t = l.trim_start();
+            !t.is_empty() && !t.starts_with('#') && t != "---"
+        })
+        .collect();
+    let mut anchors: Vec<(String, Yaml)> = Vec::new();
+    fn block(
+        lines: &[(usize, &str)],
+        i: &mut usize,
+        indent: usize,
+        anchors: &mut Vec<(String, Yaml)>,
+    ) -> Yaml {
+        let mut merged: Vec<(String, Yaml)> = Vec::new();
+        let mut own: Vec<(String, Yaml)> = Vec::new();
+        while *i < lines.len() {
+            let (ind, raw) = lines[*i];
+            if ind < indent {
+                break;
+            }
+            if ind > indent {
+                return Yaml::Unknown;
+            }
+            let t = raw.trim_start();
+            if t.starts_with("- ") || t == "-" {
+                return Yaml::Unknown;
+            }
+            let Some((k, v)) = t.split_once(':') else {
+                return Yaml::Unknown;
+            };
+            let k = k.trim().trim_matches(['"', '\'']).to_string();
+            let v = v.split(" #").next().unwrap_or("").trim();
+            *i += 1;
+            if k == "<<" {
+                let Some(name) = v.strip_prefix('*') else {
+                    return Yaml::Unknown;
+                };
+                match anchors
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, y)| y.clone())
+                {
+                    Some(Yaml::Map(m)) => merged.extend(m),
+                    _ => return Yaml::Unknown,
+                }
+                continue;
+            }
+            let (anchor, v) = match v.strip_prefix('&') {
+                Some(r) => {
+                    let (name, rest) = r.split_once(' ').unwrap_or((r, ""));
+                    (Some(name.to_string()), rest.trim())
+                }
+                None => (None, v),
+            };
+            let value = if v.is_empty() {
+                let child = lines.get(*i).map(|(n, _)| *n).unwrap_or(0);
+                if child > indent {
+                    block(lines, i, child, anchors)
+                } else {
+                    Yaml::Scalar(String::new())
+                }
+            } else if let Some(name) = v.strip_prefix('*') {
+                anchors
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, y)| y.clone())
+                    .unwrap_or(Yaml::Unknown)
+            } else if v.starts_with(['[', '{', '|', '>']) {
+                Yaml::Unknown
+            } else {
+                let unq = v
+                    .strip_prefix('"')
+                    .and_then(|r| r.strip_suffix('"'))
+                    .or_else(|| v.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')))
+                    .unwrap_or(v);
+                Yaml::Scalar(unq.to_string())
+            };
+            if let Some(a) = anchor {
+                anchors.push((a, value.clone()));
+            }
+            own.push((k, value));
+        }
+        merged.extend(own);
+        Yaml::Map(merged)
+    }
+    let mut i = 0;
+    let first = lines.first().map(|(n, _)| *n).unwrap_or(0);
+    block(&lines, &mut i, first, &mut anchors)
+}
+
+/// A `database.yml` scalar with its ERB resolved from the command's own variables: `<%= ENV["X"] %>`,
+/// `<%= ENV.fetch("X") { "d" } %>`, `<%= ENV.fetch("X", "d") %>`, `<%= ENV["X"] || "d" %>`. None for other ERB, or
+/// a variable the command doesn't set with no literal default.
+fn erb_value(v: &str, var: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    static ERB: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r#"^<%=\s*ENV(?:\[\s*['"](\w+)['"]\s*\]|\.fetch\(\s*['"](\w+)['"]\s*(?:,\s*['"]?([^'")]*)['"]?\s*)?\))\s*(?:\{\s*['"]?([^'"}]*)['"]?\s*\}|\|\|\s*['"]?([^'"%]*?)['"]?)?\s*%>$"#,
+        )
+    });
+    if !v.contains("<%") {
+        return Some(v.to_string());
+    }
+    let c = ERB.captures(v.trim())?;
+    let name = c.get(1).or_else(|| c.get(2))?.as_str();
+    var(name).or_else(|| {
+        c.get(3)
+            .or_else(|| c.get(4))
+            .or_else(|| c.get(5))
+            .map(|m| m.as_str().trim().to_string())
+    })
+}
+
+/// Whether the `env` entry of `<root>/config/database.yml` points only at the shared local test MySQL: each
+/// configuration (one, or every one of a multi-database entry) a `url` that `local_test_url` accepts, or adapter
+/// `mysql2`/`trilogy`/`mysql`, host `127.0.0.1` or `host.docker.internal`, port 3307, a `_test` database and no socket.
+/// Rust only.
+fn rails_test_config(
+    root: &str,
+    env: &str,
+    var: &dyn Fn(&str) -> Option<String>,
+    read: &mut dyn FnMut(&str) -> Script,
+) -> bool {
+    let file = if root == "." {
+        "config/database.yml".to_string()
+    } else {
+        format!("{root}/config/database.yml")
+    };
+    let Script::Text(text, _) = read(&file) else {
+        return false;
+    };
+    let yaml = parse_yaml_subset(&text);
+    let Some(entry) = yaml.get(env) else {
+        return false;
+    };
+    let scalar = |cfg: &Yaml, key: &str| -> Option<Option<String>> {
+        match cfg.get(key) {
+            None => Some(None),
+            Some(Yaml::Scalar(v)) => erb_value(v, var).map(Some),
+            Some(_) => None,
+        }
+    };
+    let one = |cfg: &Yaml| -> bool {
+        let get = |k: &str| scalar(cfg, k);
+        if let Some(Some(u)) = get("url") {
+            return local_test_url(&u);
+        }
+        let (Some(adapter), Some(host), Some(port), Some(db), Some(socket), Some(None)) = (
+            get("adapter"),
+            get("host"),
+            get("port"),
+            get("database"),
+            get("socket"),
+            get("url"),
+        ) else {
+            return false;
+        };
+        adapter.is_some_and(|a| matches!(a.as_str(), "mysql2" | "trilogy" | "mysql"))
+            && host.is_some_and(|h| h == "127.0.0.1" || h == "host.docker.internal")
+            && port.as_deref() == Some("3307")
+            && db.is_some_and(|d| test_db(&d))
+            && socket.is_none_or(|s| s.is_empty())
+    };
+    match entry {
+        Yaml::Map(m) if !m.is_empty() && m.iter().all(|(_, v)| matches!(v, Yaml::Map(_))) => {
+            m.iter().all(|(_, v)| one(v))
+        }
+        Yaml::Map(_) => one(entry),
+        _ => false,
+    }
 }
 
 /// Whether a database URL is MySQL on 127.0.0.1:3307 with a `_test` database: `mysql://user:pw@127.0.0.1:3307/app_test`
@@ -568,6 +946,43 @@ fn local_test_url(url: &str) -> bool {
         )
     });
     URL.captures(url.trim()).is_some_and(|c| test_db(&c[1]))
+}
+
+/// For an SQL file too big to read whole (up to 64 MiB), read in 1 MiB pieces that overlap by 4 KiB: whether every
+/// database it switches to, drops or names a table in is a test one, and whether it names one at all. None when it
+/// can't be read or is bigger still. Rust only.
+fn big_sql_names(path: &std::path::Path, names: &Names) -> Option<(bool, bool)> {
+    use std::io::Read;
+    const MAX: u64 = 64 * 1024 * 1024;
+    const PIECE: usize = 1024 * 1024;
+    const OVERLAP: usize = 4096;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX {
+        return None;
+    }
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut carry: Vec<u8> = Vec::new();
+    let mut buf = vec![0u8; PIECE];
+    let (mut test_only, mut named) = (true, false);
+    loop {
+        if super::past_deadline() {
+            return None;
+        }
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        let mut piece = std::mem::take(&mut carry);
+        piece.extend_from_slice(&buf[..n]);
+        let text = String::from_utf8_lossy(&piece);
+        test_only &= names_test_dbs_only(&text, names, false);
+        named |= names_test_dbs_only(&text, names, true);
+        if !test_only {
+            return Some((false, named));
+        }
+        carry = piece[piece.len().saturating_sub(OVERLAP)..].to_vec();
+    }
+    Some((test_only, named))
 }
 
 fn test_db(name: &str) -> bool {
@@ -1019,13 +1434,10 @@ fn pulumi_subcommand(args: &[String]) -> (&str, &[String]) {
 /// `s3://BUCKET` operands. No name it can read, `--cli-input-json|yaml`, or a value the command builds: not covered.
 /// Rust only.
 pub(super) fn aws_local_test(args: &[String], command: &str) -> bool {
-    static LOOPBACK: LazyLock<Regex> =
-        LazyLock::new(|| re(r"^https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:/.*)?$"));
-    let vars = plain_vars(command);
-    let assigned: Vec<String> = super::shellvals::assignments(command)
-        .into_iter()
-        .map(|(n, _)| n)
-        .collect();
+    static LOOPBACK: LazyLock<Regex> = LazyLock::new(|| {
+        re(r"^https?://(?:localhost|127\.0\.0\.1|\[::1\]|host\.docker\.internal)(?::\d+)?(?:/.*)?$")
+    });
+    let (vars, assigned) = env_vars(command);
     let var = |n: &str| -> Option<Option<String>> {
         match vars.iter().find(|(v, _)| v == n) {
             Some((_, v)) => Some(Some(v.clone())),

@@ -216,38 +216,97 @@ enum TreeOp {
     Link,
     /// `(archive, dir)`: unpacks an archive into dir.
     Extract,
+    /// `(src, dst)`: copies a tree keeping its symlinks, src's contents into dst.
+    CopyContents,
+    /// `(src, dst)`: copies a tree keeping its symlinks, into dst or a folder named after src under it.
+    CopyNamed,
+}
+
+/// What a call's argument text must hold, or must not, for it to count (`copytree(..., symlinks=True)`).
+#[derive(Clone, Copy)]
+enum Cond {
+    Always,
+    Needs(&'static str),
+    Lacks(&'static str),
+    NeedsLacks(&'static str, &'static str),
+}
+
+impl Cond {
+    fn holds(self, args: &str) -> bool {
+        let has = |p: &str| re(p).is_match(args);
+        match self {
+            Cond::Always => true,
+            Cond::Needs(n) => has(n),
+            Cond::Lacks(l) => !has(l),
+            Cond::NeedsLacks(n, l) => has(n) && !has(l),
+        }
+    }
 }
 
 /// The calls in a language's code that move, link or unpack, each with the order its first two arguments come in.
-fn tree_calls(lang: Lang, code: &str) -> Vec<(&'static str, TreeOp)> {
+fn tree_calls(lang: Lang, code: &str) -> Vec<(&'static str, TreeOp, Cond)> {
     match lang {
         Lang::Python => {
             let mut v = vec![
                 (
                     r"(?:^|[^\w.])(?:shutil\s*\.\s*move|os\s*\.\s*(?:renames|rename|replace))\b",
                     TreeOp::Move,
+                    Cond::Always,
                 ),
-                (r"(?:^|[^\w.])os\s*\.\s*symlink\b", TreeOp::Link),
+                (
+                    r"(?:^|[^\w.])os\s*\.\s*symlink\b",
+                    TreeOp::Link,
+                    Cond::Always,
+                ),
                 (
                     r"(?:^|[^\w.])(?:shutil\s*\.\s*)?unpack_archive\b",
                     TreeOp::Extract,
+                    Cond::Always,
+                ),
+                (
+                    r"(?:^|[^\w.])(?:shutil\s*\.\s*)?copytree\b",
+                    TreeOp::CopyContents,
+                    Cond::Needs(r"\bsymlinks\s*=\s*True\b"),
                 ),
             ];
             if re(r"\bfrom\s+shutil\s+import\b[^\n]*\bmove\b").is_match(code) {
-                v.push((r"(?:^|[^\w.])move\b", TreeOp::Move));
+                v.push((r"(?:^|[^\w.])move\b", TreeOp::Move, Cond::Always));
             }
             v
         }
         Lang::Node => {
             let mut v = vec![
-                (r"(?:^|[^\w$])(?:renameSync|rename)\b", TreeOp::Move),
-                (r"(?:^|[^\w$])(?:symlinkSync|symlink)\b", TreeOp::Link),
+                (
+                    r"(?:^|[^\w$])(?:renameSync|rename)\b",
+                    TreeOp::Move,
+                    Cond::Always,
+                ),
+                (
+                    r"(?:^|[^\w$])(?:symlinkSync|symlink)\b",
+                    TreeOp::Link,
+                    Cond::Always,
+                ),
+                (
+                    r"(?:\.\s*(?:cpSync|cp)|(?:^|[^\w$.])cpSync)\b",
+                    TreeOp::CopyContents,
+                    Cond::NeedsLacks(r"\brecursive\b", r"\bdereference\s*:\s*true\b"),
+                ),
             ];
             if code.contains("fs-extra") {
-                v.push((r"(?:^|[^\w$])(?:moveSync|move)\b", TreeOp::Move));
+                v.push((
+                    r"(?:^|[^\w$])(?:moveSync|move)\b",
+                    TreeOp::Move,
+                    Cond::Always,
+                ));
+                v.push((
+                    r"(?:^|[^\w$])(?:copySync|copy)\b",
+                    TreeOp::CopyContents,
+                    Cond::Lacks(r"\bdereference\s*:\s*true\b"),
+                ));
                 v.push((
                     r"(?:^|[^\w$])(?:ensureSymlinkSync|ensureSymlink|createSymlinkSync|createSymlink)\b",
                     TreeOp::Link,
+                Cond::Always,
                 ));
             }
             v
@@ -256,34 +315,64 @@ fn tree_calls(lang: Lang, code: &str) -> Vec<(&'static str, TreeOp)> {
             (
                 r"(?:^|[^\w])(?:FileUtils\s*(?:\.|::)\s*(?:mv|move)|File\s*(?:\.|::)\s*rename)\b",
                 TreeOp::Move,
+                Cond::Always,
             ),
             (
                 r"(?:^|[^\w])(?:File\s*(?:\.|::)\s*symlink|FileUtils\s*(?:\.|::)\s*(?:ln_sf|ln_s|symlink))\b",
                 TreeOp::Link,
+                Cond::Always,
+            ),
+            (
+                r"(?:^|[^\w])FileUtils\s*(?:\.|::)\s*cp_r\b",
+                TreeOp::CopyNamed,
+                Cond::Always,
+            ),
+            (
+                r"(?:^|[^\w])FileUtils\s*(?:\.|::)\s*copy_entry\b",
+                TreeOp::CopyContents,
+                Cond::Always,
             ),
         ],
         // File::Copy may be loaded on the command line (`perl -MFile::Copy`), out of the code's sight; a
         // two-argument `move` is taken as its move either way.
         Lang::Perl => vec![
-            (r"(?:^|[^\w$@%&>:])(?:CORE::)?rename\b", TreeOp::Move),
+            (
+                r"(?:^|[^\w$@%&>:])(?:CORE::)?rename\b",
+                TreeOp::Move,
+                Cond::Always,
+            ),
             (
                 r"(?:^|[^\w$@%&>:])(?:File::Copy::)?(?:move|mv)\b",
                 TreeOp::Move,
+                Cond::Always,
             ),
-            (r"(?:^|[^\w$@%&>:])(?:CORE::)?symlink\b", TreeOp::Link),
+            (
+                r"(?:^|[^\w$@%&>:])(?:CORE::)?symlink\b",
+                TreeOp::Link,
+                Cond::Always,
+            ),
+            (
+                r"(?:^|[^\w$@%&>:])(?:File::Copy::Recursive::)?(?:dircopy|rcopy)\b",
+                TreeOp::CopyContents,
+                Cond::Always,
+            ),
         ],
         Lang::Php => vec![
-            (r"(?:^|[^\w$>:])rename\b", TreeOp::Move),
-            (r"(?:^|[^\w$>:])symlink\b", TreeOp::Link),
+            (r"(?:^|[^\w$>:])rename\b", TreeOp::Move, Cond::Always),
+            (r"(?:^|[^\w$>:])symlink\b", TreeOp::Link, Cond::Always),
         ],
-        Lang::Lua => vec![(r"(?:^|[^\w.])os\s*\.\s*rename\b", TreeOp::Move)],
+        Lang::Lua => vec![(
+            r"(?:^|[^\w.])os\s*\.\s*rename\b",
+            TreeOp::Move,
+            Cond::Always,
+        )],
         Lang::R => vec![
-            (r"(?:^|[^\w.])file\.rename\b", TreeOp::Move),
-            (r"(?:^|[^\w.])file\.symlink\b", TreeOp::Link),
+            (r"(?:^|[^\w.])file\.rename\b", TreeOp::Move, Cond::Always),
+            (r"(?:^|[^\w.])file\.symlink\b", TreeOp::Link, Cond::Always),
         ],
         Lang::Julia => vec![
-            (r"(?:^|[^\w.])mv\b", TreeOp::Move),
-            (r"(?:^|[^\w.])symlink\b", TreeOp::Link),
+            (r"(?:^|[^\w.])mv\b", TreeOp::Move, Cond::Always),
+            (r"(?:^|[^\w.])symlink\b", TreeOp::Link, Cond::Always),
         ],
         Lang::Osa | Lang::Pwsh => Vec::new(),
     }
@@ -305,6 +394,13 @@ fn code_moves(lang: Lang, code: &str) -> Vec<String> {
         "ln_s",
         "unpack_archive",
         "extractall",
+        "copytree",
+        "cp",
+        "copy",
+        "dircopy",
+        "extract",
+        "decompress",
+        "tar",
     ];
     if matches!(lang, Lang::Osa | Lang::Pwsh) || !WORDS.iter().any(|w| code.contains(w)) {
         return Vec::new();
@@ -372,14 +468,18 @@ fn code_moves(lang: Lang, code: &str) -> Vec<String> {
     };
     // (op, first argument or None when unreadable, second argument)
     let mut ops: Vec<(TreeOp, Option<String>, String)> = Vec::new();
-    for (pat, op) in tree_calls(lang, &code) {
+    for (pat, op, cond) in tree_calls(lang, &code) {
         for m in re(pat)
             .find_iter(&code)
             .filter(|m| name_in_code(&code, &in_str, m))
         {
-            let Some(parts) = args_of(&code, m.end()) else {
+            let Some(text) = call_args(&code, m.end(), lang) else {
                 continue;
             };
+            if !cond.holds(&text) {
+                continue;
+            }
+            let parts = top_level_split(&text);
             match (op, parts.first(), parts.get(1)) {
                 (_, Some(a), Some(b)) => ops.push((op, Some(a.clone()), b.clone())),
                 // `shutil.unpack_archive(f)`: into the folder it runs in.
@@ -484,6 +584,57 @@ fn code_moves(lang: Lang, code: &str) -> Vec<String> {
             }
         }
     }
+    // Archive libraries: node `tar.x({cwd})`/`tar.extract`, `extract-zip`, `adm-zip`'s `extractAllTo`, `decompress`;
+    // PHP's `->extractTo()` (PharData, ZipArchive). The archive is read when its name is known.
+    let obj_key = |text: &str, keys: &str| -> Option<String> {
+        re(&format!(r"\b(?:{keys})\s*:\s*([^,}}\n]+)"))
+            .captures(text)
+            .map(|c| c[1].trim().to_string())
+    };
+    match lang {
+        Lang::Node => {
+            if re(r#"(?:require\s*\(\s*|from\s+)['"]tar['"]"#).is_match(&code) {
+                for m in re(r"\.\s*(?:x|extract)\b").find_iter(&code) {
+                    if let Some(text) = call_args(&code, m.end(), lang) {
+                        let dir = obj_key(&text, "cwd|C").unwrap_or_else(|| ".".into());
+                        ops.push((TreeOp::Extract, obj_key(&text, "file|f"), dir));
+                    }
+                }
+            }
+            if code.contains("extract-zip") {
+                for m in re(r"(?:^|[^\w$.])extract\b").find_iter(&code) {
+                    if let Some(text) = call_args(&code, m.end(), lang) {
+                        let parts = top_level_split(&text);
+                        if let (Some(f), Some(dir)) = (parts.first(), obj_key(&text, "dir")) {
+                            ops.push((TreeOp::Extract, Some(f.clone()), dir));
+                        }
+                    }
+                }
+            }
+            for m in re(r"\.\s*extractAllTo\b").find_iter(&code) {
+                if let Some(dir) = args_of(&code, m.end()).and_then(|p| p.first().cloned()) {
+                    ops.push((TreeOp::Extract, None, dir));
+                }
+            }
+            if code.contains("decompress") {
+                for m in re(r"(?:^|[^\w$.])decompress\b").find_iter(&code) {
+                    if let Some(parts) = args_of(&code, m.end()) {
+                        if let (Some(f), Some(dir)) = (parts.first(), parts.get(1)) {
+                            ops.push((TreeOp::Extract, Some(f.clone()), dir.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        Lang::Php => {
+            for m in re(r"->\s*extractTo\b").find_iter(&code) {
+                if let Some(dir) = args_of(&code, m.end()).and_then(|p| p.first().cloned()) {
+                    ops.push((TreeOp::Extract, None, dir));
+                }
+            }
+        }
+        _ => {}
+    }
     let mut out = Vec::new();
     for (op, first, second) in ops {
         let Some(seconds) = paths(&second) else {
@@ -507,6 +658,16 @@ fn code_moves(lang: Lang, code: &str) -> Vec<String> {
                         "-C".into(),
                         b.clone(),
                     ]),
+                    TreeOp::CopyContents => shell_join(&[
+                        "rsync".into(),
+                        "-a".into(),
+                        "--".into(),
+                        format!("{}/", a.trim_end_matches('/')),
+                        b.clone(),
+                    ]),
+                    TreeOp::CopyNamed => {
+                        shell_join(&["cp".into(), "-R".into(), "--".into(), a.clone(), b.clone()])
+                    }
                 };
                 if !out.contains(&line) {
                     out.push(line);

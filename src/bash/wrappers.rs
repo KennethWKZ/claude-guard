@@ -552,6 +552,43 @@ const RUN_VALUE: (&str, &[&str]) = (
     ],
 );
 
+/// The `NAME=value` pairs a `docker|podman|nerdctl exec|run` (or compose) passes with `-e` / `--env`; none for
+/// anything else, `-e NAME` (the host's value) and `--env-file`. Rust only.
+fn container_env(seg: &[String]) -> Vec<String> {
+    let verb = pyfs::basename(&seg[0]);
+    if !matches!(verb, "docker" | "podman" | "nerdctl" | "docker-compose") {
+        return Vec::new();
+    }
+    let args = &seg[1..];
+    let Some(sub) = args.iter().position(|a| a == "exec" || a == "run") else {
+        return Vec::new();
+    };
+    let mut env = Vec::new();
+    let mut o = sub + 1;
+    while o < args.len() {
+        let w = args[o].as_str();
+        if !w.starts_with('-') {
+            break;
+        }
+        let val = match w {
+            "-e" | "--env" => {
+                o += 1;
+                args.get(o).map(String::as_str)
+            }
+            _ => w
+                .strip_prefix("--env=")
+                .or_else(|| w.strip_prefix("-e").filter(|r| r.contains('='))),
+        };
+        if let Some((n, v)) = val.and_then(|v| v.split_once('=')) {
+            if !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                env.push(format!("{n}={v}"));
+            }
+        }
+        o += 1;
+    }
+    env
+}
+
 /// The command a container runs: `docker exec -it C CMD...`, `docker run [opts] IMAGE CMD...` (with
 /// `--entrypoint`), `docker compose exec|run SVC CMD...`, `kubectl exec POD -- CMD...`.
 fn container_inner(seg: &[String]) -> Option<Vec<String>> {
@@ -1053,7 +1090,12 @@ pub(super) fn wrapped_commands(seg: &[String]) -> Vec<String> {
         }
     }
     if let Some(inner) = container_inner(seg) {
-        out.push(shell_join(&inner));
+        // `-e NAME=value` / `--env NAME=value` set the inner command's environment: kept as assignments in front of
+        // its string, so rules that read the command's own values see them (`DB_PORT=3307 php artisan …`). Only
+        // here: the argv form (`runs_stdin_through`) needs the program first. Rust only.
+        let mut words = container_env(seg);
+        words.extend(inner);
+        out.push(shell_join(&words));
     }
     out.extend(find_execs(seg));
     out.extend(string_runs(seg));

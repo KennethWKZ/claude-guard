@@ -32,7 +32,8 @@ pub(super) enum Script {
     /// The text to check, and the canonical path (for `enter`/`leave`).
     Text(String, PathBuf),
     /// Too big to check: the path as written.
-    TooBig(String),
+    /// Too big to read whole: the name as given, and the file it resolved to.
+    TooBig(String, std::path::PathBuf),
     Skip,
 }
 
@@ -116,7 +117,7 @@ pub(super) fn read_script(file: &str, cwd: Option<&str>, explicit: bool) -> Scri
         return Script::Skip;
     }
     if meta.len() > MAX_SCRIPT {
-        return Script::TooBig(file.to_string());
+        return Script::TooBig(file.to_string(), canon);
     }
     let mut rest = Vec::new();
     if f.take(MAX_SCRIPT).read_to_end(&mut rest).is_err() {

@@ -390,7 +390,7 @@ impl<'a> Values<'a> {
         for p in tries {
             match (self.read)(&p) {
                 Script::Text(t, _) => return Ok(t),
-                Script::TooBig(_) => why = format!("{expanded} is too big to check"),
+                Script::TooBig(..) => why = format!("{expanded} is too big to check"),
                 Script::Skip => {}
             }
             // Written by a heredoc in a command around this one.

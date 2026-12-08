@@ -853,6 +853,13 @@ fn run_git(
     ok.then_some(out)
 }
 
+/// Runs a read-only git command in `dir` (`ls-tree`, `cat-file`) with the same safety options, timeout and per-hook
+/// budget as the status check; its stdout when it succeeds. Rust only.
+pub(super) fn git_read(dir: &str, args: &[&str]) -> Option<String> {
+    let limit = spend()?;
+    run_git(dir, &[], &[], args, limit)
+}
+
 /// Runs a read-only helper the guard needs (`docker inspect`) under the same timeout and per-hook budget as the git
 /// calls: (exit status was success, stdout, stderr), or None when it can't start, runs too long or the budget is
 /// spent.
