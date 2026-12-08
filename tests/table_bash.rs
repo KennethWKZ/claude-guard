@@ -5183,6 +5183,133 @@ fn local_test_database_loop_lists() {
 }
 
 #[test]
+fn git_worktree_remove_and_fresh_checkouts() {
+    // Outside temp (cargo's target tmp): `worktree remove --force` asks only for real work; a throwaway worktree
+    // (temp, `.claude/worktrees`) or one holding only ignored files or build output doesn't. Discards in a folder the
+    // command itself checks out fresh don't ask either.
+    let root = format!(
+        "{}/wt-rules-{}",
+        env!("CARGO_TARGET_TMPDIR"),
+        std::process::id()
+    );
+    std::fs::create_dir_all(&root).unwrap();
+    let git = |dir: &str, args: &[&str]| {
+        let ok = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .current_dir(dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?} in {dir}");
+    };
+    let repo = format!("{root}/repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(format!("{repo}/f.txt"), "a\n").unwrap();
+    std::fs::write(format!("{repo}/.gitignore"), "ign/\n").unwrap();
+    git(&repo, &["add", "f.txt", ".gitignore"]);
+    git(&repo, &["commit", "-qm", "x"]);
+    for w in ["wt-dirty", "wt-build", "wt-ignored"] {
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &format!("{root}/{w}"),
+                "HEAD",
+            ],
+        );
+    }
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            ".claude/worktrees/agent",
+            "HEAD",
+        ],
+    );
+    std::fs::write(format!("{root}/wt-dirty/f.txt"), "b\n").unwrap();
+    std::fs::create_dir_all(format!("{root}/wt-build/node_modules/x")).unwrap();
+    std::fs::write(format!("{root}/wt-build/node_modules/x/i.js"), "").unwrap();
+    std::fs::create_dir_all(format!("{root}/wt-ignored/ign")).unwrap();
+    std::fs::write(format!("{root}/wt-ignored/ign/a"), "").unwrap();
+    std::fs::write(format!("{repo}/.claude/worktrees/agent/f.txt"), "c\n").unwrap();
+    std::fs::write(format!("{repo}/f.txt"), "d\n").unwrap();
+    let cases: &[(String, &str)] = &[
+        (
+            format!("git worktree remove --force {root}/wt-dirty"),
+            "ask",
+        ),
+        (
+            format!("git worktree remove --force {root}/wt-build"),
+            "allow",
+        ),
+        (
+            format!("git worktree remove --force {root}/wt-ignored"),
+            "allow",
+        ),
+        (
+            "git worktree remove --force .claude/worktrees/agent".into(),
+            "allow",
+        ),
+        (
+            format!(
+                "git worktree add -q --detach {root}/fresh HEAD && cd {root}/fresh && git reset -q --hard HEAD"
+            ),
+            "allow",
+        ),
+        (
+            format!(
+                "W={root}/fresh2; git worktree add -q --detach $W HEAD && cd $W && git merge -q x; git merge --abort; git reset -q --hard HEAD"
+            ),
+            "allow",
+        ),
+        (
+            format!("git clone -q {repo} {root}/copy && cd {root}/copy && git checkout -- ."),
+            "allow",
+        ),
+        (
+            format!(
+                "git worktree add -q --detach {root}/wt-dirty HEAD; cd {root}/wt-dirty && git reset --hard"
+            ),
+            "ask",
+        ),
+        (
+            format!("git worktree add -q --detach {root}/other HEAD && git reset --hard"),
+            "ask",
+        ),
+        (format!("cd {root}/wt-dirty && git reset --hard"), "ask"),
+    ];
+    let mut fails = Vec::new();
+    for (cmd, want) in cases {
+        let input =
+            serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": repo})
+                .to_string();
+        let out = run(&["bash"], &input).stdout;
+        let got = if out.contains("\"permissionDecision\": \"ask\"") {
+            "ask"
+        } else if out.contains("\"permissionDecision\": \"deny\"") {
+            "deny"
+        } else {
+            "allow"
+        };
+        if got != *want {
+            fails.push(format!("{cmd}: want {want}, got {got} {out}"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+#[test]
 fn local_test_database_names_from_parts() {
     // `${P}_${d}_test`: P set once in the command or in a sourced project or temp file, d from a `for` list. Only
     // plain identifiers ending `_test` pass; a `;`, a quote or an unset name still asks.

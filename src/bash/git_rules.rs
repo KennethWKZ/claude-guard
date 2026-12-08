@@ -105,12 +105,91 @@ thread_local! {
     static CACHE: RefCell<HashMap<String, Option<String>>> = RefCell::new(HashMap::new());
     /// git calls made in this hook call, and when the first one started.
     static SPENT: RefCell<(usize, Option<Instant>)> = const { RefCell::new((0, None)) };
+    /// Folders an earlier part of the command checks out fresh (`git worktree add`, `git clone`).
+    static CREATED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Remember a folder the command itself checks out (absolute path), before the git calls after it are checked.
+pub(super) fn note_created(path: String) {
+    CREATED.with(|c| c.borrow_mut().push(path.trim_end_matches('/').to_string()));
+}
+
+/// The folder a `git worktree add` or `git clone` checks out, as written; None for any other git call.
+pub(super) fn created_tree(seg: &[String]) -> Option<String> {
+    let call = parse(seg)?;
+    let rest = call.rest.as_slice();
+    let (words, valued): (&[String], &[&str]) = match call.sub.as_str() {
+        "worktree" if rest.first().is_some_and(|w| w == "add") => {
+            (&rest[1..], &["-b", "-B", "--reason"])
+        }
+        "clone" => (
+            rest,
+            &[
+                "-b",
+                "--branch",
+                "-o",
+                "--origin",
+                "-u",
+                "--upload-pack",
+                "--depth",
+                "--reference",
+                "--reference-if-able",
+                "--separate-git-dir",
+                "-c",
+                "--config",
+                "--template",
+                "-j",
+                "--jobs",
+                "--filter",
+                "--shallow-since",
+                "--shallow-exclude",
+                "--bundle-uri",
+                "--server-option",
+            ],
+        ),
+        _ => return None,
+    };
+    let mut pos = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i].as_str();
+        if w == "--" {
+            pos.extend(words[i + 1..].iter().cloned());
+            break;
+        } else if valued.contains(&w) {
+            i += 1;
+        } else if !w.starts_with('-') {
+            pos.push(w.to_string());
+        }
+        i += 1;
+    }
+    match call.sub.as_str() {
+        "worktree" => pos.into_iter().next(),
+        _ => pos.get(1).cloned().or_else(|| {
+            let src = pos.first()?.trim_end_matches('/').trim_end_matches(".git");
+            Some(pyfs::basename(src).to_string())
+        }),
+    }
+}
+
+/// A worktree the agent may drop whatever it holds: in $TMPDIR or /tmp, or under a `.claude/worktrees` folder.
+fn throwaway_tree(at: &str) -> bool {
+    let real = std::fs::canonicalize(at)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| at.to_string());
+    let in_temp = real.starts_with("/private/tmp/")
+        || real
+            .strip_prefix("/private/var/folders/")
+            .and_then(|r| r.splitn(3, '/').nth(2))
+            .is_some_and(|r| r.starts_with("T/"));
+    in_temp || real.contains("/.claude/worktrees/")
 }
 
 /// Forget cached outputs and the spent budget (start of a hook call).
 pub(super) fn reset() {
     CACHE.with(|c| c.borrow_mut().clear());
     SPENT.with(|s| *s.borrow_mut() = (0, None));
+    CREATED.with(|c| c.borrow_mut().clear());
 }
 
 /// A git command line: the `-C` folders, the global options passed on to the check (`--git-dir`, `--work-tree`), its
@@ -1104,6 +1183,12 @@ fn lost_in(dirs: &[String], check: impl Fn(&str) -> Option<Vec<String>>) -> Opti
     let mut lost: Vec<String> = Vec::new();
     let mut unknown = dirs.is_empty();
     for d in dirs {
+        // Checked out fresh earlier in this command: only what the command itself did there can be lost.
+        let fresh = !std::path::Path::new(d).exists()
+            && CREATED.with(|c| c.borrow().iter().any(|p| p == d.trim_end_matches('/')));
+        if fresh {
+            continue;
+        }
         match check(d) {
             Some(files) => lost.extend(files),
             None => unknown = true,
@@ -1172,6 +1257,9 @@ fn dirty_trees(dirs: &[String], trees: &[String], what: &str) -> Option<String> 
             if !std::path::Path::new(&at).is_dir() {
                 continue; // git refuses a path that isn't a worktree; nothing to lose
             }
+            if what == "git worktree remove --force" && throwaway_tree(&at) {
+                continue;
+            }
             let extra = filter_overrides(&at, &[])?;
             let args = [
                 "status",
@@ -1180,9 +1268,18 @@ fn dirty_trees(dirs: &[String], trees: &[String], what: &str) -> Option<String> 
                 "--ignore-submodules=all",
             ];
             let out = spend().and_then(|limit| run_git(&at, &[], &extra, &args, limit))?;
+            // Ignored files aren't listed; untracked build output (`node_modules/`, `target/`) is rebuilt.
             files.extend(
                 out.lines()
-                    .map(|l| format!("{t}/{}", l.get(3..).unwrap_or(l))),
+                    .map(|l| l.get(3..).unwrap_or(l))
+                    .filter(|f| {
+                        what != "git worktree remove --force"
+                            || !f
+                                .trim_end_matches('/')
+                                .split('/')
+                                .any(|part| super::REBUILDABLE.contains(&part))
+                    })
+                    .map(|f| format!("{t}/{f}")),
             );
         }
         Some(files)

@@ -1739,7 +1739,7 @@ fn is_redirect_word(t: &str) -> bool {
 }
 
 /// Build output and caches a build recreates: a plain relative path ending in one of these may be deleted.
-const REBUILDABLE: [&str; 9] = [
+pub(super) const REBUILDABLE: [&str; 9] = [
     "node_modules",
     "dist",
     "build",
@@ -4557,7 +4557,7 @@ fn check_mode(
     // `W=/abs/tree; cd $W && git …`: the folder from the command's own assignments (`shellvals`).
     let mut no_files = |_: &str| scripts::Script::Skip;
     let cd_var = segs_seps.iter().any(|(s, _)| {
-        matches!(s.first().map(String::as_str), Some("cd" | "pushd"))
+        matches!(s.first().map(String::as_str), Some("cd" | "pushd" | "git"))
             && s.iter().any(|a| a.contains('$'))
     });
     let mut vals =
@@ -4573,6 +4573,17 @@ fn check_mode(
             .flatten();
         // On a server the folders are its own: nothing to run `git status` in here, so it can't be checked.
         let dirs: &[String] = if ssm::server_mode() { &[] } else { &here };
+        if let Some(dest) = git_rules::created_tree(seg) {
+            let dest = vals.as_mut().and_then(|v| v.path(&dest)).unwrap_or(dest);
+            let dest = home_path(&dest);
+            for h in here.iter().filter(|_| !dest.contains(['$', '`', '*', '?'])) {
+                git_rules::note_created(if dest.starts_with('/') {
+                    dest.clone()
+                } else {
+                    format!("{}/{dest}", h.trim_end_matches('/'))
+                });
+            }
+        }
         let saved = stashed
             .as_ref()
             .filter(|(_, at)| !env_repo && *at == here)
