@@ -4562,6 +4562,8 @@ fn check_mode(
     });
     let mut vals =
         cd_var.then(|| shellvals::Values::new(&command, whole, &segs_seps, &mut no_files));
+    // A whole-tree `git stash` and the folders it ran in, when the next command follows it with `&&`.
+    let mut stashed: Option<(git_rules::Stashed, Vec<String>)> = None;
     for (k, (seg, sep)) in segs_seps.iter().enumerate() {
         if past_deadline() {
             return Ok(Some(deadline_reason()));
@@ -4571,9 +4573,17 @@ fn check_mode(
             .flatten();
         // On a server the folders are its own: nothing to run `git status` in here, so it can't be checked.
         let dirs: &[String] = if ssm::server_mode() { &[] } else { &here };
-        if let Some(r) = git_rules::ask(seg, tee, dirs, env_repo, &command) {
+        let saved = stashed
+            .as_ref()
+            .filter(|(_, at)| !env_repo && *at == here)
+            .map(|(s, _)| s);
+        if let Some(r) = git_rules::ask(seg, tee, dirs, env_repo, &command, saved) {
             note_ask(r);
         }
+        stashed = (sep == "&&")
+            .then(|| git_rules::stash_saves(seg))
+            .flatten()
+            .map(|s| (s, here.clone()));
         if matches!(seg.first().map(String::as_str), Some("cd" | "pushd")) {
             if let Some(dir) = seg[1..].iter().find(|a| !a.starts_with('-')) {
                 let resolved = vals.as_mut().and_then(|v| v.path(dir));

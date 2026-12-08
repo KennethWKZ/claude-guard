@@ -384,12 +384,56 @@ enum Loses {
 /// this one's output is piped into it (`git show HEAD:f | tee f`); `dirs`: the folders it may run in (empty when
 /// unknown); `env_repo`: the command sets `GIT_DIR` or the like, so the folder doesn't tell the repository;
 /// `command`: the whole command text (`GIT_CONFIG_PARAMETERS=` and the like aren't words of the simple command).
+/// What a whole-tree `git stash [push]` just before saved: untracked files too with `-u`, ignored ones as well with
+/// `-a`. `key`: the `-C` folders and global options it ran with, which a later git call must share.
+pub(super) struct Stashed {
+    untracked: bool,
+    ignored: bool,
+    key: String,
+}
+
+/// The `Stashed` of a `git stash` / `git stash push` of the whole tree; None for anything else (pathspecs, `-p`,
+/// `--staged`, `save`, options it doesn't know).
+pub(super) fn stash_saves(seg: &[String]) -> Option<Stashed> {
+    let call = parse(seg)?;
+    if call.sub != "stash" {
+        return None;
+    }
+    let mut rest = call.rest.as_slice();
+    if rest.first().is_some_and(|w| w == "push") {
+        rest = &rest[1..];
+    }
+    let (mut untracked, mut ignored) = (false, false);
+    let mut i = 0;
+    while i < rest.len() {
+        let w = rest[i].as_str();
+        match w {
+            "-u" | "--include-untracked" => untracked = true,
+            "--no-include-untracked" => untracked = false,
+            "-a" | "--all" => ignored = true,
+            "-k" | "--keep-index" | "--no-keep-index" | "-q" | "--quiet" => {}
+            "-m" | "--message" => i += 1,
+            _ if w.starts_with("--message=") || (w.starts_with("-m") && w.len() > 2) => {}
+            _ => return None,
+        }
+        i += 1;
+    }
+    Some(Stashed {
+        untracked: untracked || ignored,
+        ignored,
+        key: format!("{:?}{:?}", call.c_dirs, call.global),
+    })
+}
+
+/// `stashed`: a whole-tree `git stash` joined to this command by `&&` in the same folder, so the tracked changes
+/// (and with `-u`/`-a` the untracked or ignored files) a discard would drop are already saved.
 pub(super) fn ask(
     seg: &[String],
     tee: Option<&[String]>,
     dirs: &[String],
     env_repo: bool,
     command: &str,
+    stashed: Option<&Stashed>,
 ) -> Option<String> {
     if seg
         .first()
@@ -413,6 +457,20 @@ pub(super) fn ask(
             )
         }) {
             expand_alias(&mut call, v.trim());
+        }
+    }
+    if let Some(s) = stashed.filter(|s| s.key == format!("{:?}{:?}", call.c_dirs, call.global)) {
+        let saved = match call.sub.as_str() {
+            "reset" | "switch" | "checkout" | "restore" | "read-tree" | "checkout-index" => true,
+            "clean" => {
+                s.untracked
+                    && (s.ignored
+                        || !(has(&call.rest, &[], Some('x')) || has(&call.rest, &[], Some('X'))))
+            }
+            _ => false,
+        };
+        if saved {
+            return None;
         }
     }
     // `GIT_CONFIG_PARAMETERS="'gc.pruneExpire'='now'"`, `GIT_CONFIG_KEY_0=gc.pruneExpire GIT_CONFIG_VALUE_0=now`.

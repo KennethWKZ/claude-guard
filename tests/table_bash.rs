@@ -4885,6 +4885,37 @@ fn git_rules_check_the_working_tree() {
         (&dirty, "git push --force origin main", "deny"),
         (&hostile, "git reset --hard", "ask"),
         (&clean, &format!("cd {dirty} && git reset --hard"), "ask"),
+        // A whole-tree stash joined by `&&` has saved what the discard drops; untracked files need -u, ignored -a.
+        (&dirty, "git stash -u && git reset --hard HEAD", "allow"),
+        (
+            &dirty,
+            "git stash push -u -m wip && git checkout -- .",
+            "allow",
+        ),
+        (&dirty, "git stash && git restore f.txt", "allow"),
+        (&dirty, "git stash -u && git clean -fd", "allow"),
+        (&dirty, "git stash -a && git clean -fdx", "allow"),
+        (&dirty, "git stash && git clean -fd", "ask"),
+        (&dirty, "git stash -u && git clean -fdx", "ask"),
+        (&dirty, "git stash -u; git reset --hard", "ask"),
+        (
+            &dirty,
+            "git stash push -u -- f.txt && git reset --hard",
+            "ask",
+        ),
+        (&dirty, "git stash -p && git reset --hard", "ask"),
+        (&dirty, "git stash --staged && git reset --hard", "ask"),
+        (
+            &dirty,
+            "git stash -u && echo x > f.txt && git reset --hard",
+            "ask",
+        ),
+        (&dirty, "git -C /tmp stash -u && git reset --hard", "ask"),
+        (
+            &clean,
+            &format!("git stash -u && cd {dirty} && git reset --hard"),
+            "ask",
+        ),
     ];
     let mut fails = Vec::new();
     for &(cwd, cmd, want) in cases {
