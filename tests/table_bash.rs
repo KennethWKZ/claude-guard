@@ -3476,8 +3476,9 @@ fn for_word_lists_and_zx_template_literals() {
     );
 }
 
-/// Relative `rm -rf` targets and deleting finds resolve against the hook's `cwd`: inside $TMPDIR they pass, in a
-/// project only rebuildable folders do, and the reason names the safer way.
+/// Relative `rm -rf` targets and deleting finds resolve against the hook's `cwd`, or against DIR alone right after a
+/// gating `cd DIR &&`: inside $TMPDIR they pass, in a project only rebuildable folders do, and the reason names the
+/// safer way.
 #[test]
 fn relative_deletes_follow_the_hook_cwd() {
     let project = env!("CARGO_MANIFEST_DIR");
@@ -3490,7 +3491,7 @@ fn relative_deletes_follow_the_hook_cwd() {
     let link = format!("{scratch}/build");
     let _ = std::fs::remove_file(&link);
     std::os::unix::fs::symlink(project, &link).unwrap();
-    let cases: [(&str, &str, &str); 14] = [
+    let cases: [(&str, &str, &str); 31] = [
         (project, "rm -rf src", "Trash"),
         (project, "rm -rf .", "Trash"),
         (project, "rm -rf ./*", "Trash"),
@@ -3498,9 +3499,83 @@ fn relative_deletes_follow_the_hook_cwd() {
         (project, "rm -rf target node_modules", ""),
         (project, "find . -delete", "-exec trash"),
         (project, "find tests -name '*.tmp' -delete", "-exec trash"),
+        // A `cd DIR &&` right before the delete gates it, so DIR alone is the folder it runs in.
+        (project, &format!("cd {scratch} && rm -rf src"), ""),
+        (project, &format!("(cd {scratch} && rm -rf src)"), ""),
+        (project, &format!("cd {scratch} && find src -delete"), ""),
         (
             project,
-            &format!("cd {scratch} && rm -rf src"),
+            &format!("cd {scratch} && rm -rf ../../.."),
+            "Trash",
+        ),
+        // Not gating, or not surely DIR: the hook's cwd counts too.
+        (
+            project,
+            &format!("cd {scratch}; rm -rf src"),
+            "absolute path",
+        ),
+        (
+            project,
+            &format!("cd {scratch} || rm -rf src"),
+            "absolute path",
+        ),
+        (
+            project,
+            &format!("false || cd {scratch} && rm -rf src"),
+            "absolute path",
+        ),
+        (
+            project,
+            &format!("! cd {scratch} && rm -rf src"),
+            "absolute path",
+        ),
+        (
+            project,
+            &format!("echo | cd {scratch} && rm -rf src"),
+            "absolute path",
+        ),
+        (
+            project,
+            &format!("(cd {scratch}) && rm -rf src"),
+            "absolute path",
+        ),
+        (
+            project,
+            &format!("nice cd {scratch} && rm -rf src"),
+            "absolute path",
+        ),
+        (
+            project,
+            &format!("cd {scratch}/src/.. && rm -rf src"),
+            "absolute path",
+        ),
+        // A command that can put an outside folder under DIR first (move, link, run code): the hook's cwd counts too.
+        (
+            project,
+            &format!("mv {project}/src {scratch}/m && cd {scratch}/m && rm -rf src"),
+            "absolute path",
+        ),
+        (
+            project,
+            &format!("ln -s {project} {scratch}/l && cd {scratch}/l && rm -rf src"),
+            "absolute path",
+        ),
+        (
+            project,
+            &format!("cd {scratch} && python3 x.py && rm -rf src"),
+            "absolute path",
+        ),
+        // `~-` is the previous folder, not a name under DIR.
+        (&scratch, "rm -rf ~-", "Trash"),
+        (
+            project,
+            &format!("cd ~ && cd {scratch} && rm -rf ~-"),
+            "Trash",
+        ),
+        // The symlink `build` leads back into the project.
+        (
+            project,
+            &format!("cd {scratch}/build && rm -rf src"),
             "absolute path",
         ),
         (project, &format!("rm -rf {scratch}/src"), ""),

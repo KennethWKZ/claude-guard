@@ -1174,6 +1174,8 @@ struct Simple {
     words: Vec<String>,
     sep: String,
     home: Option<String>,
+    /// The folder a `cd DIR &&` right before it moved to, when that `cd` surely ran first (`gated_cd`).
+    cd_dir: Option<String>,
 }
 
 /// Split at separators and newlines (`;` ends the last), dropping leading keywords and assignments, and wrappers
@@ -1181,10 +1183,15 @@ struct Simple {
 fn split_simple(tokens: &[String], drop_wrappers: bool) -> Vec<Simple> {
     let mut out = Vec::new();
     let mut cur: Vec<String> = Vec::new();
+    let mut last_sep: Option<String> = None;
+    let mut gated: Option<String> = None;
     for t in tokens.iter().chain(std::iter::once(&";".to_string())) {
         // "\n": an unquoted newline (`shlex::split_lines`) ends a command as `;` does.
         if (contains(SEPARATORS, t) || t == "\n") && !test_word(&cur, t) {
             let home = home_prefix(&cur);
+            let cd_dir = gated.take();
+            gated = gated_cd(&cur, last_sep.as_deref(), t);
+            last_sep = Some(t.clone());
             let skip = cur
                 .iter()
                 .take_while(|w| {
@@ -1199,6 +1206,7 @@ fn split_simple(tokens: &[String], drop_wrappers: bool) -> Vec<Simple> {
                     words: std::mem::take(&mut cur),
                     sep: t.clone(),
                     home,
+                    cd_dir,
                 });
             }
             cur.clear();
@@ -1207,6 +1215,50 @@ fn split_simple(tokens: &[String], drop_wrappers: bool) -> Vec<Simple> {
         }
     }
     out
+}
+
+/// The folder `words` moves to when it is exactly `cd DIR` (or `cd -- DIR`, after keywords such as `then`) ended by
+/// `&&`, and the command before it ended with `;`, `&`, `&&`, `(`, a newline or nothing: then the next command runs
+/// only after that `cd` worked, so it runs in DIR. `||`, `|` and `!` before it, wrappers (`nice cd` runs
+/// /usr/bin/cd, which changes nothing), options and a second word leave it out. DIR must be an absolute path with no
+/// `..` (cd follows `..` by name, realpath through symlinks), variable, substitution, glob or `~`. Rust only.
+fn gated_cd(words: &[String], before: Option<&str>, sep: &str) -> Option<String> {
+    if sep != "&&" || before.is_some_and(|b| !matches!(b, ";" | "&" | "&&" | "(" | "\n")) {
+        return None;
+    }
+    let w: Vec<&str> = words
+        .iter()
+        .map(String::as_str)
+        .skip_while(|w| contains(KEYWORDS, w))
+        .collect();
+    let dir = match w.as_slice() {
+        ["cd", d] | ["cd", "--", d] => *d,
+        _ => return None,
+    };
+    let plain = dir.starts_with('/')
+        && !dir.contains(['$', '`', '*', '?', '[', '{', '~', '\n'])
+        && !dir.split('/').any(|c| c == "..");
+    plain.then(|| dir.to_string())
+}
+
+/// Whether a simple command can share a command line with a gating `cd` (`gated_cd`): it only moves around, lists,
+/// prints, makes folders or deletes. Anything that can move, link, copy, unpack or run other code
+/// (`mv ~/src/r /tmp/r`, `ln -s ~ /tmp/r`, `tar -x`, `python3`) could put a folder from outside temp under DIR first,
+/// so with one present the hook's cwd counts too. Rust only.
+fn gated_cd_companion(words: &[String]) -> bool {
+    const PLAIN: &[&str] = &[
+        "cd", "rm", "rmdir", "trash", "unlink", "ls", "pwd", "echo", "printf", "true", ":", "test",
+        "[", "mkdir", "touch", "sleep",
+    ];
+    let Some(verb) = words.first() else {
+        return true;
+    };
+    let verb = pyfs::basename(verb);
+    contains(PLAIN, verb)
+        || (verb == "find"
+            && !words
+                .iter()
+                .any(|w| w.starts_with("-exec") || w.starts_with("-ok")))
 }
 
 /// The value of the last `HOME=` among a simple command's leading keywords, assignments and wrappers (`env`, `nice`,
@@ -1698,7 +1750,8 @@ const REBUILDABLE: [&str; 9] = [
 
 /// Whether deleting `arg` recursively could lose work: true unless it resolves inside $TMPDIR or /tmp, or is a
 /// rebuildable folder (`REBUILDABLE`) under the folder it runs in. A relative path is resolved against the hook's
-/// `cwd` and every folder the command `cd`s to (which `cd` ran first isn't tracked), and must be safe from each; with
+/// `cwd` and every folder the command `cd`s to (which `cd` ran first isn't tracked; a gating `cd DIR &&` right before
+/// the delete is passed alone as `cwd` instead, see `gated_cd`), and must be safe from each; with
 /// none to resolve against it is unsafe. Unexpanded variables (`"$dir"`), substitutions (`$(mktemp -d)/x`) and
 /// find's `{}` stay unchecked, as before.
 fn delete_target_unsafe(arg: &str, cwd: &Cwd, cds: &[String]) -> Result<bool, Crash> {
@@ -1713,6 +1766,11 @@ fn delete_target_unsafe(arg: &str, cwd: &Cwd, cds: &[String]) -> Result<bool, Cr
     let p = home_path(&arg);
     if p.starts_with('/') {
         return Ok(!TEMP_ITEM.is_match(&pyfs::realpath(&p).map_err(Crash)?));
+    }
+    // A tilde the home didn't expand is the shell's folder stack (`~-` is the previous folder, `~+`, `~2`) or another
+    // account's home (`~bob`): not a name under the folder it runs in (Rust only).
+    if p.starts_with('~') {
+        return Ok(true);
     }
     if p.starts_with('$') || p.starts_with('`') || p.starts_with("__substitution__") || p == "{}" {
         return Ok(false);
@@ -2809,11 +2867,12 @@ fn check_mode(
         raw_simple.into_iter().map(|s| (s.words, s.sep)).collect();
     // The same simple commands, for `xargs` and what feeds it (`deletes`).
     let piped = raw_seps.clone();
-    let seg_homes: Vec<Option<String>> = split_simple(&raw, true)
-        .into_iter()
-        .map(|s| s.home)
-        .collect();
+    let seg_simple = split_simple(&raw, true);
+    let seg_homes: Vec<Option<String>> = seg_simple.iter().map(|s| s.home.clone()).collect();
+    // The folder a gating `cd DIR &&` right before each simple command moved to (`gated_cd`).
+    let seg_cds: Vec<Option<String>> = seg_simple.into_iter().map(|s| s.cd_dir).collect();
     let segs = segments_with_seps(raw);
+    let gate_ok = segs.iter().all(|(s, _)| gated_cd_companion(s));
     // The home what a simple command runs takes: its own `HOME=` (resolved here), else the one a rebuilt wrapper line
     // inherited; and the text that tells where this shell expanded `$HOME` and `~` first (`home_applies`).
     let home_of = |raw_home: Option<String>| -> Option<String> {
@@ -2924,6 +2983,12 @@ fn check_mode(
         }
         let verb = pyfs::basename(&seg[0]).to_string();
         let args = &seg[1..];
+        // After a gating `cd DIR &&` a relative path is resolved against DIR alone; otherwise against the hook's cwd
+        // and every `cd` target.
+        let unsafe_here = |a: &str| match seg_cds.get(k).cloned().flatten().filter(|_| gate_ok) {
+            Some(d) => delete_target_unsafe(a, &Cwd::Path(d), &[]),
+            None => delete_target_unsafe(a, cwd, &cds),
+        };
         if verb == "sudo" {
             if !ssm::server_mode() {
                 return Ok(Some(
@@ -2973,7 +3038,7 @@ fn check_mode(
                     if !seen.insert(a.clone()) {
                         continue;
                     }
-                    if delete_target_unsafe(a, cwd, &cds)? {
+                    if unsafe_here(a)? {
                         bad.push(a.clone());
                     }
                 }
@@ -2989,7 +3054,7 @@ fn check_mode(
             if let Some(starts) = find_delete_starts(args) {
                 let mut bad = Vec::new();
                 for s in &starts {
-                    if delete_target_unsafe(s, cwd, &cds)? && !bad.contains(s) {
+                    if unsafe_here(s)? && !bad.contains(s) {
                         bad.push(s.clone());
                     }
                 }
