@@ -151,6 +151,11 @@ A hook prints nothing to stderr on a panic, since its message could quote the co
    The block reason says plain `rm` works, so agents delete a leftover `.env` instead of reporting they can't name
    it. A substitution that only prints a path reads as that path in the command around it (`cat $(readlink -f
    .env)`, `cat $(echo .env)`: Rust only; the Python guard let those through).
+   Loaders that put a secrets file's values into a command's environment count as reads too and stay blocked:
+   `dotenv -e .env.test -- CMD`, `env-cmd -f .env CMD`, `dotenvx run -f .env -- CMD`, also through `npx`. The
+   command they run could print those values (`printenv`), and the guard doesn't tell harmless ones from that. To
+   point a framework wipe at the local test database without them, set the variables in the command itself, or use
+   `artisan --env=testing` / `RAILS_ENV=test`, whose config the hook reads without printing it.
 3. `git push --force` / `-f` (`--force-with-lease` is allowed).
 4. `sudo`.
 5. `pip install` (tells Claude to use `uv` instead), also after a keyword, wrapper or assignment (`then pip install`,
