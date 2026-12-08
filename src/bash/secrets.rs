@@ -101,6 +101,8 @@ const MARK: &str = "__secret_sub_";
 pub(super) struct Level {
     tokens: Vec<String>,
     segs: Vec<(Vec<String>, String)>,
+    /// Per simple command: where the piped `{ …; }` or `( … )` group it sits in sends its output (`segment_groups`).
+    groups: Vec<Option<usize>>,
     /// The same simple commands with their wrappers kept (`nice -n 5 cmd`), when they line up with `segs`.
     raw: Option<Vec<Vec<String>>>,
     bodies: Vec<String>,
@@ -140,10 +142,12 @@ impl Level {
             })
             .ok()?;
         let segs = super::segments_with_seps(tokens.clone());
+        let groups = super::segment_groups(&tokens);
         let raw = Some(super::raw_segments(&tokens)).filter(|r| r.len() == segs.len());
         Some(Level {
             tokens,
             segs,
+            groups,
             raw,
             bodies,
             socket: command.contains("/dev/tcp/") || command.contains("/dev/udp/"),
@@ -970,7 +974,7 @@ enum Dest {
     Out,
 }
 
-fn dest_of(segs: &[(Vec<String>, String)], k: usize) -> Dest {
+fn dest_of(segs: &[(Vec<String>, String)], groups: &[Option<usize>], k: usize) -> Dest {
     let mut j = k;
     let mut eq = false;
     loop {
@@ -993,7 +997,14 @@ fn dest_of(segs: &[(Vec<String>, String)], k: usize) -> Dest {
             Redirect::None => {}
         }
         if !matches!(segs[j].1.as_str(), "|" | "|&") || j + 1 >= segs.len() {
-            return Dest::Out;
+            // In a group piped onward, what it writes goes to the command after the group.
+            match groups.get(j).copied().flatten() {
+                Some(to) if to > j && to < segs.len() => {
+                    j = to;
+                    continue;
+                }
+                _ => return Dest::Out,
+            }
         }
         j += 1;
     }
@@ -1022,7 +1033,7 @@ pub(super) fn printer_reason(level: &Level, sink: Sink) -> Option<String> {
         } else {
             continue;
         };
-        let to = match dest_of(&level.segs, k) {
+        let to = match dest_of(&level.segs, &level.groups, k) {
             _ if file => Some("into a file".to_string()),
             Dest::File(f) => Some(format!("into a file ({f})")),
             Dest::Stderr => Some("into Claude's context".to_string()),
@@ -1160,7 +1171,7 @@ fn captured_print(level: &Level, sink: Sink) -> Option<String> {
         let Some((name, prefix, label)) = hit else {
             continue;
         };
-        let to = match dest_of(&level.segs, k) {
+        let to = match dest_of(&level.segs, &level.groups, k) {
             _ if verbose => "into Claude's context (verbose output)".to_string(),
             Dest::File(f) => format!("into a file ({f})"),
             Dest::Out if sink == Sink::Terminal => "into Claude's context".to_string(),
@@ -1370,7 +1381,7 @@ pub(super) fn used_wrapped(level: &Level, sink: Sink) -> Vec<(String, Sink)> {
             (None, Some((_, e))) => e,
             (None, None) => continue,
         };
-        let used = match dest_of(&level.segs, k) {
+        let used = match dest_of(&level.segs, &level.groups, k) {
             Dest::Used => true,
             Dest::Out => sink == Sink::Capture,
             Dest::File(_) | Dest::Stderr => false,
@@ -2045,7 +2056,7 @@ pub(super) fn upload_reason(
         for (k, seg) in eff.iter().enumerate() {
             let mut t = up.taints(seg)?;
             if up.source_of(seg)?.is_some() {
-                if let Dest::File(f) = dest_of(segs, k) {
+                if let Dest::File(f) = dest_of(segs, &[], k) {
                     t.push(clean(&f).to_string());
                 }
             }
@@ -2198,6 +2209,13 @@ mod tests {
             "doppler secrets get API_TOKEN --plain",
             "doppler secrets download --format=json",
             "op read op://prod/svc/password",
+            // A group's output goes where the group's pipe goes.
+            "{ op read op://a/b/c; } | cat",
+            "{ op read op://a/b/c; echo hi; } | cat",
+            "{ { op read op://a/b/c; }; } | cat",
+            "{ op read op://a/b/c; } > out.txt",
+            "{ op read op://a/b/c; }",
+            "op read op://a/b/c; { echo x; } | node y.mjs",
             "gh auth token",
             "gh auth token --user someone",
             "gh auth token | cat",
@@ -2254,6 +2272,10 @@ mod tests {
     #[test]
     fn reads_used_allowed() {
         for cmd in [
+            "{ op read --no-newline \"$REF\" && printf '\\0'; } | hdiutil create -stdinpass -encryption AES-256 x.dmg",
+            "{ op read op://a/b/c; } | node x.mjs",
+            "( op read op://a/b/c ) | node x.mjs",
+            "{ op read op://a/b/c | cat; } | node x.mjs",
             "security find-generic-password -a \"$(id -un)\" -s n -w | tr -d '\\n' | wc -c",
             "security find-generic-password -s svc -w | node script.mjs",
             "security find-generic-password -s svc -w | curl -K - https://x.example",

@@ -1164,6 +1164,15 @@ fn test_word(cur: &[String], t: &str) -> bool {
 
 /// Split into simple commands: [verb, args...], skipping prefixes like `env`, `xargs`, keywords, VAR=value; each
 /// with the separator that ended it (`;` for the last).
+/// For each simple command of `segments_with_seps`, the index of the one a piped group it sits in sends its output
+/// to (`{ op read …; } | hdiutil …`).
+pub(super) fn segment_groups(tokens: &[String]) -> Vec<Option<usize>> {
+    split_simple(tokens, true)
+        .into_iter()
+        .map(|s| s.group_to)
+        .collect()
+}
+
 fn segments_with_seps(tokens: Vec<String>) -> Vec<(Vec<String>, String)> {
     split_simple(&tokens, true)
         .into_iter()
@@ -1179,6 +1188,8 @@ struct Simple {
     home: Option<String>,
     /// The folder a `cd DIR &&` right before it moved to, when that `cd` surely ran first (`gated_cd`).
     cd_dir: Option<String>,
+    /// Inside a `{ …; }` or `( … )` group piped onward: the index of the simple command the group's output goes to.
+    group_to: Option<usize>,
 }
 
 /// Split at separators and newlines (`;` ends the last), dropping leading keywords and assignments, and wrappers
@@ -1188,9 +1199,19 @@ fn split_simple(tokens: &[String], drop_wrappers: bool) -> Vec<Simple> {
     let mut cur: Vec<String> = Vec::new();
     let mut last_sep: Option<String> = None;
     let mut gated: Option<String> = None;
+    // Where each open `{` or `(` group's simple commands start, and the groups that just closed.
+    let mut open: Vec<usize> = Vec::new();
+    let mut closed: Vec<usize> = Vec::new();
     for t in tokens.iter().chain(std::iter::once(&";".to_string())) {
         // "\n": an unquoted newline (`shlex::split_lines`) ends a command as `;` does.
         if (contains(SEPARATORS, t) || t == "\n") && !test_word(&cur, t) {
+            for w in cur.iter().take_while(|w| contains(KEYWORDS, w)) {
+                match w.as_str() {
+                    "{" => open.push(out.len()),
+                    "}" => closed.extend(open.pop()),
+                    _ => {}
+                }
+            }
             let home = home_prefix(&cur);
             let cd_dir = gated.take();
             gated = gated_cd(&cur, last_sep.as_deref(), t);
@@ -1204,15 +1225,36 @@ fn split_simple(tokens: &[String], drop_wrappers: bool) -> Vec<Simple> {
                 })
                 .count();
             cur.drain(..skip);
+            // `{ …; } | cmd`, `( … ) | cmd`: the group's commands write into the pipe.
+            if cur.is_empty() && matches!(t.as_str(), "|" | "|&") {
+                let to = out.len();
+                for &s in &closed {
+                    for o in out[s..]
+                        .iter_mut()
+                        .filter(|o: &&mut Simple| o.group_to.is_none())
+                    {
+                        o.group_to = Some(to);
+                    }
+                }
+            }
+            if !(cur.is_empty() && t == ")") {
+                closed.clear();
+            }
             if !cur.is_empty() {
                 out.push(Simple {
                     words: std::mem::take(&mut cur),
                     sep: t.clone(),
                     home,
                     cd_dir,
+                    group_to: None,
                 });
             }
             cur.clear();
+            match t.as_str() {
+                "(" => open.push(out.len()),
+                ")" => closed.extend(open.pop()),
+                _ => {}
+            }
         } else {
             cur.push(t.clone());
         }

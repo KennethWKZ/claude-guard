@@ -5335,6 +5335,32 @@ fn git_worktree_remove_and_fresh_checkouts() {
 }
 
 #[test]
+fn secret_read_in_a_piped_group() {
+    // `{ …; } | cmd`: the group's output goes into the pipe, so a secret read there is used, not printed.
+    for (cmd, want) in [
+        (
+            "{ op read --no-newline \"$REF\" && printf '\\0'; } | hdiutil create -stdinpass -encryption AES-256 x.dmg",
+            "allow",
+        ),
+        ("( op read \"$REF\" ) | node x.mjs", "allow"),
+        ("{ op read \"$REF\"; } | cat", "deny"),
+        ("{ op read \"$REF\"; echo hi; } | cat", "deny"),
+        ("{ op read \"$REF\"; } > out.txt", "deny"),
+        ("{ op read \"$REF\"; }", "deny"),
+    ] {
+        let out = run(&["bash"], &bash_input(cmd)).stdout;
+        let got = if out.contains("\"permissionDecision\": \"deny\"") {
+            "deny"
+        } else if out.contains("\"permissionDecision\": \"ask\"") {
+            "ask"
+        } else {
+            "allow"
+        };
+        assert_eq!(got, want, "{cmd}");
+    }
+}
+
+#[test]
 fn local_test_database_names_from_parts() {
     // `${P}_${d}_test`: P set once in the command or in a sourced project or temp file, d from a `for` list. Only
     // plain identifiers ending `_test` pass; a `;`, a quote or an unset name still asks.
