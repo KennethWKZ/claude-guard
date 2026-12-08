@@ -2870,6 +2870,35 @@ fn archive_links(file: &str, words: &[String]) -> Option<Vec<(String, String)>> 
     Some(out)
 }
 
+/// The plain values and `for` word lists `command` gives the names `inner` uses, as shell text to put in front of it
+/// (`d=a_test; for t in x y; do :; done; `), so rules that read a command's own values see them in a wrapped command
+/// the shell expanded here. HOME and PATH stay out: the home has its own handling. Rust only.
+fn outer_values(command: &str, inner: &str) -> String {
+    static NAME: LazyLock<Regex> = LazyLock::new(|| re(r"\$\{?([A-Za-z_]\w*)"));
+    let used: Vec<String> = NAME
+        .captures_iter(inner)
+        .map(|c| c[1].to_string())
+        .filter(|n| n != "HOME" && n != "PATH")
+        .collect();
+    let vars = infra::plain_vars(command);
+    let mut out = String::new();
+    for (n, v) in &vars {
+        if used.contains(n)
+            && !v.is_empty()
+            && v.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_.-/:@".contains(c))
+        {
+            out.push_str(&format!("{n}={v}; "));
+        }
+    }
+    for (n, words) in infra::loop_lists(command) {
+        if used.contains(&n) && !vars.iter().any(|(v, _)| *v == n) {
+            out.push_str(&format!("for {n} in {}; do :; done; ", words.join(" ")));
+        }
+    }
+    out
+}
+
 /// $TMPDIR or /tmp itself, after symlinks.
 fn is_temp_root(real: &str) -> bool {
     let real = real.trim_end_matches('/');
@@ -4062,10 +4091,16 @@ fn check_mode(
             };
             nested.push((wrappers::shell_join(&words), Some(r)));
         }
+        let on_host = wrappers::expands_on_host(rs);
         nested.extend(wrappers::wrapped_commands(rs).into_iter().map(|s| {
             let r = RunHome::Rebuilt {
                 home: h.clone(),
                 command: judged_by.clone(),
+            };
+            let s = if on_host {
+                outer_values(&command, &s) + &s
+            } else {
+                s
             };
             (s, Some(r))
         }));

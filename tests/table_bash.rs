@@ -5172,9 +5172,34 @@ fn local_test_database_loop_lists() {
             format!("d=prod; for d in app_test; do :; done; {m} -e \"DROP DATABASE $d\""),
             "ask",
         ),
+        // The loop's values reach the command `docker exec` and `timeout` run: the shell expands it here.
         (
             "for d in app_test; do docker exec -i local-mysql mysql -uroot -e \"DROP DATABASE $d\"; done"
                 .to_string(),
+            "allow",
+        ),
+        (
+            "d=app_test; docker exec -e MYSQL_PWD=\"$MYSQL_PWD\" local-mysql mysql -uroot -e \"DROP DATABASE IF EXISTS $d\""
+                .to_string(),
+            "allow",
+        ),
+        (
+            format!("for d in app_test app_two_test; do timeout 30 {m} -e \"DROP DATABASE IF EXISTS $d\"; done"),
+            "allow",
+        ),
+        (
+            "for d in app_test prod; do docker exec local-mysql mysql -uroot -e \"DROP DATABASE $d\"; done"
+                .to_string(),
+            "ask",
+        ),
+        (
+            "for d in app_test; do docker exec other-mysql mysql -uroot -e \"DROP DATABASE $d\"; done"
+                .to_string(),
+            "ask",
+        ),
+        // A string a shell runs (`bash -c`) gets no outer values, even double-quoted.
+        (
+            "for d in app_test; do bash -c \"mysql -h127.0.0.1 -P3307 -e 'DROP DATABASE $d'\"; done".to_string(),
             "ask",
         ),
     ] {

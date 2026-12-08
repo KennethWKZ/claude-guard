@@ -1157,6 +1157,12 @@ fn db_shell_escapes(verb: &str, args: &[String]) -> Vec<String> {
     out
 }
 
+/// Whether this simple command runs another program with words the shell has already expanded here (`timeout 9
+/// CMD`, `nice CMD`, `docker exec C CMD`): the command's own variables reach those words. Rust only.
+pub(super) fn expands_on_host(seg: &[String]) -> bool {
+    container_inner(seg).is_some() || argv_wrapper_inner(seg).is_some()
+}
+
 /// Every command line a wrapper in this simple command runs.
 pub(super) fn wrapped_commands(seg: &[String]) -> Vec<String> {
     let mut out = Vec::new();
