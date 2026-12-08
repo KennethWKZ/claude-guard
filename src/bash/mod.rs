@@ -1966,7 +1966,7 @@ fn moved_in(
                 };
                 for d in dirs.iter().filter(|d| in_temp(d)) {
                     let d = d.trim_end_matches('/');
-                    for (src, contents) in &srcs {
+                    for (src, suffixes) in &srcs {
                         let found = match real_paths(src, &bases)? {
                             Some(r) => r
                                 .iter()
@@ -1981,16 +1981,16 @@ fn moved_in(
                             });
                             continue;
                         };
-                        let name = pyfs::basename(src.trim_end_matches('/'));
-                        // Into the destination itself, or into a folder named after the source (cp onto an existing
-                        // folder, rsync without a trailing slash): both, unless rsync's slash says which.
-                        let mut roots = vec![format!("{d}/{name}")];
-                        if *contents || verb != "rsync" {
-                            roots.push(d.to_string());
-                        }
-                        if *contents {
-                            roots.remove(0);
-                        }
+                        let roots: Vec<String> = suffixes
+                            .iter()
+                            .map(|x| {
+                                if x.is_empty() {
+                                    d.to_string()
+                                } else {
+                                    format!("{d}/{x}")
+                                }
+                            })
+                            .collect();
                         for (rel, target) in found.iter().flatten() {
                             for root in &roots {
                                 let at = if rel.is_empty() {
@@ -2224,14 +2224,19 @@ fn link_leads_out(at: &str, target: &str) -> Result<bool, Crash> {
     })
 }
 
+/// Each source with the suffixes under the destination its tree lands at (`link_copy`).
+type CopySources = Vec<(String, Vec<String>)>;
+
 /// For a copy that keeps symlinks as symlinks into a temp folder, the sources and the destination: `cp -R|-r|-a`
-/// without `-L` (BSD and GNU copy links as links), and `rsync` with `-a` or `-l` and none of `-L`, `--copy-links`,
-/// `--copy-unsafe-links`, `--safe-links`. Each source with whether its contents land in the destination itself
-/// (`rsync src/ dst`) rather than in a folder named after it. Rust only.
-fn link_copy(verb: &str, words: &[String]) -> Option<(Vec<(String, bool)>, String)> {
+/// without `-L` (BSD and GNU copy links as links), `rsync` with `-a` or `-l` and none of `-L`, `--copy-links`,
+/// `--copy-unsafe-links`, `--safe-links`, `pax -rw` without `-L`, and `ditto` (not `-x`/`-c`, which unpack or make an
+/// archive). Each source with where its tree lands under the destination, as suffixes ("" is the destination itself):
+/// cp into the destination or a folder named after the source (both, as it depends on what exists), rsync by its
+/// trailing slash, pax under the source's path as written, ditto a folder's contents into the destination. Rust only.
+fn link_copy(verb: &str, words: &[String]) -> Option<(CopySources, String)> {
     let short = |w: &String, c: char| w.starts_with('-') && !w.starts_with("--") && w.contains(c);
     let has = |long: &str| words.iter().any(|w| w == long);
-    let (keeps, contents_slash) = match verb {
+    let keeps = match verb {
         "cp" | "gcp" => {
             let rec = words
                 .iter()
@@ -2239,7 +2244,7 @@ fn link_copy(verb: &str, words: &[String]) -> Option<(Vec<(String, bool)>, Strin
                 || has("--recursive")
                 || has("--archive");
             let deref = words.iter().any(|w| short(w, 'L')) || has("--dereference");
-            (rec && !deref, false)
+            rec && !deref
         }
         "rsync" => {
             let links = words.iter().any(|w| short(w, 'a') || short(w, 'l'))
@@ -2249,13 +2254,29 @@ fn link_copy(verb: &str, words: &[String]) -> Option<(Vec<(String, bool)>, Strin
                 || has("--copy-links")
                 || has("--copy-unsafe-links")
                 || has("--safe-links");
-            (links && !follow, true)
+            links && !follow
         }
+        "pax" => {
+            let flags: String = words
+                .iter()
+                .filter(|w| w.starts_with('-') && !w.starts_with("--"))
+                .map(|w| w[1..].to_string())
+                .collect();
+            flags.contains('r') && flags.contains('w') && !flags.contains('L')
+        }
+        "ditto" => !words.iter().any(|w| short(w, 'x') || short(w, 'c')),
         _ => return None,
     };
     if !keeps {
         return None;
     }
+    // Options whose value is the next word.
+    let valued: &[&str] = match verb {
+        "rsync" => &["-e", "--rsh", "-f", "--filter"],
+        "pax" => &["-s", "-f", "-o", "-p", "-x", "-b", "-B", "-T", "-U", "-G"],
+        "ditto" => &["--arch", "--bom"],
+        _ => &[],
+    };
     let mut operands = Vec::new();
     let mut target = None;
     let mut ends = false;
@@ -2264,14 +2285,14 @@ fn link_copy(verb: &str, words: &[String]) -> Option<(Vec<(String, bool)>, Strin
         let w = &words[i];
         if !ends && w == "--" {
             ends = true;
-        } else if !ends && verb != "rsync" && (w == "-t" || w == "--target-directory") {
+        } else if !ends && matches!(verb, "cp" | "gcp") && (w == "-t" || w == "--target-directory")
+        {
             target = words.get(i + 1).cloned();
             i += 1;
         } else if let Some(t) = w.strip_prefix("--target-directory=").filter(|_| !ends) {
             target = Some(t.to_string());
         } else if !ends && w.starts_with('-') {
-            // rsync options with a value: `-e CMD`, `--rsh CMD` (also written `--x=v`).
-            if verb == "rsync" && (w == "-e" || w == "--rsh" || w == "-f" || w == "--filter") {
+            if valued.contains(&w.as_str()) {
                 i += 1;
             }
         } else {
@@ -2287,8 +2308,20 @@ fn link_copy(verb: &str, words: &[String]) -> Option<(Vec<(String, bool)>, Strin
     let srcs = operands
         .into_iter()
         .map(|s| {
-            let into = contents_slash && s.ends_with('/');
-            (s, into)
+            let name = pyfs::basename(s.trim_end_matches('/')).to_string();
+            let suffixes = match verb {
+                "rsync" if s.ends_with('/') => vec![String::new()],
+                "rsync" => vec![name],
+                "pax" => vec![
+                    s.trim_start_matches("./")
+                        .trim_start_matches('/')
+                        .trim_end_matches('/')
+                        .to_string(),
+                ],
+                "ditto" => vec![String::new()],
+                _ => vec![name, String::new()],
+            };
+            (s, suffixes)
         })
         .collect();
     Some((srcs, dst))
@@ -2425,7 +2458,12 @@ fn extraction(verb: &str, words: &[String]) -> Option<(Option<String>, String)> 
                     || w == "--pass-through"
                     || (w.starts_with('-') && !w.starts_with("--") && w.contains(['i', 'p']))
             });
-            if !extract {
+            // `-L` / `--dereference` copies what links point to, not the links.
+            let deref = words.iter().any(|w| {
+                w == "--dereference"
+                    || (w.starts_with('-') && !w.starts_with("--") && w.contains('L'))
+            });
+            if !extract || deref {
                 return None;
             }
             let ops: Vec<&String> = words.iter().filter(|w| !w.starts_with('-')).collect();
@@ -2446,17 +2484,15 @@ fn extraction(verb: &str, words: &[String]) -> Option<(Option<String>, String)> 
             if !flags.contains('r') {
                 return None;
             }
+            // `pax -rw` copies a tree (`link_copy`).
+            if flags.contains('w') {
+                return None;
+            }
             let file = words
                 .iter()
                 .position(|w| w == "-f")
                 .and_then(|k| word(k + 1));
-            // `pax -rw SRC... DIR` copies into the last word.
-            let dir = if flags.contains('w') {
-                words.iter().rfind(|w| !w.starts_with('-')).cloned()?
-            } else {
-                ".".into()
-            };
-            Some((file.filter(|_| !flags.contains('w')), dir))
+            Some((file, ".".into()))
         }
         _ => None,
     }

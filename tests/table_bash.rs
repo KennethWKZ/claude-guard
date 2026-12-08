@@ -4017,6 +4017,24 @@ fn copies_keeping_links_and_find_follow_deletes() {
         ("rsync -r src/ dst && rm -rf dst/pkg/home/data", ""),
         ("cp -R plain dst && rm -rf dst/plain/pkg/f", ""),
         ("cp -R src dst && rm -rf dst", ""),
+        // pax -rw keeps the source's path under the destination; ditto copies a folder's contents.
+        ("pax -rw src dst && rm -rf dst/src/pkg/home/data", MOVED),
+        ("pax -rw -pe src dst && rm -rf dst/src/pkg/home/", MOVED),
+        ("pax -rw src dst && rm -rf dst/src/pkg/file", ""),
+        ("pax -rwL src dst && rm -rf dst/src/pkg/home/data", ""),
+        ("ditto src dst && rm -rf dst/pkg/home/data", MOVED),
+        ("ditto src dst && rm -rf dst/pkg", ""),
+        ("ditto plain dst && rm -rf dst/pkg/f", ""),
+        // cpio -p reads its file list from stdin: anything below what it copies.
+        (
+            "find src | cpio -pdm dst && rm -rf dst/src/pkg/home/data",
+            MOVED,
+        ),
+        ("find src | cpio -pdm dst && rm -rf dst/x", ""),
+        (
+            "find src | cpio -pdmL dst && rm -rf dst/src/pkg/home/data",
+            "",
+        ),
         ("find -L src -delete", FOLLOW),
         ("find src -follow -exec rm -rf {} +", FOLLOW),
         ("tar -xf missing.tar -C x && find -L x -delete", FOLLOW),
