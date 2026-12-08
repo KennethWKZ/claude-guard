@@ -145,6 +145,10 @@ static ASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .unwrap()
 });
+/// A Secrets Manager ARN up to its `secret:` resource type: what follows is the secret's name, not its value.
+static ARN_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\barn:aws[a-z-]*:secretsmanager:[a-z0-9-]*:[0-9]{12}:secret:$").unwrap()
+});
 static PLACEHOLDER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)^(?:\$|<|\{|%|\*{3}|x{3}|\.{3}|/|\./|~/)|^(?:changeme|password|secret|example|placeholder|redacted|null|none|undefined|your[_-].*|my[_-].*|test[_-]?.*|dummy.*|sample.*|fake.*)$|\(|process\.env|env\(|getenv",
@@ -339,11 +343,12 @@ pub(crate) fn builtin_secret(prompt: &str) -> Option<(&'static str, &'static str
             at = next_char(t, m.start());
             continue;
         }
-        let value = c
-            .name("dq")
-            .or(c.name("sq"))
-            .or(c.name("bare"))
-            .map_or("", |x| view.orig(x.start(), x.end()));
+        let cap = c.name("dq").or(c.name("sq")).or(c.name("bare"));
+        if cap.is_some_and(|x| ARN_SECRET_RE.is_match(&t[..x.start()])) {
+            at = m.end();
+            continue;
+        }
+        let value = cap.map_or("", |x| view.orig(x.start(), x.end()));
         if is_literal_secret(value) {
             return Some(("secret-assignment", "a password or secret value"));
         }
