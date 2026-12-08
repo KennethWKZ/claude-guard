@@ -184,6 +184,9 @@ const WRAPPED_TEMPLATES: &[&str] = &[
     "case $p in /.env) t=1;; esac",
     "readlink -f .env",
     "chown u:g .env",
+    "unlink .env",
+    "trash .env.local",
+    "mv .env x",
     "cat $(readlink -f .env)",
     "cat $(echo .env)",
     "for f in .env .env.local; do echo \"$f\"; done",
@@ -1295,7 +1298,7 @@ fn rust_matches_python_and_dash() {
                 stderr: String::new(),
             }
         };
-        let r = &rust[i];
+        let r = &without_rm_hint(&rust[i]);
         if r.code == 2 || !r.stdout.is_empty() {
             blocked += 1;
         }
@@ -1412,6 +1415,17 @@ fn words_after_substitution(input: &str) -> bool {
 }
 
 /// Differences that are intended. Anything else fails the test.
+/// The sentence Rust's `.env` block reason adds after the Python guard's text (`env_read_reason`), dropped so the
+/// rest of the reason still compares exactly.
+const RM_HINT: &str = " Naming it without reading it is allowed: plain rm, unlink, trash, ls, stat and chmod work on it.";
+
+fn without_rm_hint(o: &Out) -> Out {
+    Out {
+        stdout: o.stdout.replace(RM_HINT, ""),
+        ..o.clone()
+    }
+}
+
 fn known_difference(
     _p_err: Option<&str>,
     reference: &Out,
@@ -1602,7 +1616,7 @@ fn known_difference(
         return Some("test-bracket");
     }
     // Names of .env files that Rust doesn't count as reads where the Python guard did: Rust allows, or blocks for
-    // another file or rule. A grep/rg search pattern, a `case` word or pattern, and readlink/realpath/chown/chgrp.
+    // another file or rule. A grep/rg search pattern, a `case` word or pattern, and readlink/realpath/chown/chgrp/unlink/trash.
     if reference.stdout.contains("reading a secrets file")
         && (reference.stdout != rust.stdout || reference.code != rust.code)
     {
@@ -1613,7 +1627,7 @@ fn known_difference(
         if rx(r"\bcase\b|;;|;&").is_match(&cmd) {
             return Some("case-pattern");
         }
-        if at_command("readlink|realpath|chown|chgrp").is_match(&cmd) {
+        if at_command("readlink|realpath|chown|chgrp|unlink|trash").is_match(&cmd) {
             return Some("path-only-verb");
         }
         // A for/select word list only names files (Rust only); the body's use of the loop variable is checked.
@@ -1632,7 +1646,7 @@ fn known_difference(
         if rx(r";;|;&|\bcase\b").is_match(&cmd) {
             return Some("case-pattern");
         }
-        if at_command("readlink|realpath|chown|chgrp").is_match(&cmd) {
+        if at_command("readlink|realpath|chown|chgrp|unlink|trash").is_match(&cmd) {
             return Some("path-only-verb");
         }
         if at_command("grep|egrep|fgrep|rg").is_match(&cmd) {

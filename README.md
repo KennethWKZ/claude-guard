@@ -146,10 +146,11 @@ A hook prints nothing to stderr on a panic, since its message could quote the co
    word or pattern (`case $p in /.env)`), a `for`/`select` word list (`for f in .env .env.local`; the loop variable
    carries the word the body would read, so `for f in .env; do cat "$f"; done` still counts; a glob shaped like a
    secrets file, such as the server path `/home/*/*/.env`, counts as one whatever exists locally, and a copy such as
-   `ENV=$f` carries it too), and `readlink`,
-   `realpath`, `chown`, `chgrp`. A substitution that only
-   prints a path reads as that path in the command around it (`cat $(readlink -f .env)`, `cat $(echo .env)`: Rust
-   only; the Python guard let those through).
+   `ENV=$f` carries it too), `readlink`, `realpath`, `chown`, `chgrp`, and the deletes `unlink` and `trash` (`rm`
+   was already allowed). `mv` still counts: the moved file loses its `.env` name, so a later read of it would pass.
+   The block reason says plain `rm` works, so agents delete a leftover `.env` instead of reporting they can't name
+   it. A substitution that only prints a path reads as that path in the command around it (`cat $(readlink -f
+   .env)`, `cat $(echo .env)`: Rust only; the Python guard let those through).
 3. `git push --force` / `-f` (`--force-with-lease` is allowed).
 4. `sudo`.
 5. `pip install` (tells Claude to use `uv` instead), also after a keyword, wrapper or assignment (`then pip install`,

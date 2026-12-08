@@ -412,9 +412,7 @@ pub(super) fn xargs_env_file(raw_segs: &[Vec<String>]) -> Option<String> {
                     .or_else(|| a.strip_prefix("-a").filter(|f| !f.is_empty()))
             };
             if let Some(f) = file.filter(|f| super::is_secret_env(f)) {
-                return Some(format!(
-                    "reading a secrets file ({f}) would put its values in Claude's context. Templates like .env.example are fine; read the real file yourself."
-                ));
+                return Some(super::env_read_reason(f));
             }
             if !a.starts_with('-') {
                 break;

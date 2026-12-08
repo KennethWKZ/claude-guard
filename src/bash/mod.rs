@@ -152,9 +152,18 @@ const KEYWORDS: &[&str] = &[
 ];
 const ENV_SAFE_VERBS: &[&str] = &[
     "ls", "test", "[", "[[", "stat", "touch", "rm", "chmod", "mkdir", "echo", "printf", "ln",
-    // Print a path, or change an owner, without reading the file (Rust only).
-    "readlink", "realpath", "chown", "chgrp",
+    // Print a path, change an owner, or delete, without reading the file (Rust only). `mv` stays out: a moved file
+    // loses its .env name, so a later read of the new name would pass.
+    "readlink", "realpath", "chown", "chgrp", "unlink", "trash",
 ];
+
+/// The block reason for a command that reads a secrets env file (`files`: the names, comma-separated). It names the
+/// verbs that work on the file, so an agent deletes it with `rm` instead of claiming the file can't be named.
+pub(super) fn env_read_reason(files: &str) -> String {
+    format!(
+        "reading a secrets file ({files}) would put its values in Claude's context. Naming it without reading it is allowed: plain rm, unlink, trash, ls, stat and chmod work on it. Templates like .env.example are fine; read the real file yourself."
+    )
+}
 const GREP_VERBS: &[&str] = &["grep", "egrep", "fgrep"];
 /// Options that take a value in the next word (or glued: `-m1`, `--max-count=1`), so the word after isn't the
 /// pattern. `e`/`regexp` give a pattern and `f`/`file` a pattern file; both are handled on their own.
@@ -3069,10 +3078,7 @@ fn check_mode(
                 consumed
             };
             if !secret.is_empty() && !redacted {
-                block!(format!(
-                    "reading a secrets file ({}) would put its values in Claude's context. Templates like .env.example are fine; read the real file yourself.",
-                    secret.join(", ")
-                ));
+                block!(env_read_reason(&secret.join(", ")));
             }
         }
     }

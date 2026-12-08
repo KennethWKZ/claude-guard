@@ -3336,6 +3336,12 @@ fn search_patterns_case_patterns_and_path_verbs_are_not_reads() {
         "chgrp staff .env",
         "E=$(readlink -f .env); echo \"$E\"",
         "ls -l $(realpath .env)",
+        // Deleting reads nothing.
+        "rm /tmp/claude-502/partner-orders-perf/web.env",
+        "rm -f .env.local",
+        "unlink .env",
+        "trash .env .env.local",
+        "trash /tmp/claude-502/partner-orders-perf/web.env",
     ];
     let deny = [
         "grep KEY .env",
@@ -3359,6 +3365,10 @@ fn search_patterns_case_patterns_and_path_verbs_are_not_reads() {
         "cat $(ls .env)",
         "cat \"$(printf %s .env)\"",
         "f=$(readlink -f .env); cat \"$f\"",
+        // A moved file loses its .env name, so a later read of the new name would pass.
+        "mv .env notes.txt",
+        "mv /tmp/claude-502/partner-orders-perf/web.env /tmp/x",
+        "unlink .env; cat .env.local",
     ];
     let mut fails = Vec::new();
     for c in allow {
@@ -3975,5 +3985,19 @@ fn local_test_database_loop_lists() {
         ),
     ] {
         assert_eq!(verdict(&cmd), want, "{cmd}");
+    }
+}
+
+#[test]
+fn env_block_reason_says_plain_rm_works() {
+    for c in ["cat .env", "mv .env x", "xargs -a .env echo"] {
+        let o = run(&["bash"], &bash_input(c));
+        assert!(
+            o.stdout.contains("reading a secrets file")
+                && o.stdout
+                    .contains("plain rm, unlink, trash, ls, stat and chmod work on it"),
+            "{c:?} -> {}",
+            o.stdout
+        );
     }
 }

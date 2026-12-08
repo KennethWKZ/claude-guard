@@ -60,7 +60,6 @@ const SAFE_VERBS: &[&str] = &[
     "cd",
     "pushd",
     "file",
-    "trash",
     "du",
     "basename",
     "dirname",
