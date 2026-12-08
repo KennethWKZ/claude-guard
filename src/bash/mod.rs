@@ -1958,6 +1958,59 @@ fn moved_in(
             }
             continue;
         }
+        // A copy that keeps symlinks: the links in the source tree land in temp, still pointing where they did.
+        if !seg.iter().any(|w| w == "--remove-source-files") {
+            if let Some((srcs, dst)) = link_copy(verb, &words) {
+                let Some(dirs) = real_paths(&dst, &bases)? else {
+                    continue;
+                };
+                for d in dirs.iter().filter(|d| in_temp(d)) {
+                    let d = d.trim_end_matches('/');
+                    for (src, contents) in &srcs {
+                        let found = match real_paths(src, &bases)? {
+                            Some(r) => r
+                                .iter()
+                                .map(|r| tree_links(r.trim_end_matches('/')))
+                                .collect::<Option<Vec<_>>>(),
+                            None => None,
+                        };
+                        let Some(found) = found else {
+                            out.push(MovedIn {
+                                path: d.to_string(),
+                                kind: MovedKind::LinksBelow,
+                            });
+                            continue;
+                        };
+                        let name = pyfs::basename(src.trim_end_matches('/'));
+                        // Into the destination itself, or into a folder named after the source (cp onto an existing
+                        // folder, rsync without a trailing slash): both, unless rsync's slash says which.
+                        let mut roots = vec![format!("{d}/{name}")];
+                        if *contents || verb != "rsync" {
+                            roots.push(d.to_string());
+                        }
+                        if *contents {
+                            roots.remove(0);
+                        }
+                        for (rel, target) in found.iter().flatten() {
+                            for root in &roots {
+                                let at = if rel.is_empty() {
+                                    root.clone()
+                                } else {
+                                    format!("{root}/{rel}")
+                                };
+                                if link_leads_out(&at, target)? {
+                                    out.push(MovedIn {
+                                        path: at,
+                                        kind: MovedKind::Link,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+        }
         let link = match verb {
             "mv" => false,
             "rsync" if seg.iter().any(|w| w == "--remove-source-files") => false,
@@ -2117,6 +2170,128 @@ fn find_temp_start(raw: &[String], bases: &[&str]) -> Option<String> {
         first.get_or_insert_with(|| reals[0].clone());
     }
     first
+}
+
+/// The symlinks under `root` on disk, as (path relative to `root`, target as written), without following any; `root`
+/// itself counts when it is one (relative path ""). None when the walk can't finish: more than 200,000 entries, more than
+/// 1.5 s, or the check's own deadline. A missing `root` has none. Rust only.
+fn tree_links(root: &str) -> Option<Vec<(String, String)>> {
+    const MAX_ENTRIES: usize = 200_000;
+    let limit = std::time::Duration::from_millis(1500);
+    let start = std::time::Instant::now();
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return Some(Vec::new());
+    };
+    if meta.file_type().is_symlink() {
+        let t = std::fs::read_link(root).ok()?;
+        return Some(vec![(String::new(), t.to_string_lossy().into_owned())]);
+    }
+    if !meta.is_dir() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut seen = 0usize;
+    let mut stack = vec![std::path::PathBuf::from(root)];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            seen += 1;
+            if seen > MAX_ENTRIES || start.elapsed() > limit || past_deadline() {
+                return None;
+            }
+            let Ok(ft) = e.file_type() else { continue };
+            let path = e.path();
+            if ft.is_symlink() {
+                let rel = path.strip_prefix(root).ok()?.to_string_lossy().into_owned();
+                let t = std::fs::read_link(&path).ok()?;
+                out.push((rel, t.to_string_lossy().into_owned()));
+            } else if ft.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Whether a symlink at real path `at` with `target` as written leads outside temp (a relative target is read from
+/// the link's folder).
+fn link_leads_out(at: &str, target: &str) -> Result<bool, Crash> {
+    Ok(match real_paths(target, &[pyfs::dirname(at).as_str()])? {
+        Some(r) => r.iter().any(|r| !TEMP_ITEM.is_match(r)),
+        None => true,
+    })
+}
+
+/// For a copy that keeps symlinks as symlinks into a temp folder, the sources and the destination: `cp -R|-r|-a`
+/// without `-L` (BSD and GNU copy links as links), and `rsync` with `-a` or `-l` and none of `-L`, `--copy-links`,
+/// `--copy-unsafe-links`, `--safe-links`. Each source with whether its contents land in the destination itself
+/// (`rsync src/ dst`) rather than in a folder named after it. Rust only.
+fn link_copy(verb: &str, words: &[String]) -> Option<(Vec<(String, bool)>, String)> {
+    let short = |w: &String, c: char| w.starts_with('-') && !w.starts_with("--") && w.contains(c);
+    let has = |long: &str| words.iter().any(|w| w == long);
+    let (keeps, contents_slash) = match verb {
+        "cp" | "gcp" => {
+            let rec = words
+                .iter()
+                .any(|w| short(w, 'R') || short(w, 'r') || short(w, 'a'))
+                || has("--recursive")
+                || has("--archive");
+            let deref = words.iter().any(|w| short(w, 'L')) || has("--dereference");
+            (rec && !deref, false)
+        }
+        "rsync" => {
+            let links = words.iter().any(|w| short(w, 'a') || short(w, 'l'))
+                || has("--archive")
+                || has("--links");
+            let follow = words.iter().any(|w| short(w, 'L'))
+                || has("--copy-links")
+                || has("--copy-unsafe-links")
+                || has("--safe-links");
+            (links && !follow, true)
+        }
+        _ => return None,
+    };
+    if !keeps {
+        return None;
+    }
+    let mut operands = Vec::new();
+    let mut target = None;
+    let mut ends = false;
+    let mut i = 0;
+    while i < words.len() {
+        let w = &words[i];
+        if !ends && w == "--" {
+            ends = true;
+        } else if !ends && verb != "rsync" && (w == "-t" || w == "--target-directory") {
+            target = words.get(i + 1).cloned();
+            i += 1;
+        } else if let Some(t) = w.strip_prefix("--target-directory=").filter(|_| !ends) {
+            target = Some(t.to_string());
+        } else if !ends && w.starts_with('-') {
+            // rsync options with a value: `-e CMD`, `--rsh CMD` (also written `--x=v`).
+            if verb == "rsync" && (w == "-e" || w == "--rsh" || w == "-f" || w == "--filter") {
+                i += 1;
+            }
+        } else {
+            operands.push(w.clone());
+        }
+        i += 1;
+    }
+    let dst = match target {
+        Some(t) => t,
+        None if operands.len() >= 2 => operands.pop()?,
+        None => return None,
+    };
+    let srcs = operands
+        .into_iter()
+        .map(|s| {
+            let into = contents_slash && s.ends_with('/');
+            (s, into)
+        })
+        .collect();
+    Some((srcs, dst))
 }
 
 /// The archive (None when it comes from stdin or the guard can't tell) and the folder a command unpacks it into:
@@ -3705,6 +3880,55 @@ fn check_mode(
                     }
                     if !moved_bad.is_empty() {
                         block!(moved_in_reason(&moved_bad));
+                    }
+                    // `find -L` / `-follow` walks through symlinks, so it deletes what they lead to.
+                    if args.iter().any(|a| a == "-L" || a == "-follow") {
+                        let bases: Vec<String> = match &gated {
+                            Some(d) => vec![d.clone()],
+                            None => cwd_str(cwd)
+                                .into_iter()
+                                .map(str::to_string)
+                                .chain(cds.iter().cloned())
+                                .collect(),
+                        };
+                        let bases: Vec<&str> = bases.iter().map(String::as_str).collect();
+                        let mut follow_bad = Vec::new();
+                        for st in &starts {
+                            let Some(reals) = real_paths(st, &bases)? else {
+                                follow_bad.push(st.clone());
+                                continue;
+                            };
+                            for r in reals {
+                                let r = r.trim_end_matches('/').to_string();
+                                let made_here = moved
+                                    .iter()
+                                    .any(|m| m.path == r || m.path.starts_with(&format!("{r}/")));
+                                let out = match tree_links(&r) {
+                                    Some(links) => {
+                                        let mut any = false;
+                                        for (rel, t) in &links {
+                                            let at = if rel.is_empty() {
+                                                r.clone()
+                                            } else {
+                                                format!("{r}/{rel}")
+                                            };
+                                            any |= link_leads_out(&at, t)?;
+                                        }
+                                        any
+                                    }
+                                    None => true,
+                                };
+                                if (made_here || out) && !follow_bad.contains(st) {
+                                    follow_bad.push(st.clone());
+                                }
+                            }
+                        }
+                        if !follow_bad.is_empty() {
+                            block!(format!(
+                                "recursive force delete by find -L outside temp dirs (from {}): find follows symlinks there that lead outside temp, or it can't tell, so the delete would reach what they point to. Drop -L / -follow (find then deletes the links, not their targets), or delete by absolute path.",
+                                follow_bad.join(", ")
+                            ));
+                        }
                     }
                 }
                 if !bad.is_empty() {

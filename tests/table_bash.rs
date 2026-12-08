@@ -3985,6 +3985,64 @@ fn deletes_through_what_is_unpacked_or_linked_into_temp() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
+/// Copies that keep symlinks (`cp -R`, `rsync -a`) carry links out of temp into the copy, and `find -L` / `-follow`
+/// deletes through links: both are blocked when a delete would reach outside temp through such a link.
+#[test]
+fn copies_keeping_links_and_find_follow_deletes() {
+    let dir = format!("{}/claude-guard-copylinks-{}", tmpdir(), std::process::id());
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(format!("{dir}/src/pkg")).unwrap();
+    std::fs::create_dir_all(format!("{dir}/plain/pkg")).unwrap();
+    std::os::unix::fs::symlink("/srv/outside", format!("{dir}/src/pkg/home")).unwrap();
+    std::os::unix::fs::symlink("../pkg", format!("{dir}/src/pkg/self")).unwrap();
+    std::fs::write(format!("{dir}/src/pkg/file"), "x").unwrap();
+    std::fs::write(format!("{dir}/plain/pkg/f"), "x").unwrap();
+    const MOVED: &str = "moves or links it in from outside temp";
+    const FOLLOW: &str = "find follows symlinks";
+    let cases: &[(&str, &str)] = &[
+        ("cp -R src dst && rm -rf dst/src/pkg/home/data", MOVED),
+        ("cp -R src dst && rm -rf dst/pkg/home/data", MOVED),
+        ("cp -a src dst && rm -rf dst/src/pkg/home/", MOVED),
+        ("rsync -a src/ dst && rm -rf dst/pkg/home/data", MOVED),
+        ("rsync -a src dst && rm -rf dst/src/pkg/home/data", MOVED),
+        ("cp -R \"$X\" dst && rm -rf dst/a/b", MOVED),
+        ("cp -R src dst && rm -rf dst/src/pkg", ""),
+        ("cp -R src dst && rm -rf dst/src/pkg/home", ""),
+        ("cp -R src dst && rm -rf dst/src/pkg/self/file", ""),
+        ("cp -RL src dst && rm -rf dst/src/pkg/home/data", ""),
+        (
+            "rsync -a --copy-links src/ dst && rm -rf dst/pkg/home/data",
+            "",
+        ),
+        ("rsync -r src/ dst && rm -rf dst/pkg/home/data", ""),
+        ("cp -R plain dst && rm -rf dst/plain/pkg/f", ""),
+        ("cp -R src dst && rm -rf dst", ""),
+        ("find -L src -delete", FOLLOW),
+        ("find src -follow -exec rm -rf {} +", FOLLOW),
+        ("tar -xf missing.tar -C x && find -L x -delete", FOLLOW),
+        ("find src -delete", ""),
+        ("find -L plain -delete", ""),
+        ("find -L nothing-here -delete", ""),
+    ];
+    let mut fails = Vec::new();
+    for (cmd, want) in cases {
+        let input =
+            serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": dir})
+                .to_string();
+        let o = run(&["bash"], &input);
+        let ok = if want.is_empty() {
+            o.stdout.trim().is_empty()
+        } else {
+            o.stdout.contains("\"deny\"") && o.stdout.contains(want)
+        };
+        if !ok {
+            fails.push(format!("cmd={cmd:?} want={want:?} got={}", o.stdout.trim()));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
 /// git discards and cleans ask only when `git status` (or `git clean --dry-run`) in the hook's cwd shows something to
 /// lose, and that check never runs code the repository configures (a clean filter, core.fsmonitor).
 #[test]
