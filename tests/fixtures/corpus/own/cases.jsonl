@@ -123,6 +123,12 @@
 {"id":"env-reads.41","section":".env reads","command":"php artisan migrate","verdict":"allow"}
 {"id":"env-reads.42","section":".env reads","command":"cat venv/bin/activate","verdict":"allow"}
 {"id":"env-reads.43","section":".env reads","command":"cat src/environment.ts","verdict":"allow"}
+{"id":"env-reads.44","section":"dotenv loaders: their default .env and secrets files stay reads; a test file (.env.test, .env.testing, .env.ci) passes only when its contents hold nothing secret-looking (Rust only)","command":"dotenv -- npm test","verdict":"block"}
+{"id":"env-reads.45","section":"dotenv loaders: their default .env and secrets files stay reads; a test file (.env.test, .env.testing, .env.ci) passes only when its contents hold nothing secret-looking (Rust only)","command":"env-cmd npm test","verdict":"block"}
+{"id":"env-reads.46","section":"dotenv loaders: their default .env and secrets files stay reads; a test file (.env.test, .env.testing, .env.ci) passes only when its contents hold nothing secret-looking (Rust only)","command":"dotenvx run -- npm test","verdict":"block"}
+{"id":"env-reads.47","section":"dotenv loaders: their default .env and secrets files stay reads; a test file (.env.test, .env.testing, .env.ci) passes only when its contents hold nothing secret-looking (Rust only)","command":"dotenv -e .env -- prisma migrate reset","verdict":"block"}
+{"id":"env-reads.48","section":"dotenv loaders: their default .env and secrets files stay reads; a test file (.env.test, .env.testing, .env.ci) passes only when its contents hold nothing secret-looking (Rust only)","command":"dotenv -e .env.test -e .env.local -- npm test","verdict":"block"}
+{"id":"env-reads.49","section":"dotenv loaders: their default .env and secrets files stay reads; a test file (.env.test, .env.testing, .env.ci) passes only when its contents hold nothing secret-looking (Rust only)","command":"dotenv -e /nonexistent/.env.test -- npm test","verdict":"block"}
 {"id":"direnv-s-envrc-holds-secrets.1","section":"direnv's .envrc holds secrets too","command":"cat .envrc","verdict":"block"}
 {"id":"direnv-s-envrc-holds-secrets.2","section":"direnv's .envrc holds secrets too","command":"source ./app/.envrc","verdict":"block"}
 {"id":"direnv-s-envrc-holds-secrets.3","section":"direnv's .envrc holds secrets too","command":"grep TOKEN .envr?","verdict":"block"}

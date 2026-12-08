@@ -151,11 +151,14 @@ A hook prints nothing to stderr on a panic, since its message could quote the co
    The block reason says plain `rm` works, so agents delete a leftover `.env` instead of reporting they can't name
    it. A substitution that only prints a path reads as that path in the command around it (`cat $(readlink -f
    .env)`, `cat $(echo .env)`: Rust only; the Python guard let those through).
-   Loaders that put a secrets file's values into a command's environment count as reads too and stay blocked:
-   `dotenv -e .env.test -- CMD`, `env-cmd -f .env CMD`, `dotenvx run -f .env -- CMD`, also through `npx`. The
-   command they run could print those values (`printenv`), and the guard doesn't tell harmless ones from that. To
-   point a framework wipe at the local test database without them, set the variables in the command itself, or use
-   `artisan --env=testing` / `RAILS_ENV=test`, whose config the hook reads without printing it.
+   Loaders that put a dotenv file's values into a command's environment (`dotenv -e FILE -- CMD`, `env-cmd -f FILE
+   CMD`, `dotenvx run -f FILE -- CMD`, also through `npx`) count as reads of it, and so does their default `.env` when
+   they name no file: the command they run could print the values. Rust only: a test file (`.env.test`,
+   `.env.testing`, `.env.ci`) passes when its contents hold nothing secret-looking. That means no value under a key
+   named like a secret (`KEY`, `SECRET`, `TOKEN`, `PASSWORD`, ...) other than a placeholder (`root`, `secret`, ...),
+   no known token shape, no URL with a password, no long random-looking value and nothing the loader expands
+   (`$X`). The command it runs is checked with that file's database keys in front, so a wipe aimed at the local
+   test database by it skips the ask as above.
 3. `git push --force` / `-f` (`--force-with-lease` is allowed).
 4. `sudo`.
 5. `pip install` (tells Claude to use `uv` instead), also after a keyword, wrapper or assignment (`then pip install`,

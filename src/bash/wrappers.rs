@@ -217,6 +217,10 @@ const ARGV_WRAPPERS: &[(&str, &str, &[&str], usize)] = &[
 /// The command an argv wrapper runs (`timeout 9 sudo ls` -> `sudo ls`), if any.
 pub(super) fn argv_wrapper_inner(seg: &[String]) -> Option<Vec<String>> {
     let verb = pyfs::basename(&seg[0]);
+    if LOADERS.contains(&verb) {
+        let (_, inner) = loader_inner(seg)?;
+        return (!inner.is_empty()).then_some(inner);
+    }
     let &(_, short_val, long_val, positional) = ARGV_WRAPPERS.iter().find(|w| w.0 == verb)?;
     let args = &seg[1..];
     // `command -v X` only looks X up; `env -S STRING` is a string runner (`string_runs`).
@@ -249,6 +253,82 @@ pub(super) fn argv_wrapper_inner(seg: &[String]) -> Option<Vec<String>> {
     assigns.extend(args.get(k..j).unwrap_or_default().iter().cloned());
     assigns.extend(cmd.iter().cloned());
     Some(assigns)
+}
+
+/// Tools that load a dotenv file into the environment of the command they run.
+pub(super) const LOADERS: &[&str] = &["dotenv", "dotenv-cli", "env-cmd", "dotenvx"];
+
+/// For a dotenv loader (`LOADERS`): the files it loads, none when it uses its default `.env`, and the command it runs
+/// (empty when it runs none: `dotenv -p VAR`, `dotenvx get`). `dotenv [-e FILE]… [-v K=V] [-c [ENV]] -- CMD`,
+/// `env-cmd [-f FILE] [-e ENVS] [-r RC] CMD`, `dotenvx run [-f FILE]… [-e K=V] -- CMD`. An rc file or named
+/// environment (`env-cmd -e`, `dotenv -c`) loads files the guard doesn't name: read as the default. Rust only.
+pub(super) fn loader_inner(seg: &[String]) -> Option<(Vec<String>, Vec<String>)> {
+    let verb = pyfs::basename(seg.first()?);
+    if !LOADERS.contains(&verb) {
+        return None;
+    }
+    let mut args = &seg[1..];
+    if verb == "dotenvx" {
+        match args.first().map(String::as_str) {
+            Some("run") => args = &args[1..],
+            // `get`, `decrypt` and the like print or change values instead of running a command.
+            Some(_) => return Some((Vec::new(), Vec::new())),
+            None => return None,
+        }
+    }
+    let (file_opts, valued): (&[&str], &[&str]) = match verb {
+        "env-cmd" => (
+            &["-f", "--file"],
+            &["-e", "--environments", "-r", "--rc-file"],
+        ),
+        "dotenvx" => (
+            &["-f", "--env-file"],
+            &[
+                "-e",
+                "--env",
+                "--convention",
+                "--ignore",
+                "-fk",
+                "--env-keys-file",
+            ],
+        ),
+        _ => (&["-e"], &["-v", "-p", "-c"]),
+    };
+    let mut files = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if let Some((k, v)) = a.split_once('=').filter(|_| a.starts_with("--")) {
+            if file_opts.contains(&k) {
+                files.push(v.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        if file_opts.contains(&a) {
+            files.extend(args.get(i + 1).cloned());
+            i += 2;
+            continue;
+        }
+        if valued.contains(&a) {
+            // A print (`dotenv -p VAR`) runs nothing.
+            if verb.starts_with("dotenv") && a == "-p" {
+                return Some((files, Vec::new()));
+            }
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    Some((files, args.get(i..).unwrap_or_default().to_vec()))
 }
 
 /// What a tool manager or package runner runs: `rustup run TOOLCHAIN CMD...`, `asdf exec CMD...`, `mise exec|x
@@ -1081,7 +1161,10 @@ fn db_shell_escapes(verb: &str, args: &[String]) -> Vec<String> {
 pub(super) fn wrapped_commands(seg: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     out.extend(runner_inner(seg));
-    if let Some(inner) = argv_wrapper_inner(seg) {
+    // A dotenv loader's command is added by the check itself, with the safe files' database keys in front.
+    if let Some(inner) =
+        argv_wrapper_inner(seg).filter(|_| !LOADERS.contains(&pyfs::basename(&seg[0])))
+    {
         out.push(shell_join(&inner));
     }
     if let Some(cmd) = ssh_remote(seg) {

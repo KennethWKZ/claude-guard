@@ -4039,6 +4039,29 @@ fn check_mode(
     // What wrappers run: `timeout 9 CMD`, `ssh HOST CMD`, `docker exec C CMD`, `su -c STRING`, `find -exec CMD`.
     for (i, rs) in raw_segs.iter().enumerate() {
         let h = home_of(raw_homes.get(i).cloned().flatten());
+        // A dotenv loader's command, with the database keys of the safe test files it loads in front, so the
+        // local test database exemption sees them (Rust only). Values never reach a reason.
+        if let Some((files, inner)) =
+            wrappers::loader_inner(rs).filter(|(_, inner)| !inner.is_empty())
+        {
+            let mut words: Vec<String> = Vec::new();
+            for f in &files {
+                if let scripts::Script::Text(t, _) =
+                    read_script_cd(f, cwd, true, &cd_targets(&segs, cwd))
+                {
+                    if infra::test_env_name(f) && infra::env_file_safe(&t) {
+                        let (vars, _) = infra::env_file_db_keys(&t);
+                        words.extend(vars.into_iter().map(|(k, v)| format!("{k}={v}")));
+                    }
+                }
+            }
+            words.extend(inner);
+            let r = RunHome::Rebuilt {
+                home: h.clone(),
+                command: judged_by.clone(),
+            };
+            nested.push((wrappers::shell_join(&words), Some(r)));
+        }
         nested.extend(wrappers::wrapped_commands(rs).into_iter().map(|s| {
             let r = RunHome::Rebuilt {
                 home: h.clone(),
@@ -4327,6 +4350,27 @@ fn check_mode(
                 }
                 if is_secret_env(a) || glob_hits_secret(a, cwd, depth + 1)? {
                     secret.push(a.clone());
+                }
+            }
+            // A dotenv loader (`dotenv -e F -- CMD`, also through npx): its default file is `.env`, a read; a test file
+            // it names (`.env.test`, `.env.testing`, `.env.ci`) whose contents hold nothing secret-looking isn't
+            // (`infra::env_file_safe`). Rust only.
+            let (tool, targs) = infra::tool_words(&seg);
+            if wrappers::LOADERS.contains(&tool) {
+                let mut loader = vec![tool.to_string()];
+                loader.extend(targs.iter().cloned());
+                if let Some((files, _)) = wrappers::loader_inner(&loader) {
+                    if files.is_empty() && !secret.iter().any(|f| f == ".env") {
+                        secret.push(".env".into());
+                    }
+                    secret.retain(|f| {
+                        !(files.contains(f)
+                            && infra::test_env_name(f)
+                            && matches!(
+                                read_script_cd(f, cwd, true, &cds),
+                                scripts::Script::Text(ref t, _) if infra::env_file_safe(t)
+                            ))
+                    });
                 }
             }
             // Creating a .env from a template (`cp .env.example .env`) writes it without reading it.

@@ -694,7 +694,7 @@ fn framework_on_local_test(
 /// The database keys of a dotenv file (`…_HOST`, `…_PORT`, `…_DATABASE`, `…_SOCKET`, `…_URL`, `DB_CONNECTION`), plain
 /// values only, and the names of those whose value it builds (`${OTHER}`, `$X`): unknown. Nothing else is kept, and the
 /// values never leave this check. Rust only.
-fn env_file_db_keys(text: &str) -> (Vec<(String, String)>, Vec<String>) {
+pub(super) fn env_file_db_keys(text: &str) -> (Vec<(String, String)>, Vec<String>) {
     let (mut vars, mut unknown) = (Vec::new(), Vec::new());
     for line in text.lines() {
         let line = line.trim();
@@ -741,6 +741,124 @@ fn env_file_db_keys(text: &str) -> (Vec<(String, String)>, Vec<String>) {
         }
     }
     (vars, unknown)
+}
+
+/// Whether a test dotenv file holds nothing secret-looking, so loading it can't put a secret in Claude's context.
+/// Fails closed: a line that isn't `KEY=value` (comments, blank lines and `export` aside), a value the loader expands
+/// (`$X`), a non-empty value under a key named like a secret (`KEY`, `SECRET`, `TOKEN`, `PASSWORD`/`PASSWD`/`PWD`,
+/// `PRIVATE`, `CREDENTIAL`, `AUTH`, `SALT`, `SIGNATURE`, `CERT`) unless it is a placeholder (`root`, `secret`,
+/// `password`, `test`, ...), a known token shape (`sk_live_`, `AKIA`, `ghp_`, `xoxb-`, `-----BEGIN`, a JWT, ...), a URL
+/// with a password in it, or a long random-looking value. Rust only.
+pub(super) fn env_file_safe(text: &str) -> bool {
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"(?:^|[^A-Za-z0-9])(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{8,}|\b(?:AKIA|ASIA)[A-Z0-9]{12,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_|\bxox[abprs]-|\bAIza[0-9A-Za-z_-]{20,}|-----BEGIN|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.|\bglpat-|\bnpm_[A-Za-z0-9]{20,}|\bhf_[A-Za-z0-9]{20,}|\bSG\.[A-Za-z0-9_-]{16,}",
+        )
+    });
+    static URL_PASSWORD: LazyLock<Regex> = LazyLock::new(|| re(r"://[^/@:\s]+:([^@/\s]+)@"));
+    const SECRET_WORDS: &[&str] = &[
+        "KEY",
+        "SECRET",
+        "TOKEN",
+        "PASSWORD",
+        "PASSWD",
+        "PWD",
+        "PRIVATE",
+        "CREDENTIAL",
+        "AUTH",
+        "SALT",
+        "SIGNATURE",
+        "CERT",
+    ];
+    const PLACEHOLDERS: &[&str] = &[
+        "root", "secret", "password", "pass", "test", "testing", "null", "none", "changeme",
+        "example", "dummy", "fake", "xxx",
+    ];
+    let placeholder = |v: &str| PLACEHOLDERS.contains(&v.to_ascii_lowercase().as_str());
+    let random_looking = |v: &str| {
+        if v.len() < 20 || v.contains(['/', ' ']) {
+            return false;
+        }
+        let classes = [
+            v.chars().any(|c| c.is_ascii_lowercase()),
+            v.chars().any(|c| c.is_ascii_uppercase()),
+            v.chars().any(|c| c.is_ascii_digit()),
+        ]
+        .iter()
+        .filter(|b| **b)
+        .count();
+        let mut counts = std::collections::HashMap::new();
+        for c in v.chars() {
+            *counts.entry(c).or_insert(0usize) += 1;
+        }
+        let n = v.chars().count() as f64;
+        let entropy: f64 = counts
+            .values()
+            .map(|&k| {
+                let p = k as f64 / n;
+                -p * p.log2()
+            })
+            .sum();
+        classes >= 2 && entropy >= 3.5
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        let line = line.strip_prefix("export ").unwrap_or(line).trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return false;
+        };
+        let k = k.trim();
+        if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return false;
+        }
+        let v = v.trim();
+        let v = if let Some(q) = v
+            .strip_prefix('"')
+            .and_then(|r| r.split_once('"'))
+            .map(|(a, _)| a)
+        {
+            q
+        } else if let Some(q) = v
+            .strip_prefix('\'')
+            .and_then(|r| r.split_once('\''))
+            .map(|(a, _)| a)
+        {
+            q
+        } else {
+            v.split(" #").next().unwrap_or("").trim()
+        };
+        if v.is_empty() {
+            continue;
+        }
+        if v.contains('$') || v.contains('`') {
+            return false;
+        }
+        let upper = k.to_ascii_uppercase();
+        if SECRET_WORDS.iter().any(|w| upper.contains(w)) && !placeholder(v) {
+            return false;
+        }
+        if TOKEN.is_match(v) || random_looking(v) {
+            return false;
+        }
+        if URL_PASSWORD
+            .captures(v)
+            .is_some_and(|c| !placeholder(&c[1]))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a file name is one of the test dotenv names a loader may load once its contents pass `env_file_safe`.
+pub(super) fn test_env_name(file: &str) -> bool {
+    matches!(
+        pyfs::basename(file),
+        ".env.test" | ".env.testing" | ".env.ci"
+    )
 }
 
 /// A value in the YAML subset `config/database.yml` uses: a scalar, a mapping, or something the guard doesn't read.

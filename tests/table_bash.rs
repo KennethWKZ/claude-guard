@@ -4599,6 +4599,104 @@ fn next_batch_moves_and_test_db_cases() {
     );
 }
 
+/// dotenv loaders (`dotenv`, `env-cmd`, `dotenvx`) of a test file (`.env.test`, `.env.testing`, `.env.ci`) pass when
+/// its contents hold nothing secret-looking, and the database keys it sets reach the local test database exemption;
+/// their default `.env`, other names and files with secrets stay blocked as reads of a secrets file.
+#[test]
+fn dotenv_loaders_of_safe_test_files() {
+    let dir = format!("{}/claude-guard-dotenv-{}", tmpdir(), std::process::id());
+    let _ = std::fs::remove_dir_all(&dir);
+    for d in ["", "sub", "bad", "pw", "remote"] {
+        std::fs::create_dir_all(format!("{dir}/{d}")).unwrap();
+    }
+    // Fixture values are built from parts: no secret-shaped literal sits in the test source.
+    let stripe = ["sk", "_test_", "4eC39HqLyjWDarjtT1zdp7dc"].concat();
+    let app_key = ["base64:", "q8Zr2vT0pLm9XwYc7Hn3Kd5Fs1Gb6Je4"].concat();
+    let files = [
+        (
+            ".env.test",
+            "NODE_ENV=test\nDATABASE_URL=mysql://root@127.0.0.1:3307/app_test\n".to_string(),
+        ),
+        (
+            ".env.testing",
+            format!("APP_ENV=testing\nAPP_KEY={app_key}\nDB_PORT=3307\n"),
+        ),
+        (".env.ci", format!("STRIPE_SECRET={stripe}\n")),
+        (".env.local", "X=1\n".to_string()),
+        (
+            "sub/.env.test",
+            "DB_PASSWORD=secret\nDB_HOST=127.0.0.1\n".to_string(),
+        ),
+        ("bad/.env.test", "HOME_DIR=${HOME}/x\n".to_string()),
+        (
+            "pw/.env.test",
+            "DATABASE_URL=mysql://root:Zq81kXp0Lw@127.0.0.1:3307/app_test\n".to_string(),
+        ),
+        (
+            "remote/.env.test",
+            "DATABASE_URL=mysql://root@db.example.invalid:3306/app\n".to_string(),
+        ),
+    ];
+    for (name, body) in &files {
+        std::fs::write(format!("{dir}/{name}"), body).unwrap();
+    }
+    const ENV: &str = "reading a secrets file";
+    // (command, verdict: "" allow, "ask", or a deny reason part, "deny" any deny)
+    let cases: &[(&str, &str)] = &[
+        ("dotenv -e .env.test -- prisma migrate reset --force", ""),
+        (
+            "npx dotenv -e .env.test -- prisma migrate reset --force",
+            "",
+        ),
+        ("env-cmd -f .env.test prisma migrate reset", ""),
+        ("dotenvx run -f .env.test -- prisma migrate reset", ""),
+        ("dotenv -e .env.test -- npm test", ""),
+        ("dotenv -e sub/.env.test -- npm test", ""),
+        ("dotenv -e .env.test -p DATABASE_URL", ""),
+        (
+            "dotenv -e remote/.env.test -- prisma migrate reset --force",
+            "ask",
+        ),
+        ("dotenv -e .env.test -- printenv", "deny"),
+        ("dotenv -e .env.test -- sudo ls", "deny"),
+        ("dotenv -e .env.test -- rm -rf ~/x", "deny"),
+        ("dotenv -e .env.test -- cat .env", ENV),
+        ("dotenv -e .env.testing -- npm test", ENV),
+        ("dotenv -e .env.ci -- npm test", ENV),
+        ("dotenv -e .env -- npm test", ENV),
+        ("dotenv -e .env.test -e .env.local -- npm test", ENV),
+        ("dotenv -e bad/.env.test -- npm test", ENV),
+        ("dotenv -e pw/.env.test -- npm test", ENV),
+        ("dotenv -e missing/.env.test -- npm test", ENV),
+        ("dotenv -- npm test", ENV),
+        ("env-cmd npm test", ENV),
+        ("dotenvx run -- npm test", ENV),
+    ];
+    let mut fails = Vec::new();
+    for (cmd, want) in cases {
+        let input =
+            serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": dir})
+                .to_string();
+        let o = run(&["bash"], &input);
+        let ok = match *want {
+            "" => o.stdout.trim().is_empty(),
+            "ask" => o.stdout.contains("\"ask\""),
+            "deny" => o.stdout.contains("\"deny\""),
+            w => o.stdout.contains("\"deny\"") && o.stdout.contains(w),
+        };
+        if !ok {
+            fails.push(format!("cmd={cmd:?} want={want:?} got={}", o.stdout.trim()));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        fails.is_empty(),
+        "{} failed:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+}
+
 /// git discards and cleans ask only when `git status` (or `git clean --dry-run`) in the hook's cwd shows something to
 /// lose, and that check never runs code the repository configures (a clean filter, core.fsmonitor).
 #[test]
