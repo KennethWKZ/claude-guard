@@ -343,7 +343,7 @@ pub(super) fn ask(
         .or_else(|| cluster(seg).map(|what| format!(
             "deletes cluster-wide Kubernetes resources ({what}). Approve if you meant to; check the context first (kubectl config current-context)."
         )))
-        .or_else(|| storage(seg))
+        .or_else(|| storage(seg, command))
         .or_else(|| secret_store(seg).map(|what| format!(
             "deletes secrets or a secret store for good ({what}). Approve if you meant to."
         )));
@@ -1460,8 +1460,12 @@ fn dry_run(args: &[String], names: &[&str]) -> bool {
 }
 
 /// Cloud storage, backup and snapshot deletes.
-fn storage(seg: &[String]) -> Option<String> {
+fn storage(seg: &[String], command: &str) -> Option<String> {
     let (tool, args) = tool_words(seg);
+    // `aws s3 rm|sync --delete` of a `-test` bucket on the local emulator (`infra::aws_local_test`).
+    if tool == "aws" && super::infra::aws_local_test(args, command) {
+        return None;
+    }
     if args.iter().any(|a| a == "--help") {
         return None;
     }

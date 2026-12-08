@@ -4165,6 +4165,93 @@ fn local_test_db_wipes_skip_the_ask() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
+/// aws deletes on a local emulator (the shared `local-aws` stack) of resources named `_test`/`-test` don't ask;
+/// real AWS, other names and names the guard can't read still do.
+#[test]
+fn local_aws_test_deletes_skip_the_ask() {
+    let cases: &[(&str, bool)] = &[
+        // (command, asks)
+        (
+            "aws dynamodb delete-table --table-name app_test --endpoint-url http://localhost:8000",
+            false,
+        ),
+        (
+            "aws --endpoint-url=http://127.0.0.1:8000 dynamodb delete-table --table-name orders-test",
+            false,
+        ),
+        (
+            "AWS_ENDPOINT_URL=http://localhost:8000 aws dynamodb delete-table --table-name app_test",
+            false,
+        ),
+        (
+            "export AWS_ENDPOINT_URL_DYNAMODB=http://localhost:8000 && aws dynamodb delete-table --table-name app_test",
+            false,
+        ),
+        (
+            "T=app_test; aws dynamodb delete-table --table-name \"$T\" --endpoint-url http://localhost:8000",
+            false,
+        ),
+        (
+            "aws sqs delete-queue --queue-url http://localhost:8000/000000000000/jobs-test --endpoint-url http://localhost:8000",
+            false,
+        ),
+        (
+            "aws s3 rb s3://uploads-test --force --endpoint-url http://localhost:8000",
+            false,
+        ),
+        (
+            "aws s3 rm s3://uploads-test/tmp --recursive --endpoint-url http://localhost:8000",
+            false,
+        ),
+        (
+            "aws sns delete-topic --topic-arn arn:aws:sns:ap-southeast-1:000000000000:events-test --endpoint-url http://localhost:8000",
+            false,
+        ),
+        ("aws dynamodb delete-table --table-name app_test", true),
+        (
+            "aws dynamodb delete-table --table-name app --endpoint-url http://localhost:8000",
+            true,
+        ),
+        (
+            "aws dynamodb delete-table --table-name app_test --endpoint-url https://dynamodb.ap-southeast-1.amazonaws.com",
+            true,
+        ),
+        (
+            "aws dynamodb delete-table --table-name \"$T\" --endpoint-url http://localhost:8000",
+            true,
+        ),
+        (
+            "aws dynamodb delete-table --cli-input-json file://t.json --endpoint-url http://localhost:8000",
+            true,
+        ),
+        (
+            "AWS_ENDPOINT_URL=http://localhost:8000 AWS_ENDPOINT_URL_DYNAMODB=https://dynamodb.ap-southeast-1.amazonaws.com aws dynamodb delete-table --table-name app_test",
+            true,
+        ),
+        (
+            "aws s3 rb s3://uploads --force --endpoint-url http://localhost:8000",
+            true,
+        ),
+        (
+            "aws rds delete-db-instance --db-instance-identifier app-test --skip-final-snapshot",
+            true,
+        ),
+    ];
+    let mut fails = Vec::new();
+    for (cmd, asks) in cases {
+        let o = run(&["bash"], &bash_input(cmd));
+        let got_ask = o.stdout.contains("\"ask\"");
+        let clean = o.stdout.trim().is_empty();
+        if (*asks && !got_ask) || (!*asks && !clean) {
+            fails.push(format!(
+                "cmd={cmd:?} want_ask={asks} got={}",
+                o.stdout.trim()
+            ));
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
 /// git discards and cleans ask only when `git status` (or `git clean --dry-run`) in the hook's cwd shows something to
 /// lose, and that check never runs code the repository configures (a clean filter, core.fsmonitor).
 #[test]

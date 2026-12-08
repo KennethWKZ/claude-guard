@@ -146,6 +146,7 @@ pub(super) fn cloud_delete(segs: &[(Vec<String>, String)], command: &str) -> Opt
         .find_map(|(seg, _)| {
             let (tool, args) = tool_words(seg);
             iac(tool, args, command).or_else(|| match provider(tool, args) {
+                Some(_) if tool == "aws" && aws_local_test(args, command) => None,
                 Some((what, false)) => Some(what),
                 _ => None,
             })
@@ -194,6 +195,9 @@ fn segment_db(
         return Some(w);
     }
     if let Some((what, true)) = provider(tool, args) {
+        if tool == "aws" && aws_local_test(args, whole) {
+            return None;
+        }
         return Some(what);
     }
     let (name, lang) = client(seg)?;
@@ -1006,6 +1010,136 @@ fn pulumi_subcommand(args: &[String]) -> (&str, &[String]) {
         i += 1;
     }
     ("", &[])
+}
+
+/// Whether an `aws` delete goes to a local emulator (the shared `local-aws` stack) and only names test resources: the
+/// endpoint is loopback (`--endpoint-url`, else `AWS_ENDPOINT_URL_<SERVICE>` or `AWS_ENDPOINT_URL` set by the command:
+/// `localhost`, `127.0.0.1` or `[::1]`), and every resource it names ends `_test` or `-test`: the values of its
+/// `--…-name(s)`, `--…-id(s)`, `--…-arn` and `--…-url` options and `--bucket` (an ARN or URL by its last part), and
+/// `s3://BUCKET` operands. No name it can read, `--cli-input-json|yaml`, or a value the command builds: not covered.
+/// Rust only.
+pub(super) fn aws_local_test(args: &[String], command: &str) -> bool {
+    static LOOPBACK: LazyLock<Regex> =
+        LazyLock::new(|| re(r"^https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:/.*)?$"));
+    let vars = plain_vars(command);
+    let assigned: Vec<String> = super::shellvals::assignments(command)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    let var = |n: &str| -> Option<Option<String>> {
+        match vars.iter().find(|(v, _)| v == n) {
+            Some((_, v)) => Some(Some(v.clone())),
+            None if assigned.iter().any(|a| a == n) => None,
+            None => Some(None),
+        }
+    };
+    // A word as plain text, with a `$NAME` the command sets once put in.
+    let plain = |w: &str| -> Option<String> {
+        let name = w
+            .strip_prefix("${")
+            .and_then(|r| r.strip_suffix('}'))
+            .or_else(|| w.strip_prefix('$'));
+        match name {
+            Some(n) => var(n).flatten(),
+            None => (!w.contains(['$', '`'])).then(|| w.to_string()),
+        }
+    };
+    if args.iter().any(|a| a.starts_with("--cli-input-")) {
+        return false;
+    }
+    let opt = |name: &str| -> Option<String> {
+        args.iter().enumerate().find_map(|(i, a)| {
+            a.strip_prefix(&format!("{name}="))
+                .map(str::to_string)
+                .or_else(|| (a == name).then(|| args.get(i + 1).cloned()).flatten())
+        })
+    };
+    let service = args
+        .iter()
+        .enumerate()
+        .filter(|(i, a)| {
+            !a.starts_with('-') && !(*i > 0 && AWS_VALUE.contains(&args[i - 1].as_str()))
+        })
+        .map(|(_, a)| a.clone())
+        .next()
+        .unwrap_or_default();
+    let endpoint = match opt("--endpoint-url") {
+        Some(e) => plain(&e),
+        None => {
+            let specific = format!(
+                "AWS_ENDPOINT_URL_{}",
+                service.to_ascii_uppercase().replace('-', "_")
+            );
+            match (var(&specific), var("AWS_ENDPOINT_URL")) {
+                (Some(Some(e)), _) => Some(e),
+                (Some(None), Some(Some(e))) => Some(e),
+                _ => None,
+            }
+        }
+    };
+    if !endpoint.is_some_and(|e| LOOPBACK.is_match(&e)) {
+        return false;
+    }
+    let last_part = |v: &str| -> String {
+        v.trim_end_matches('/')
+            .rsplit(['/', ':'])
+            .next()
+            .unwrap_or(v)
+            .to_string()
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) if a.starts_with("--") => (f, Some(v.to_string())),
+            _ => (a, None),
+        };
+        let names_flag = flag.starts_with("--")
+            && flag != "--endpoint-url"
+            && (flag == "--bucket"
+                || ["-name", "-names", "-id", "-ids", "-arn", "-url"]
+                    .iter()
+                    .any(|s| flag.ends_with(s)));
+        if names_flag {
+            let mut vals = Vec::new();
+            match inline {
+                Some(v) => vals.push(v),
+                None => {
+                    // A list option takes every word up to the next option.
+                    let mut k = i + 1;
+                    while let Some(v) = args.get(k).filter(|v| !v.starts_with("--")) {
+                        vals.push(v.clone());
+                        k += 1;
+                        if !flag.ends_with('s') {
+                            break;
+                        }
+                    }
+                    i = k - 1;
+                }
+            }
+            if vals.is_empty() {
+                return false;
+            }
+            for v in vals {
+                let Some(v) = plain(&v) else {
+                    return false;
+                };
+                names.push(last_part(&v));
+            }
+        } else if let Some(rest) = a.strip_prefix("s3://") {
+            let bucket = rest.split('/').next().unwrap_or_default().to_string();
+            match plain(&bucket) {
+                Some(b) => names.push(b),
+                None => return false,
+            }
+        }
+        i += 1;
+    }
+    !names.is_empty()
+        && names
+            .iter()
+            .all(|n| n.ends_with("_test") || n.ends_with("-test"))
 }
 
 /// Provider CLI deletes, as `tool what`, and whether they delete a database.
