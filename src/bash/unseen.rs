@@ -898,7 +898,7 @@ fn code_runs(s: &[String], whole: &str) -> Option<(Kind, String)> {
     }
     let (lang, codes) = match interp::source(s)? {
         (lang, Source::Inline(code)) => (lang, vec![code]),
-        (lang, Source::Stdin) if whole.contains("<<") => (lang, heredoc_bodies(whole, v)),
+        (lang, Source::Stdin) if whole.contains("<<") => (lang, interp::stdin_code(whole, v)),
         _ => return None,
     };
     for raw in codes {
@@ -1112,44 +1112,6 @@ fn blank_long_strings(code: &str, lang: Lang) -> String {
         i = if triple { e + 3 } else { e + 1 };
     }
     out.into_iter().collect()
-}
-
-/// The bodies of heredocs fed to a program called `verb` in `whole` (`python3 - <<'EOF' … EOF`).
-fn heredoc_bodies(whole: &str, verb_name: &str) -> Vec<String> {
-    static OPEN: LazyLock<Regex> = LazyLock::new(|| re(r#"<<(-?)\s*['"]?([A-Za-z_][\w.-]*)['"]?"#));
-    let lines: Vec<&str> = whole.split('\n').collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i];
-        i += 1;
-        let Some(c) = OPEN.captures(line) else {
-            continue;
-        };
-        let before = &line[..c.get(0).map_or(0, |m| m.start())];
-        let cmd = before.rsplit([';', '&', '|', '(']).next().unwrap_or("");
-        let feeds = cmd
-            .split_whitespace()
-            .any(|w| pyfs::basename(w.trim_matches(|x| x == '"' || x == '\'')) == verb_name);
-        let (tabs, delim) = (&c[1] == "-", c[2].to_string());
-        let mut body = Vec::new();
-        while i < lines.len() {
-            let l = if tabs {
-                lines[i].trim_start_matches('\t')
-            } else {
-                lines[i]
-            };
-            i += 1;
-            if l == delim {
-                break;
-            }
-            body.push(l);
-        }
-        if feeds {
-            out.push(body.join("\n"));
-        }
-    }
-    out
 }
 
 /// Whether `name` appears in `text` as a whole identifier.

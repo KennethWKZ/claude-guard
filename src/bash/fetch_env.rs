@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use super::interp::Source;
 use super::{is_assignment, pyfs};
 
 /// Interpreters and the options that make them run code from an argument instead of stdin.
@@ -116,16 +117,15 @@ pub(super) fn env_dump(
             return reason("reading /proc/*/environ");
         }
     }
-    // Only code an interpreter in this command runs: its arguments, or the whole text when a heredoc feeds it.
+    // Only code an interpreter in this command runs: its arguments, or what a heredoc feeds it on stdin
+    // (`interp::stdin_code`); text in other heredocs isn't its code.
     let interpreted = segs
         .iter()
         .filter(|(s, _)| INTERPRETERS.iter().any(|(n, _)| *n == verb(s)))
-        .map(|(s, _)| {
-            if command.contains("<<") {
-                command.to_string()
-            } else {
-                s[1..].join(" ")
-            }
+        .flat_map(|(s, _)| match super::interp::source(s) {
+            Some((_, Source::Inline(_) | Source::File(_) | Source::None)) => vec![s[1..].join(" ")],
+            _ if command.contains("<<") => super::interp::stdin_code(command, &s[0]),
+            _ => vec![s[1..].join(" ")],
         })
         .any(|code| {
             CODE_DUMP

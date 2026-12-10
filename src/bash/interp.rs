@@ -90,6 +90,64 @@ pub(super) fn lang_of(verb: &str) -> Option<Lang> {
 }
 
 /// The code an interpreter command runs: inline options, stdin, or a file.
+/// The code an interpreter called `verb` reads on stdin in `whole`: the bodies of heredocs fed to it directly
+/// (`python3 - <<'EOF'`) or piped to it (`cat <<'EOF' | python3 -`). Text in other heredocs (`cat > notes.md <<'EOF'`)
+/// isn't its code. With a here-string, or no body found that feeds it, the whole command: text the guard can't
+/// place is still checked.
+pub(super) fn stdin_code(whole: &str, verb: &str) -> Vec<String> {
+    static OPEN: LazyLock<Regex> = LazyLock::new(|| {
+        // INFALLIBLE: a literal pattern, compiled by the tests.
+        Regex::new(r#"<<(-?)\s*['"]?([A-Za-z_][\w.-]*)['"]?"#).expect("heredoc opener")
+    });
+    if whole.contains("<<<") {
+        return vec![whole.to_string()];
+    }
+    let name = pyfs::basename(verb);
+    let is_verb = |w: &str| pyfs::basename(w.trim_matches(|x| x == '"' || x == '\'')) == name;
+    let lines: Vec<&str> = whole.split('\n').collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        i += 1;
+        let Some(c) = OPEN.captures(line) else {
+            continue;
+        };
+        // INFALLIBLE: group 0 is the whole match.
+        let m = c.get(0).expect("match");
+        let cmd = line[..m.start()]
+            .rsplit([';', '&', '|', '('])
+            .next()
+            .unwrap_or("");
+        let direct = cmd.split_whitespace().any(is_verb);
+        let piped = line[m.end()..]
+            .split('|')
+            .skip(1)
+            .any(|stage| stage.split_whitespace().next().is_some_and(is_verb));
+        let (tabs, delim) = (&c[1] == "-", c[2].to_string());
+        let mut body = Vec::new();
+        while i < lines.len() {
+            let l = if tabs {
+                lines[i].trim_start_matches('\t')
+            } else {
+                lines[i]
+            };
+            i += 1;
+            if l == delim {
+                break;
+            }
+            body.push(l);
+        }
+        if direct || piped {
+            out.push(body.join("\n"));
+        }
+    }
+    if out.iter().all(|b| b.trim().is_empty()) {
+        return vec![whole.to_string()];
+    }
+    out
+}
+
 pub(super) fn source(seg: &[String]) -> Option<(Lang, Source)> {
     let lang = lang_of(seg.first()?)?;
     let mut args: &[String] = &seg[1..];
@@ -1361,4 +1419,32 @@ fn perl_pipe_opens(code: &str, env: &Env) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stdin_code;
+
+    #[test]
+    fn stdin_code_is_the_heredoc_fed_to_the_interpreter() {
+        let notes = "cat > n.md <<'EOF'\nprose\nEOF\n";
+        // Fed directly, with tabs stripped, or piped through cat: only that body.
+        assert_eq!(
+            stdin_code(&format!("{notes}python3 - <<'PY'\ncode\nPY"), "python3"),
+            ["code"]
+        );
+        assert_eq!(
+            stdin_code("python3 - <<-PY\n\tcode\n\tPY", "/usr/bin/python3"),
+            ["code"]
+        );
+        assert_eq!(
+            stdin_code("cat <<'EOF' | python3 -\ncode\nEOF", "python3"),
+            ["code"]
+        );
+        // A here-string, or no body that feeds it: the whole command.
+        let here = "python3 <<< 'code'";
+        assert_eq!(stdin_code(here, "python3"), [here]);
+        let other = format!("{notes}python3 -");
+        assert_eq!(stdin_code(&other, "python3"), std::slice::from_ref(&other));
+    }
 }

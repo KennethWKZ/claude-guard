@@ -366,7 +366,11 @@ pub(super) fn codes(segs: &[(Vec<String>, String)], whole: &str) -> Vec<(String,
             });
         match src {
             Source::Inline(code) => out.push((code, lang, print_mode)),
-            Source::Stdin if whole.contains("<<") => out.push((whole.to_string(), lang, false)),
+            Source::Stdin if whole.contains("<<") => {
+                for code in interp::stdin_code(whole, &seg[0]) {
+                    out.push((code, lang, false));
+                }
+            }
             _ => {}
         }
     }
