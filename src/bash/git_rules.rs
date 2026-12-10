@@ -172,13 +172,100 @@ pub(super) fn created_tree(seg: &[String]) -> Option<String> {
     }
 }
 
-/// A worktree the agent may drop whatever it holds: in $TMPDIR or /tmp, or under a `.claude/worktrees` folder.
+/// Where `git worktree add` or `git worktree move` puts a worktree, as written; None for any other git call.
+pub(super) fn worktree_dest(seg: &[String]) -> Option<String> {
+    let call = parse(seg)?;
+    if call.sub != "worktree" {
+        return None;
+    }
+    match call.rest.first().map(String::as_str) {
+        Some("add") => created_tree(seg),
+        Some("move") => {
+            let mut pos = Vec::new();
+            let mut opts = true;
+            for w in &call.rest[1..] {
+                if opts && w == "--" {
+                    opts = false;
+                } else if !(opts && w.starts_with('-')) {
+                    pos.push(w.clone());
+                }
+            }
+            pos.get(1).cloned()
+        }
+        _ => None,
+    }
+}
+
+/// What the guard does with a worktree placed by `git worktree add|move`.
+pub(super) enum Place {
+    Block(String),
+    Ask(String),
+}
+
+/// Agent worktrees live in `<repo>/.claude/worktrees/<name>` of the repository git runs in (its main checkout, also
+/// when run from another worktree): anywhere else blocks. A repository in a temp folder, or a folder that isn't in
+/// one, is left alone; a destination the guard can't read, or a repository without a main checkout, asks. `dest`:
+/// the destination with the command's own values filled in. Rust only.
+pub(super) fn worktree_place(seg: &[String], dest: &str, dirs: &[String]) -> Option<Place> {
+    let call = parse(seg)?;
+    let sub = call.rest.first()?.clone();
+    if dirs.is_empty() {
+        return None;
+    }
+    let unsure = |why: &str| {
+        Some(Place::Ask(format!(
+            "git worktree {sub}: the guard can't tell where the worktree goes ({why}). Agent worktrees go in <repo>/.claude/worktrees/<name>."
+        )))
+    };
+    if !call.global.is_empty() {
+        return unsure("--git-dir or --work-tree");
+    }
+    if dest.contains(['$', '`', '*', '?']) || dest.starts_with("__substitution__") {
+        return unsure(dest);
+    }
+    for d in folders(&call, dirs) {
+        let Some(common) = git_read(
+            &d,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        ) else {
+            continue; // not a repository: git refuses
+        };
+        let common = common.trim().trim_end_matches('/');
+        let Some(top) = common.strip_suffix("/.git") else {
+            return unsure("a repository without a main checkout");
+        };
+        if in_temp(top) {
+            continue;
+        }
+        let at = if dest.starts_with('/') {
+            dest.to_string()
+        } else {
+            format!("{}/{dest}", d.trim_end_matches('/'))
+        };
+        let (Ok(real), Ok(top_real)) = (pyfs::realpath(&at), pyfs::realpath(top)) else {
+            return unsure(dest);
+        };
+        let home = format!("{}/.claude/worktrees/", top_real.trim_end_matches('/'));
+        let name = real.trim_end_matches('/').strip_prefix(&home).unwrap_or("");
+        if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+            return Some(Place::Block(format!(
+                "git worktree {sub} puts the worktree outside this repository's .claude/worktrees ({dest}). Agent worktrees go in {top_real}/.claude/worktrees/<name>, and git creates the folders: git worktree add {top_real}/.claude/worktrees/<name> <branch>."
+            )));
+        }
+    }
+    None
+}
+
+/// A worktree the agent may drop whatever it holds: in $TMPDIR or /tmp, or a registered agent worktree's root
+/// (`<repo>/.claude/worktrees/<name>`).
 fn throwaway_tree(at: &str) -> bool {
-    in_temp(at)
-        || std::fs::canonicalize(at)
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| at.to_string())
-            .contains("/.claude/worktrees/")
+    let real = real_dir(at);
+    in_temp(at) || super::agent_worktree_root(&real).is_some_and(|r| r == real)
+}
+
+/// A folder after symlinks (the part that exists), as written when it can't be resolved.
+fn real_dir(at: &str) -> String {
+    pyfs::realpath(at).unwrap_or_else(|_| at.trim_end_matches('/').to_string())
 }
 
 /// Forget cached outputs and the spent budget (start of a hook call).
@@ -665,7 +752,8 @@ pub(super) fn ask(
             return None;
         }
     }
-    // A repository inside a temp folder holds nothing a delete there couldn't drop anyway.
+    // A repository inside a temp folder, or an agent worktree (`<repo>/.claude/worktrees/<name>`), holds nothing a
+    // delete there couldn't drop anyway.
     let discards = matches!(
         call.sub.as_str(),
         "reset"
@@ -677,8 +765,15 @@ pub(super) fn ask(
             | "clean"
             | "show"
             | "cat-file"
+            | "submodule"
     );
-    if discards && call.global.is_empty() && !dirs.is_empty() && dirs.iter().all(|d| in_temp(d)) {
+    if discards
+        && call.global.is_empty()
+        && !dirs.is_empty()
+        && dirs
+            .iter()
+            .all(|d| in_temp(d) || super::in_agent_worktree(&real_dir(d)))
+    {
         return None;
     }
     if let Some(saved) = diffed.filter(|s| s.key == format!("{:?}{:?}", call.c_dirs, call.global)) {

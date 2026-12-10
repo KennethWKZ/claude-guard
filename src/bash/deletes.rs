@@ -1115,7 +1115,7 @@ pub(super) fn xargs_commands(
                     let dotdot = o.contains("..");
                     ok &= p.starts_with('/')
                         && !dotdot
-                        && TEMP_ITEM.is_match(&pyfs::realpath(&p).map_err(Crash)?)
+                        && super::disposable(&pyfs::realpath(&p).map_err(Crash)?)
                         && !super::delete_target_unsafe(&p, cwd, cds)?;
                 }
                 ok

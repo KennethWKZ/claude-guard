@@ -3486,7 +3486,11 @@ fn for_word_lists_and_zx_template_literals() {
 /// safer way.
 #[test]
 fn relative_deletes_follow_the_hook_cwd() {
-    let project = env!("CARGO_MANIFEST_DIR");
+    // Real work: the crate's folder, or the main checkout when the tests run in an agent worktree, where deletes pass.
+    let manifest = env!("CARGO_MANIFEST_DIR");
+    let project = &manifest[..manifest
+        .find("/.claude/worktrees/")
+        .unwrap_or(manifest.len())];
     let scratch = format!(
         "{}/claude-guard-rm-relative-{}",
         tmpdir(),
@@ -5328,13 +5332,13 @@ fn git_worktree_remove_and_fresh_checkouts() {
         ),
         (
             format!(
-                "git worktree add -q --detach {root}/fresh HEAD && cd {root}/fresh && git reset -q --hard HEAD"
+                "git worktree add -q --detach {repo}/.claude/worktrees/fresh HEAD && cd {repo}/.claude/worktrees/fresh && git reset -q --hard HEAD"
             ),
             "allow",
         ),
         (
             format!(
-                "W={root}/fresh2; git worktree add -q --detach $W HEAD && cd $W && git merge -q x; git merge --abort; git reset -q --hard HEAD"
+                "W={repo}/.claude/worktrees/fresh2; git worktree add -q --detach $W HEAD && cd $W && git merge -q x; git merge --abort; git reset -q --hard HEAD"
             ),
             "allow",
         ),
@@ -5346,10 +5350,12 @@ fn git_worktree_remove_and_fresh_checkouts() {
             format!(
                 "git worktree add -q --detach {root}/wt-dirty HEAD; cd {root}/wt-dirty && git reset --hard"
             ),
-            "ask",
+            // A worktree next to the repository, not in its .claude/worktrees: blocked before the discard is read.
+            "deny",
         ),
         (
-            format!("git worktree add -q --detach {root}/other HEAD && git reset --hard"),
+            "git worktree add -q --detach .claude/worktrees/other HEAD && git reset --hard"
+                .to_string(),
             "ask",
         ),
         (format!("cd {root}/wt-dirty && git reset --hard"), "ask"),
@@ -5422,6 +5428,232 @@ fn git_worktree_remove_and_fresh_checkouts() {
         };
         if got != *want {
             fails.push(format!("{cmd}: want {want}, got {got} {out}"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&temp_repo);
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+#[test]
+fn agent_worktrees_are_the_agents_own() {
+    // A registered `<repo>/.claude/worktrees/<name>` (outside temp: cargo's target tmp) is the agent's own checkout:
+    // discards there don't ask and deletes below its root pass. Its root, its `.git` link, `.claude/worktrees`, a
+    // folder only named like one, links leading out and work moved in from outside still deny; `git worktree add`
+    // and `move` must land in the repository's own `.claude/worktrees`.
+    let root = format!(
+        "{}/agent-wt-{}",
+        env!("CARGO_TARGET_TMPDIR"),
+        std::process::id()
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(format!("{root}/outside")).unwrap();
+    let git = |dir: &str, args: &[&str]| {
+        let ok = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .current_dir(dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?} in {dir}");
+    };
+    let repo = format!("{root}/repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(format!("{repo}/f.txt"), "a\n").unwrap();
+    git(&repo, &["add", "f.txt"]);
+    git(&repo, &["commit", "-qm", "x"]);
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            ".claude/worktrees/agent",
+            "HEAD",
+        ],
+    );
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &format!("{root}/sib"),
+            "HEAD",
+        ],
+    );
+    let agent = format!("{repo}/.claude/worktrees/agent");
+    for d in [&repo, &agent, &format!("{root}/sib")] {
+        std::fs::write(format!("{d}/f.txt"), "b\n").unwrap();
+        std::fs::write(format!("{d}/new.txt"), "u\n").unwrap();
+    }
+    std::fs::create_dir_all(format!("{agent}/app/x")).unwrap();
+    std::os::unix::fs::symlink(format!("{root}/outside"), format!("{agent}/out")).unwrap();
+    // Only named like an agent worktree: its `.git` file copies the real one's, whose link points back elsewhere.
+    let fake = format!("{repo}/.claude/worktrees/fake");
+    std::fs::create_dir_all(format!("{fake}/app")).unwrap();
+    std::fs::copy(format!("{agent}/.git"), format!("{fake}/.git")).unwrap();
+    let temp_repo = format!("{}/cg-agent-wt-temp-{}", tmpdir(), std::process::id());
+    let _ = std::fs::remove_dir_all(&temp_repo);
+    std::fs::create_dir_all(&temp_repo).unwrap();
+    git(&temp_repo, &["init", "-q"]);
+    let tmp = tmpdir();
+    let a = ".claude/worktrees/agent";
+    let cases: Vec<(&str, String, &str)> = vec![
+        // Discards in the agent's worktree.
+        (&repo, format!("cd {a} && git reset --hard"), "allow"),
+        (&repo, format!("cd {a} && git checkout -- f.txt"), "allow"),
+        (&repo, format!("git -C {a} restore ."), "allow"),
+        (&repo, format!("cd {a} && git clean -fd"), "allow"),
+        (
+            &repo,
+            format!("cd {a} && git show HEAD:f.txt > f.txt"),
+            "allow",
+        ),
+        (&agent, "git switch -f --detach HEAD".into(), "allow"),
+        // Real work stays protected: the main checkout, a worktree next to it, global options.
+        (&repo, "git reset --hard".into(), "ask"),
+        (&repo, format!("cd {root}/sib && git reset --hard"), "ask"),
+        (
+            &repo,
+            format!("cd {a} && git -C {repo} checkout -- f.txt"),
+            "ask",
+        ),
+        (
+            &repo,
+            format!("cd {a} && git --git-dir={repo}/.git --work-tree={repo} reset --hard"),
+            "ask",
+        ),
+        (&repo, format!("cd {fake} && git reset --hard"), "ask"),
+        // Deletes below the root.
+        (&repo, format!("rm -rf {a}/app"), "allow"),
+        (&agent, "rm -rf app vendor new.txt".into(), "allow"),
+        (&repo, format!("rm -rf {agent}/*"), "allow"),
+        (
+            &repo,
+            format!("find {a}/app -name '*.bak' -delete"),
+            "allow",
+        ),
+        (
+            &repo,
+            format!("python3 -c \"import shutil; shutil.rmtree('{agent}/app')\""),
+            "allow",
+        ),
+        (
+            &repo,
+            format!("ls | xargs -I{{}} rm -rf {agent}/app/{{}}"),
+            "allow",
+        ),
+        (
+            &repo,
+            format!("mv {a}/app {a}/old && rm -rf {a}/old"),
+            "allow",
+        ),
+        // The root, its git link, the folder above, look-alikes, links out and work moved in.
+        (&repo, format!("rm -rf {a}"), "deny"),
+        (&repo, format!("rm -rf {agent}/"), "deny"),
+        (&repo, format!("rm -rf {agent}/."), "deny"),
+        (&repo, format!("rm -rf {a}/.git"), "deny"),
+        (&repo, format!("rm -rf {agent}/.*"), "deny"),
+        (&repo, "rm -rf .claude/worktrees".into(), "deny"),
+        (&repo, format!("rm -rf {a}/../../../f.txt"), "deny"),
+        (&repo, format!("rm -rf {fake}/app"), "deny"),
+        (&repo, format!("rm -rf {a}/out/x"), "deny"),
+        (&repo, format!("find {a} -delete"), "deny"),
+        (
+            &repo,
+            format!("python3 -c \"import shutil; shutil.rmtree('{agent}')\""),
+            "deny",
+        ),
+        (
+            &repo,
+            format!("ls | xargs -I{{}} rm -rf {repo}/{{}}"),
+            "deny",
+        ),
+        (
+            &repo,
+            format!("mv {root}/outside {a}/app/ && rm -rf {a}/app"),
+            "deny",
+        ),
+        (
+            &repo,
+            format!("mv ~/Documents/x {a}/x && rm -rf {a}/x"),
+            "deny",
+        ),
+        (&repo, "rm -rf app".into(), "deny"),
+        // `git worktree remove --force` drops a registered agent worktree whatever it holds.
+        (&repo, format!("git worktree remove --force {a}"), "allow"),
+        // Where worktrees go.
+        (
+            &repo,
+            "git worktree add .claude/worktrees/new -b new".into(),
+            "allow",
+        ),
+        (
+            &repo,
+            format!("git worktree add {repo}/.claude/worktrees/n1 HEAD"),
+            "allow",
+        ),
+        (&agent, "git worktree add ../n2 -b n2".into(), "allow"),
+        (
+            &repo,
+            "W=.claude/worktrees/n4; git worktree add $W -b n4".into(),
+            "allow",
+        ),
+        (&repo, "git worktree add ../sib2 -b s2".into(), "deny"),
+        (&repo, format!("git worktree add {tmp}/w -b w"), "deny"),
+        (
+            &repo,
+            "git worktree add .claude/worktrees/a/b -b ab".into(),
+            "deny",
+        ),
+        (
+            &repo,
+            "git worktree add .claude/worktrees -b cw".into(),
+            "deny",
+        ),
+        (
+            &agent,
+            "git worktree add .claude/worktrees/n3 -b n3".into(),
+            "deny",
+        ),
+        (&root, format!("git -C {repo} worktree add ../x"), "deny"),
+        (&repo, format!("git worktree move {a} ../away"), "deny"),
+        (
+            &repo,
+            format!("git worktree move {a} .claude/worktrees/renamed"),
+            "allow",
+        ),
+        (&repo, "git worktree add \"$X\" -b x".into(), "ask"),
+        // A repository in temp, or no repository: left alone.
+        (
+            &repo,
+            format!("git -C {temp_repo} worktree add {tmp}/anywhere"),
+            "allow",
+        ),
+        (&tmp, "git worktree add x".into(), "allow"),
+    ];
+    let mut fails = Vec::new();
+    for (cwd, cmd, want) in &cases {
+        let input =
+            serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": cwd})
+                .to_string();
+        let out = run(&["bash"], &input).stdout;
+        let got = if out.contains("\"permissionDecision\": \"ask\"") {
+            "ask"
+        } else if out.contains("\"permissionDecision\": \"deny\"") {
+            "deny"
+        } else {
+            "allow"
+        };
+        if got != *want {
+            fails.push(format!("[{cwd}] {cmd}: want {want}, got {got} {out}"));
         }
     }
     let _ = std::fs::remove_dir_all(&root);

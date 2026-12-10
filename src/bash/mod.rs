@@ -1793,12 +1793,12 @@ pub(super) const REBUILDABLE: [&str; 9] = [
     ".pytest_cache",
 ];
 
-/// Whether deleting `arg` recursively could lose work: true unless it resolves inside $TMPDIR or /tmp, or is a
-/// rebuildable folder (`REBUILDABLE`) under the folder it runs in. A relative path is resolved against the hook's
-/// `cwd` and every folder the command `cd`s to (which `cd` ran first isn't tracked; a gating `cd DIR &&` right before
-/// the delete is passed alone as `cwd` instead, see `gated_cd`), and must be safe from each; with
-/// none to resolve against it is unsafe. Unexpanded variables (`"$dir"`), substitutions (`$(mktemp -d)/x`) and
-/// find's `{}` stay unchecked, as before.
+/// Whether deleting `arg` recursively could lose work: true unless it resolves inside $TMPDIR or /tmp or below an agent
+/// worktree's root (`below_agent_root`), or is a rebuildable folder (`REBUILDABLE`) under the folder it runs in. A
+/// relative path is resolved against the hook's `cwd` and every folder the command `cd`s to (which `cd` ran first
+/// isn't tracked; a gating `cd DIR &&` right before the delete is passed alone as `cwd` instead, see `gated_cd`), and
+/// must be safe from each; with none to resolve against it is unsafe. Unexpanded variables (`"$dir"`), substitutions
+/// (`$(mktemp -d)/x`) and find's `{}` stay unchecked, as before.
 fn delete_target_unsafe(arg: &str, cwd: &Cwd, cds: &[String]) -> Result<bool, Crash> {
     // `$PWD` is the folder the command runs in (Rust only).
     let arg = match ["$PWD", "${PWD}"].iter().find_map(|v| {
@@ -1810,7 +1810,7 @@ fn delete_target_unsafe(arg: &str, cwd: &Cwd, cds: &[String]) -> Result<bool, Cr
     };
     let p = home_path(&arg);
     if p.starts_with('/') {
-        return Ok(!TEMP_ITEM.is_match(&pyfs::realpath(&p).map_err(Crash)?));
+        return Ok(!disposable(&pyfs::realpath(&p).map_err(Crash)?));
     }
     // A tilde the home didn't expand is the shell's folder stack (`~-` is the previous folder, `~+`, `~2`) or another
     // account's home (`~bob`): not a name under the folder it runs in (Rust only).
@@ -1836,7 +1836,7 @@ fn delete_target_unsafe(arg: &str, cwd: &Cwd, cds: &[String]) -> Result<bool, Cr
     for base in &bases {
         let base = base.trim_end_matches('/');
         let real = pyfs::realpath(&format!("{base}/{rel}")).map_err(Crash)?;
-        if TEMP_ITEM.is_match(&real) {
+        if disposable(&real) {
             continue;
         }
         let root = pyfs::realpath(base).map_err(Crash)?;
@@ -1908,14 +1908,14 @@ fn real_paths(arg: &str, bases: &[&str]) -> Result<Option<Vec<String>>, Crash> {
     Ok(Some(out))
 }
 
-/// What this command moves, links or unpacks into a temp folder from outside it, so a delete there reaches the
-/// original: `mv ~/src/r /tmp/r` (or `rsync --remove-source-files`) puts the work itself in temp, `ln -s ~/src/r
-/// /tmp/r` makes a way into it, and unpacking an archive (`tar -x`, `unzip`, `ditto -x`, `7z x`, `cpio -i`, `pax -r`)
-/// can make such links (`archive_links`). The destination counts, or the moved name under it when it is a temp folder
-/// itself (`mv ~/r /tmp/`). A source the guard can't read (`"$f"`, find's `{}`, xargs input) counts as outside;
-/// rebuildable folders (`mv node_modules /tmp/nm`) and sources already in temp don't. Every simple command counts, also
-/// after the delete (a loop runs it again), in strings it runs (`bash -c 'mv ...'`) and in what wrappers run
-/// (`find -exec mv`, `xargs mv`). Rust only.
+/// What this command moves, links or unpacks into a temp folder or an agent worktree from outside it, so a delete
+/// there reaches the original: `mv ~/src/r /tmp/r` (or `rsync --remove-source-files`) puts the work itself in temp,
+/// `ln -s ~/src/r /tmp/r` makes a way into it, and unpacking an archive (`tar -x`, `unzip`, `ditto -x`, `7z x`,
+/// `cpio -i`, `pax -r`) can make such links (`archive_links`). The destination counts, or the moved name under it when
+/// it is a temp folder itself (`mv ~/r /tmp/`). A source the guard can't read (`"$f"`, find's `{}`, xargs input)
+/// counts as outside; rebuildable folders (`mv node_modules /tmp/nm`) and sources already in temp or below an agent
+/// worktree's root don't. Every simple command counts, also after the delete (a loop runs it again), in strings it
+/// runs (`bash -c 'mv ...'`) and in what wrappers run (`find -exec mv`, `xargs mv`). Rust only.
 fn moved_in(
     segs: &[(Vec<String>, String)],
     raw: &[Vec<String>],
@@ -1964,7 +1964,7 @@ fn moved_in(
             }
         }
     }
-    let in_temp = |d: &String| TEMP_ITEM.is_match(d) || is_temp_root(d);
+    let in_temp = |d: &String| TEMP_ITEM.is_match(d) || is_temp_root(d) || in_agent_worktree(d);
     for (k, (seg, _)) in segs.iter().enumerate() {
         let verb = pyfs::basename(&seg[0]);
         let words = words_without_redirs(&seg[1..]);
@@ -2043,7 +2043,7 @@ fn moved_in(
                 for (name, target) in links {
                     let at = format!("{}/{}", d.trim_end_matches('/'), name.trim_end_matches('/'));
                     let outside = match real_paths(target, &[pyfs::dirname(&at).as_str()])? {
-                        Some(r) => r.iter().any(|r| !TEMP_ITEM.is_match(r)),
+                        Some(r) => r.iter().any(|r| !disposable(r)),
                         None => true,
                     };
                     if outside {
@@ -2185,7 +2185,7 @@ fn moved_in(
                         pyfs::dirname(d)
                     };
                     match real_paths(src, &[from.as_str()])? {
-                        Some(r) => r.iter().any(|r| !TEMP_ITEM.is_match(r)),
+                        Some(r) => r.iter().any(|r| !disposable(r)),
                         None => true,
                     }
                 } else {
@@ -2263,7 +2263,7 @@ fn find_temp_start(raw: &[String], bases: &[&str]) -> Option<String> {
         if reals.is_empty()
             || !reals
                 .iter()
-                .all(|r| TEMP_ITEM.is_match(r) || is_temp_root(r))
+                .all(|r| TEMP_ITEM.is_match(r) || is_temp_root(r) || in_agent_worktree(r))
         {
             return None;
         }
@@ -2315,11 +2315,11 @@ fn tree_links(root: &str) -> Option<Vec<(String, String)>> {
     Some(out)
 }
 
-/// Whether a symlink at real path `at` with `target` as written leads outside temp (a relative target is read from
-/// the link's folder).
+/// Whether a symlink at real path `at` with `target` as written leads outside temp and agent worktrees (a relative
+/// target is read from the link's folder).
 fn link_leads_out(at: &str, target: &str) -> Result<bool, Crash> {
     Ok(match real_paths(target, &[pyfs::dirname(at).as_str()])? {
-        Some(r) => r.iter().any(|r| !TEMP_ITEM.is_match(r)),
+        Some(r) => r.iter().any(|r| !disposable(r)),
         None => true,
     })
 }
@@ -2953,6 +2953,87 @@ fn is_temp_root(real: &str) -> bool {
 }
 
 static TEMP_ROOT: LazyLock<Regex> = LazyLock::new(|| re(r"^/private/var/folders/[^/]+/[^/]+/T$"));
+
+/// The agent worktree a real path is in or is: `<repo>/.claude/worktrees/<name>`, when git registered that folder as
+/// a worktree of `<repo>` (its `.git` file names a folder under `<repo>/.git/worktrees/` whose `gitdir` points back).
+/// A folder that is only named so doesn't count. Rust only.
+pub(super) fn agent_worktree_root(real: &str) -> Option<String> {
+    const MARK: &str = "/.claude/worktrees/";
+    let mut from = 0;
+    while let Some(i) = real[from..].find(MARK) {
+        let at = from + i;
+        let repo = &real[..at];
+        let name = real[at + MARK.len()..].split('/').next().unwrap_or("");
+        if !repo.is_empty() && !matches!(name, "" | "." | "..") {
+            let root = format!("{repo}{MARK}{name}");
+            if registered_worktree(&root, repo) {
+                return Some(root);
+            }
+        }
+        from = at + 1;
+    }
+    None
+}
+
+fn registered_worktree(root: &str, repo: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(format!("{root}/.git")) else {
+        return false;
+    };
+    let Some(gitdir) = text.lines().next().and_then(|l| l.strip_prefix("gitdir: ")) else {
+        return false;
+    };
+    let gitdir = gitdir.trim();
+    let gitdir = if gitdir.starts_with('/') {
+        gitdir.to_string()
+    } else {
+        format!("{root}/{gitdir}")
+    };
+    let (Ok(g), Ok(r)) = (
+        pyfs::realpath(&gitdir),
+        pyfs::realpath(&format!("{repo}/.git")),
+    ) else {
+        return false;
+    };
+    if !std::path::Path::new(&r).is_dir()
+        || !g.starts_with(&format!("{}/worktrees/", r.trim_end_matches('/')))
+    {
+        return false;
+    }
+    let Ok(back) = std::fs::read_to_string(format!("{g}/gitdir")) else {
+        return false;
+    };
+    let back = back.trim();
+    let back = if back.starts_with('/') {
+        back.to_string()
+    } else {
+        format!("{g}/{back}")
+    };
+    pyfs::realpath(&back).is_ok_and(|b| Some(b) == pyfs::realpath(&format!("{root}/.git")).ok())
+}
+
+/// Whether a real path lies inside an agent worktree, below its root and not its `.git` link (a glob that could
+/// match `.git` counts as it): there a delete only drops the agent's own checkout. Rust only.
+pub(super) fn below_agent_root(real: &str) -> bool {
+    let Some(root) = agent_worktree_root(real) else {
+        return false;
+    };
+    let Some(rest) = real.strip_prefix(&format!("{root}/")) else {
+        return false;
+    };
+    let first = rest.split('/').next().unwrap_or("");
+    let globbed_dot = first.starts_with('.') && first.contains(['*', '?', '[']);
+    !first.is_empty() && first != ".git" && !globbed_dot && !first.contains('{')
+}
+
+/// Whether a real path is an agent worktree's root or lies inside it. Rust only.
+pub(super) fn in_agent_worktree(real: &str) -> bool {
+    agent_worktree_root(real).is_some()
+}
+
+/// A real path a delete there can't take work from: inside a temp folder, or below an agent worktree's root.
+pub(super) fn disposable(real: &str) -> bool {
+    TEMP_ITEM.is_match(real) || below_agent_root(real)
+}
 
 /// Whether deleting `arg` (resolved against `bases`) reaches something `moved` put in temp from outside: moved
 /// content when the delete is it, under it or above it; a link only when the delete goes through it (`/tmp/r/src`,
@@ -4673,6 +4754,14 @@ fn check_mode(
                 });
             }
         }
+        if let Some(dest) = git_rules::worktree_dest(seg) {
+            let dest = vals.as_mut().and_then(|v| v.path(&dest)).unwrap_or(dest);
+            match git_rules::worktree_place(seg, &home_path(&dest), dirs) {
+                Some(git_rules::Place::Block(r)) => return Ok(Some(r)),
+                Some(git_rules::Place::Ask(r)) => note_ask(r),
+                None => {}
+            }
+        }
         let saved = stashed
             .as_ref()
             .filter(|(_, at)| !env_repo && *at == here)
@@ -4923,6 +5012,8 @@ pub fn rule_of(reason: &str) -> &'static str {
         "git-clean"
     } else if r.starts_with("git stash clear") {
         "git-stash-clear"
+    } else if r.starts_with("git worktree ") {
+        "git-worktree-place"
     } else if r.starts_with("lost commits would become unrecoverable") {
         "git-history"
     } else if r.starts_with("drops or empties database data") {
