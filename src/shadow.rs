@@ -32,13 +32,13 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// The Python originals of bash, read, prompt and web in this build's checkout. Their copies under
+/// The originals of every hook (Python or shell) in this build's checkout. Their copies under
 /// `~/.claude/hooks` are gone, so these are what `--shadow` compares with when no `--reference` is given. A binary
 /// built from another checkout (a release built on CI) points at a folder that isn't on this Mac: set
 /// `CLAUDE_GUARD_REFERENCE_DIR` or pass `--reference`.
 pub const BUILD_REFERENCE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/reference");
 
-/// The reference folder for bash, read, prompt and web: `$CLAUDE_GUARD_REFERENCE_DIR` when set and not empty, else
+/// The reference folder for every hook's shadow run: `$CLAUDE_GUARD_REFERENCE_DIR` when set and not empty, else
 /// [`BUILD_REFERENCE_DIR`].
 pub fn reference_dir(var: Option<&str>) -> String {
     match var {
@@ -47,16 +47,15 @@ pub fn reference_dir(var: Option<&str>) -> String {
     }
 }
 
-/// Default `(reference, pip_reference)` for a hook's shadow run. husky and session-name still have their live
-/// scripts in `~/.claude/hooks` and compare with those.
-pub fn default_references(hook: &str, home: &str, dir: &str) -> (String, String) {
+/// Default `(reference, pip_reference)` for a hook's shadow run, all from the reference folder.
+pub fn default_references(hook: &str, dir: &str) -> (String, String) {
     let reference = match hook {
         "bash" => format!("{dir}/guard-bash.py"),
         "read" => format!("{dir}/guard-read-keys.py"),
         "prompt" => format!("{dir}/guard-prompt.py"),
         "web" => format!("{dir}/web-guard.sh"),
-        "session-name" => format!("{home}/.claude/hooks/session-name-from-title.sh"),
-        _ => format!("{home}/.claude/hooks/husky-worktree-hooks.py"),
+        "session-name" => format!("{dir}/session-name-from-title.sh"),
+        _ => format!("{dir}/husky-worktree-hooks.py"),
     };
     (reference, format!("{dir}/block-pip.sh"))
 }
@@ -926,10 +925,11 @@ mod tests {
             ("read", "guard-read-keys.py"),
             ("prompt", "guard-prompt.py"),
             ("web", "web-guard.sh"),
+            ("session-name", "session-name-from-title.sh"),
+            ("husky", "husky-worktree-hooks.py"),
         ] {
-            let (r, pip) = default_references(hook, "/h", &dir);
+            let (r, pip) = default_references(hook, &dir);
             assert_eq!(r, format!("{dir}/{file}"), "{hook}");
-            assert!(!r.starts_with("/h"), "{hook} must not use ~/.claude/hooks");
             assert!(
                 std::path::Path::new(&r).is_file(),
                 "{hook}: {r} is in the checkout"
@@ -941,13 +941,5 @@ mod tests {
         for f in ["web-guard.py", "guard-prompt.py"] {
             assert!(std::path::Path::new(&format!("{dir}/{f}")).is_file(), "{f}");
         }
-        assert_eq!(
-            default_references("session-name", "/h", &dir).0,
-            "/h/.claude/hooks/session-name-from-title.sh"
-        );
-        assert_eq!(
-            default_references("husky", "/h", &dir).0,
-            "/h/.claude/hooks/husky-worktree-hooks.py"
-        );
     }
 }

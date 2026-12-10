@@ -23,8 +23,7 @@
 //!   claude-guard <hook> --shadow [pre|post] [--reference F] [--pip-reference F] [--terms F] [--policy F] [--log F]
 //!                         run next to the old hook: never blocks or copies, logs agreement
 //!                         (starts `<hook> --shadow-compare` detached and returns at once). Default reference:
-//!                         bash, read, prompt, web: tests/reference/ in the build's checkout, or
-//!                         $CLAUDE_GUARD_REFERENCE_DIR; husky, session-name: ~/.claude/hooks
+//!                         tests/reference/ in the build's checkout, or $CLAUDE_GUARD_REFERENCE_DIR
 //!   claude-guard --version
 //!
 //! Overrides are arguments, never environment variables: a repo's settings `env` reaches hooks and could
@@ -208,7 +207,7 @@ fn main() {
         let h = home();
         let dir =
             shadow::reference_dir(std::env::var("CLAUDE_GUARD_REFERENCE_DIR").ok().as_deref());
-        let (reference, pip_reference) = shadow::default_references(cmd, &h, &dir);
+        let (reference, pip_reference) = shadow::default_references(cmd, &dir);
         let mut opts = shadow::Options {
             hook: cmd.to_string(),
             references: Vec::new(),
