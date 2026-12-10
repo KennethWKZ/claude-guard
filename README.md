@@ -30,6 +30,7 @@ Claude Code's sandbox and permission rules, not instead of them. See [What it do
 | `claude-guard husky` | PostToolUse `Bash\|EnterWorktree`, SessionStart | Copies husky's `.husky/_` (and GraphMind's git hooks) into new git worktrees | nothing more copied, logged; never blocks |
 | `claude-guard session-name` | UserPromptSubmit, SessionStart | Names an unnamed session from Claude's own title for it | prints nothing |
 | `claude-guard repo pre-bash` | PreToolUse `Bash`, in one repo | Guards a repo configures in its own `.claude/repo-guard.json`: the Logs Insights cost guard (raw `aws logs start-query`, and Python that starts queries without the repo's guard module) and, for repos where sessions share one working tree, the shared-tree guard (git outside the commit queue, history and branch moves, discards, shell and interpreter writes to locked folders, the write ledger) | allows, logs one line (blocks once the repo opts in) |
+| `claude-guard repo pre-edit` | PreToolUse `Edit\|MultiEdit\|Write\|NotebookEdit`, in one repo | Refuses Claude's edits to files the repo's scripts own (generated files, a script-written ledger), matched case-insensitively against the configured patterns | allows, logs one line |
 | `claude-guard repo post-read` | PostToolUse `Read\|Bash`, in one repo | Tells a session that a file it read earlier in the repo's tracked folders was changed since by someone else (another session, a script, a person), so it reads it again before relying on it; per-session records shared with the repo's Edit hook | prints nothing, logs one line |
 | `claude-guard dns-nxdomain` | not a hook | A tiny DNS responder that answers "no such domain" for blocked domains (see below) | skips that reply |
 | `claude-guard dns <command>` | not a hook | Sets up and checks the macOS DNS blocklist that sends those domains to the responder (see below) | stops with the failing command's exit code |
@@ -110,7 +111,7 @@ use them. To check it works, ask Claude Code to run `grep -r x .`: the Bash guar
 | --- | --- | --- |
 | `~/.config/claude-guard/blocked-terms.txt` | `prompt`, `web pre` | Names to watch for (customers, projects): one per line, `#` starts a comment, matched in any case as whole words. Optional |
 | `~/.config/claude-guard/url-policy.json` | `web pre` | Your own `allow_hosts`, `block_hosts` and `warn_hosts` lists on top of the built-in ones. Optional |
-| `<repo>/.claude/repo-guard.json` | `repo pre-bash`, `repo post-read` | That repo's rules and wording (version 1): `error_log`; under `pre_bash.logs_insights` the `guard_module` name and the `raw_cli_reason`, `script_reason` (`{path}`), `inline_reason` and `block_message` (`{why}`) texts; for the shared-tree guard `repo_label`, `locked_dirs`, `output_dirs` and the `pre_bash.git` (`block_message` with `{op}` `{message}` `{advice}`, per-operation `messages` and `advice`, defaults, `saved_prune_message`), `shell_writes`, `interpreter_writes` and `write_ledger` (`dir`, `override_env`) sections. Each rule set is on when its section is there. For `repo post-read`, `post_read`: `tracked_dirs`, `untracked_dirs`, `generated`, `record_dir`, `layer_suffixes`, `entity_command` (`runner`, `command`, `schema_dir`, `folder_key`), `read_only_runner_commands` and the `messages` (`changed_elsewhere` and `during_command` with `{files}`, `stale`). Found through `CLAUDE_PROJECT_DIR`; missing or invalid, the hook allows and says so in a `systemMessage` |
+| `<repo>/.claude/repo-guard.json` | `repo pre-bash`, `repo pre-edit`, `repo post-read` | That repo's rules and wording (version 1): `error_log`; under `pre_bash.logs_insights` the `guard_module` name and the `raw_cli_reason`, `script_reason` (`{path}`), `inline_reason` and `block_message` (`{why}`) texts; for the shared-tree guard `repo_label`, `locked_dirs`, `output_dirs` and the `pre_bash.git` (`block_message` with `{op}` `{message}` `{advice}`, per-operation `messages` and `advice`, defaults, `saved_prune_message`), `shell_writes`, `interpreter_writes` and `write_ledger` (`dir`, `override_env`) sections. Each rule set is on when its section is there. For `repo post-read`, `post_read`: `tracked_dirs`, `untracked_dirs`, `generated`, `record_dir`, `layer_suffixes`, `entity_command` (`runner`, `command`, `schema_dir`, `folder_key`), `read_only_runner_commands` and the `messages` (`changed_elsewhere` and `during_command` with `{files}`, `stale`). For `repo pre-edit`, `pre_edit.rules`: an ordered list of `patterns` (Python regexes) and a `reason` (`{path}`). Found through `CLAUDE_PROJECT_DIR`; missing or invalid, the hook allows and says so in a `systemMessage` |
 
 Logs go to `~/.local/state/claude-guard/` (owner-only files; `husky.log` and `bash-crash.log` rotate to `<log>.1` at
 1 MB):
@@ -373,6 +374,19 @@ shell, scripts run by path, `xargs` and `find -exec`. Checked against the Python
 An internal error allows the command and logs one line per rule set to the config's `error_log` (`--crash-log F`
 overrides it for tests). `repo pre-bash --shadow --reference <hook> [--reference <hook> ...]` runs next to the
 Python hooks during a shadow week: it never blocks or prints, and logs rule ids and agreement only.
+
+### `claude-guard repo pre-edit`
+
+Register it in one repo's `.claude/settings.json` (PreToolUse, matcher `Edit|MultiEdit|Write|NotebookEdit`). It refuses
+an edit to a file the repo's scripts own: the target (`file_path`, else `notebook_path`) is joined to the project
+folder, resolved through symlinks (the nearest existing parent for a file not written yet) and compared with the
+project case-insensitively, as a lower-case repo-relative path. A target outside the project passes. The first rule in
+`pre_edit.rules` with a matching pattern denies, with its `reason` (`{path}` filled in). Patterns are Python regexes
+searched in the path; a bare `$` also matches before a final newline, as in Python, and syntax the `regex` crate lacks
+(lookarounds) is a config error. An internal error allows the edit and logs one line to `error_log` (`--crash-log F`
+for tests). Bash file commands are not checked here. Ported from a Python hook and checked against it by
+`tests/differential_repo_edit.rs`, which runs when `CLAUDE_GUARD_REF_REPO_EDIT` and `CLAUDE_GUARD_REF_REPO_CONFIG`
+point at the reference hook and its config.
 
 ### `claude-guard repo post-read`
 

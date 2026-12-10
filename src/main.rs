@@ -12,6 +12,8 @@
 //!                         PreToolUse Bash guards a repo configures in .claude/repo-guard.json (was a repo's Python hooks)
 //!   claude-guard repo pre-bash --shadow --reference F [--reference F ...] [--log F]
 //!                         shadow mode against the repo's Python hooks, given in its settings' order
+//!   claude-guard repo pre-edit [--crash-log F]
+//!                         PreToolUse Edit|Write: refuses files the repo's scripts own (generated files), as configured
 //!   claude-guard repo post-read [--crash-log F]
 //!                         PostToolUse Read|Bash: tells a session a file it read was changed by someone else since
 //!   claude-guard repo post-read --shadow --reference F [--records DIR] [--log F]
@@ -44,6 +46,7 @@ mod pyre;
 mod quiet_panic;
 mod read;
 mod repo;
+mod repo_edit;
 mod repo_read;
 mod repo_tree;
 mod session_name;
@@ -85,7 +88,7 @@ fn home() -> String {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: claude-guard bash [--crash-log F] | read | husky | prompt [--strict] [--terms F] [--log F] | web pre|post [--policy F] [--log F] [--guard F] [--terms F] | web --list-hosts | session-name | repo pre-bash [--crash-log F] | repo pre-bash --shadow --reference F [--reference F ...] [--log F] | repo post-read [--crash-log F] | repo post-read --shadow --reference F [--records DIR] [--log F] | dns-nxdomain [--port N] [--log F] | dns list|install|agent|check|status|remove|diagnose|help | <hook> --shadow [pre|post] [--reference F] [--pip-reference F] [--terms F] [--policy F] [--log F] | --version"
+        "usage: claude-guard bash [--crash-log F] | read | husky | prompt [--strict] [--terms F] [--log F] | web pre|post [--policy F] [--log F] [--guard F] [--terms F] | web --list-hosts | session-name | repo pre-bash [--crash-log F] | repo pre-bash --shadow --reference F [--reference F ...] [--log F] | repo pre-edit [--crash-log F] | repo post-read [--crash-log F] | repo post-read --shadow --reference F [--records DIR] [--log F] | dns-nxdomain [--port N] [--log F] | dns list|install|agent|check|status|remove|diagnose|help | <hook> --shadow [pre|post] [--reference F] [--pip-reference F] [--terms F] [--policy F] [--log F] | --version"
     );
     std::process::exit(64);
 }
@@ -173,6 +176,15 @@ fn main() {
             }
         });
         std::process::exit(0);
+    }
+    if cmd == "repo" && args.get(1).map(String::as_str) == Some("pre-edit") {
+        // `repo pre-edit [--crash-log <file>]`: the generated-file guard; always exits 0.
+        let crash_log = match &args[2..] {
+            [] => None,
+            [flag, path] if flag == "--crash-log" => Some(path.clone()),
+            _ => usage(),
+        };
+        std::process::exit(repo_edit::main(crash_log.as_deref()));
     }
     if cmd == "repo" && args.get(1).map(String::as_str) == Some("post-read") {
         // `repo post-read [--crash-log <file>]`: the stale-read notice; always exits 0.
