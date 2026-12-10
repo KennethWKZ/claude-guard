@@ -280,6 +280,18 @@ fn generate(rng: &mut Rng, d: &str) -> String {
         "python3 -c'x.start_query()'",
         "python3 -m mod -c 'x.start_query()'",
         "cat <<'EOF' | grep start_query\n.start_query(\nEOF",
+        "eval \"python3 -c 'x.start_query()'\"",
+        "eval 'aws logs start-query'",
+        "eval echo hi; python3 -c 'import guard_x'",
+        "echo 'x.start_query()' | python3 -",
+        "echo -n 'x.start_query()' |& python3",
+        "printf '%s\\n' 'x.start_query()' | python3",
+        "echo \"python3 -c 'x.start_query()'\" | bash",
+        "echo 'aws logs start-query' | sh",
+        "echo 'aws logs start-query' | grep aws",
+        "echo 'x.start_query()' | grep q | python3 -",
+        "echo 'x.start_query()' > n.txt; python3 -",
+        "echo 'import guard_x; x.start_query()' | python3 -",
     ];
     let noise = [
         "\u{1c}", "\u{a0}", "\t", "\r", "ı", "²", "\\", "'", "\"", "(", ")", "<<", "<<-", "<<<",

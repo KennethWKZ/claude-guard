@@ -200,6 +200,31 @@ fn blocks_unguarded_queries_wherever_they_run() {
             "bash <<< 'aws logs start-query --query-string x'",
             "raw query: use the wrapper",
         ),
+        // eval runs its arguments; echo/printf output piped in is the next command's stdin.
+        (
+            "eval \"python3 -c 'x.start_query()'\"",
+            "inline Python queries without the guard",
+        ),
+        (
+            "echo 'x.start_query()' | python3 -",
+            "inline Python queries without the guard",
+        ),
+        (
+            "printf '%s\\n' 'x.start_query()' | python3",
+            "inline Python queries without the guard",
+        ),
+        (
+            "echo \"python3 -c 'x.start_query()'\" | bash",
+            "inline Python queries without the guard",
+        ),
+        (
+            "eval 'aws logs start-query --query-string x'",
+            "raw query: use the wrapper",
+        ),
+        (
+            "echo 'aws logs start-query --query-string x' | sh",
+            "raw query: use the wrapper",
+        ),
     ] {
         let o = bash(&d, command);
         assert_eq!(
@@ -239,6 +264,10 @@ fn allows_guarded_missing_unknown_and_data() {
         // -c after a script name belongs to the script, not to bash.
         "bash run.sh -c \"python3 -c 'x.start_query()'\"",
         "cat <<'EOF' | grep start_query\n.start_query(\nEOF",
+        "echo 'x.start_query()' | grep start_query",
+        "echo 'import cost_guard; x.start_query()' | python3 -",
+        "eval \"python3 -c 'import cost_guard; x.start_query()'\"",
+        "echo 'aws logs start-query' > notes.txt",
     ] {
         let o = bash(&d, command);
         assert_eq!(

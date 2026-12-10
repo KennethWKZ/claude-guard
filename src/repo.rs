@@ -264,6 +264,11 @@ fn heredoc_line(before: &str, after: &str) -> (Vec<String>, Vec<String>) {
     (seg, piped)
 }
 
+/// Commands whose arguments become the next piped command's stdin (`echo CODE | python3`).
+fn is_printer(word: &str) -> bool {
+    matches!(pyfs::basename(word), "echo" | "printf")
+}
+
 fn has_shell(seg: &[String]) -> bool {
     seg.iter().any(|w| SHELLS.contains(&pyfs::basename(w)))
 }
@@ -425,8 +430,17 @@ fn inline_python(
                 carry = fed;
             }
         }
+        if (tok == "|" || tok == "|&") && segment.first().is_some_and(|w| is_printer(w)) {
+            carry.push(segment[1..].join(" "));
+        }
         for (i, w) in segment.iter().enumerate() {
             let name = pyfs::basename(w);
+            if name == "eval" && depth < 3 {
+                let (more, files) = inline_python(&segment[i + 1..].join(" "), depth + 1);
+                code.extend(more);
+                written.extend(files);
+                break;
+            }
             if PY_PROGRAM.is_match(name) {
                 if let Some(arg) = python_c_arg(&segment, i) {
                     code.extend(arg);
@@ -456,6 +470,7 @@ fn raw_start_query(command: &str, depth: u32) -> bool {
         return true;
     }
     let mut segment: Vec<String> = Vec::new();
+    let mut piped: Vec<String> = Vec::new();
     let mut ws = words(&command.replace('`', " ` "));
     ws.push(";".into());
     for w in ws {
@@ -471,8 +486,27 @@ fn raw_start_query(command: &str, depth: u32) -> bool {
             segment.push(w);
             continue;
         }
+        // `echo CMD | bash`: the printed text is the shell's script.
+        if depth < 3
+            && !piped.is_empty()
+            && has_shell(&segment)
+            && piped.iter().any(|p| raw_start_query(p, depth + 1))
+        {
+            return true;
+        }
+        piped = if (w == "|" || w == "|&") && segment.first().is_some_and(|x| is_printer(x)) {
+            vec![segment[1..].join(" ")]
+        } else {
+            Vec::new()
+        };
         for (i, x) in segment.iter().enumerate() {
             let name = pyfs::basename(x);
+            if name == "eval"
+                && depth < 3
+                && raw_start_query(&segment[i + 1..].join(" "), depth + 1)
+            {
+                return true;
+            }
             if name == "aws" {
                 let rest = &segment[i + 1..];
                 if let Some(l) = rest.iter().position(|w| w == "logs") {
