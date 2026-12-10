@@ -18,10 +18,12 @@ concurrency:
 
 jobs:
   lint:
-    name: fmt, clippy (macOS arm64)
-    # Its own job, so a format or lint error shows in about a minute instead of after the tests. macOS, as the tests:
-    # clippy checks the macOS-only user-database declarations too.
-    runs-on: macos-15
+    name: fmt, clippy (Linux arm64, macOS target)
+    # Its own job, so a format or lint error shows in about a minute instead of after the tests. Linux arm64, out of
+    # the macOS runner queue (its 15-minute timeout counts queue time, and it timed out there waiting), checking for
+    # the macOS target so clippy still reads the macOS-only user-database declarations (src/pwd.rs refuses any other
+    # OS). Check only, no linking, so no macOS SDK is needed: the crate has no C dependencies.
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     permissions:
       contents: read
@@ -33,7 +35,12 @@ jobs:
 
       - name: Toolchain
         run: |
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt --target aarch64-apple-darwin
           rustup default stable
           rustc --version
 
@@ -47,7 +54,7 @@ jobs:
         run: cargo fmt --check
 
       - name: Clippy
-        run: cargo clippy --release --locked --all-targets -- -D warnings
+        run: cargo clippy --release --locked --all-targets --target aarch64-apple-darwin -- -D warnings
 
   test:
     name: tests (macOS arm64)
