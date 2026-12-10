@@ -60,7 +60,7 @@ jobs:
     name: tests (macOS arm64)
     # The user-database calls are declared for macOS's struct layout, so tests run on macOS.
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 60 # counts time queued for a macOS runner, not only run time
     permissions:
       contents: read
     steps:
