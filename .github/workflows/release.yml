@@ -58,7 +58,7 @@ jobs:
     if: needs.existing.outputs.published == 'false'
     name: test (${{ matrix.part }})
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 60 # counts time queued for a macOS runner, not only run time
     permissions:
       contents: read
     strategy:
@@ -103,7 +103,7 @@ jobs:
     needs: [existing, test]
     if: needs.existing.outputs.published == 'false'
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 60 # counts time queued for a macOS runner, not only run time
     permissions:
       contents: write # create, fill and publish the release
       id-token: write # sign the provenance
