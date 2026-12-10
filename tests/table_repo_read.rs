@@ -712,6 +712,10 @@ def main():
     if mode == "record":
         os.makedirs(os.path.dirname(path), exist_ok=True)
         open(path, "w").write("{}")
+    if mode == "touch":
+        # Another session writes a tracked file after the Rust run, before this one looks.
+        open(os.path.join(os.environ["CLAUDE_PROJECT_DIR"], data["touch"]), "a").write("more\n")
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "OTHER: a. STALE."}}))
 "#;
 
 impl Repo {
@@ -808,6 +812,42 @@ fn shadow_compares_in_its_own_records() {
     let before = fs::read_to_string(r.p("out/shadow.log")).unwrap();
     r.shadow(&fake, Some(&sh), &call("s1", "notice"));
     assert_eq!(fs::read_to_string(r.p("out/shadow.log")).unwrap(), before);
+}
+
+/// A tracked file written between the two runs: the pair saw different disks, so it is logged as raced; a verdict
+/// difference with a still disk is not.
+#[test]
+fn shadow_marks_a_file_changed_between_the_runs_as_raced() {
+    use std::os::unix::fs::MetadataExt;
+    let r = Repo::new("shadow-race");
+    let fake = r.p("hooks/fake.py");
+    fs::create_dir_all(r.p("hooks")).unwrap();
+    fs::write(&fake, FAKE_REFERENCE).unwrap();
+    let sh = r.p("sh");
+    let rel = "records/people/ana.md";
+    // Both sides start from the same record of ana.md, matching the disk.
+    let m = fs::metadata(r.p(rel)).unwrap();
+    let rec = format!(
+        "{{\"{rel}\": {{\"m\": {}, \"s\": {}, \"h\": \"x\"}}}}",
+        m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128,
+        m.size()
+    );
+    for side in ["py", "rs"] {
+        fs::create_dir_all(format!("{sh}/{side}")).unwrap();
+        fs::write(format!("{sh}/{side}/s1.json"), &rec).unwrap();
+    }
+    let call = |mode: &str| {
+        json!({"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "true"}, "fake": mode, "touch": rel})
+            .to_string()
+    };
+    let l = r.shadow(&fake, Some(&sh), &call("notice"));
+    assert_eq!(verdict(&l), ("none", "elsewhere", false, false, true));
+    assert_eq!(l["raced"], json!(false), "a still disk: a real difference");
+    let l = r.shadow(&fake, Some(&sh), &call("touch"));
+    assert_eq!(verdict(&l), ("none", "elsewhere", false, false, true));
+    assert_eq!(l["raced"], json!(true), "ana.md moved between the runs");
+    let l = r.shadow(&fake, Some(&sh), &call(""));
+    assert_eq!(l["raced"], json!(false));
 }
 
 #[test]

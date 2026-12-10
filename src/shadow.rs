@@ -17,7 +17,11 @@
 //!   (`POST_READ_SHIM`) that points its `record_path` at `py/` and reports a crash by exit code instead of writing
 //!   the repo's error log; Rust's crash isn't logged either. When the records differ, `rs/` gets a copy of `py/`,
 //!   so one difference is logged once, not again on every later call. This session's own Edits (which the repo's
-//!   Edit hook records in the live folder) reach neither side, so both report them alike.
+//!   Edit hook records in the live folder) reach neither side, so both report them alike. Other sessions' writes
+//!   don't take the lock: a tracked file can change between the Rust run and the Python run, and then the two
+//!   compared different disks. Each pair stamps (mtime, size) of every file in either record before Rust runs and
+//!   again after Python, and checks files only one run newly read against both records; any move logs `raced:
+//!   true`. A real port difference is `same: false` with `raced: false`.
 //! - husky copies files, so its reference can't be run a second time. The hook itself works out what it would
 //!   copy (dry run) before detaching, which is before the Python hook (40 ms of start-up) copies anything; the
 //!   detached copy waits for the Python hook and checks that it copied exactly those items. A worktree the
@@ -837,6 +841,25 @@ fn compare_post_read(opts: &Options, input: &[u8]) {
     };
     let mut rcfg = cfg.clone();
     rcfg.record_dir = rs_dir.clone();
+    let rs_rec = repo_read::record_file(input, &project, &rcfg);
+    let py_rec = rs_rec
+        .as_ref()
+        .map(|rs| format!("{py_dir}/{}", pyfs::basename(rs)));
+    let root = pyfs::realpath(&project).unwrap_or_else(|_| project.clone());
+    let before: Vec<(String, Stamp)> = match (&rs_rec, &py_rec) {
+        (Some(rs), Some(py)) => {
+            let mut keys: std::collections::BTreeSet<String> =
+                record_entries(rs).into_iter().map(|(k, _)| k).collect();
+            keys.extend(record_entries(py).into_iter().map(|(k, _)| k));
+            keys.into_iter()
+                .map(|k| {
+                    let s = stamp(&pyfs::join(&root, &k));
+                    (k, s)
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
     let t = Instant::now();
     let rust = crate::quiet_panic::guarded(|| repo_read::run(input, &project, &rcfg))
         .unwrap_or_else(|()| Err("panic".into()));
@@ -873,16 +896,34 @@ fn compare_post_read(opts: &Options, input: &[u8]) {
             }
         }
     };
-    let records_same = match repo_read::record_file(input, &project, &rcfg) {
-        None => true,
-        Some(rs) => {
-            let py_rec = format!("{py_dir}/{}", pyfs::basename(&rs));
-            let same = std::fs::read(&py_rec).ok() == std::fs::read(&rs).ok();
+    // Other sessions' writes don't take the order lock, so a tracked file can change between the Rust run and the
+    // Python run. Such a pair compared different disks: it is logged as raced, not as a port difference.
+    let raced = match (&rs_rec, &py_rec) {
+        (Some(rs), Some(py)) => {
+            let moved = before
+                .iter()
+                .any(|(k, s)| stamp(&pyfs::join(&root, k)) != *s);
+            let (ra, pa) = (record_entries(rs), record_entries(py));
+            let new_read_moved = ra.iter().any(|(k, v)| {
+                !before.iter().any(|(b, _)| b == k)
+                    && pa
+                        .iter()
+                        .find(|(p, _)| p == k)
+                        .is_some_and(|(_, p)| p.get("m") != v.get("m") || p.get("s") != v.get("s"))
+            });
+            moved || new_read_moved
+        }
+        _ => false,
+    };
+    let records_same = match (&rs_rec, &py_rec) {
+        (Some(rs), Some(py)) => {
+            let same = std::fs::read(py).ok() == std::fs::read(rs).ok();
             if !same {
-                resync(&py_rec, &rs);
+                resync(py, rs);
             }
             same
         }
+        _ => true,
     };
     let same = ref_rule == rust_rule && records_same;
     let text = line_text(Line {
@@ -896,10 +937,34 @@ fn compare_post_read(opts: &Options, input: &[u8]) {
         reference_ms,
     });
     let text = format!(
-        "{}, \"records_same\": {records_same}}}",
+        "{}, \"records_same\": {records_same}, \"raced\": {raced}}}",
         text.strip_suffix('}').unwrap_or(&text)
     );
     append(&opts.log, &text);
+}
+
+/// A tracked file's (mtime in ns, size), or None when it can't be read (gone).
+type Stamp = Option<(i128, u64)>;
+
+fn stamp(path: &str) -> Stamp {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| {
+        (
+            m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128,
+            m.size(),
+        )
+    })
+}
+
+/// A record's entries (repo-relative path, value), in file order; empty when it is missing or not an object.
+fn record_entries(path: &str) -> Vec<(String, serde_json::Value)> {
+    match std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    {
+        Some(serde_json::Value::Object(m)) => m.into_iter().collect(),
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(test)]
