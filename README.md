@@ -409,7 +409,7 @@ prints nothing and returns at once; a detached copy runs both sides, each with i
 order, so their records must stay byte-identical. The Python hook runs through a small shim that points its
 `record_path` at `py/`, so the hook needs `record_path(repo, session_id)` and `main()`. Each line in the shadow log
 gives the notice kind on each side (`none`, `elsewhere`, `during`, `elsewhere+during`, `crash`), `same`,
-`same_reason` (identical output) and `records_same`. After a records difference, `rs/` is reset to a copy of `py/`,
+`same_reason` (identical output), `records_same` and `raced` (a tracked file moved between the two runs, so the pair compared different disks; a port difference is `same: false` with `raced: false`). After a records difference, `rs/` is reset to a copy of `py/`,
 so the difference is logged once. This session's own edits reach neither side's records, so both report them the
 same way.
 
