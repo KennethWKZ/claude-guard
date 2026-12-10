@@ -430,3 +430,71 @@ fn missing_or_bad_config_allows_with_a_warning() {
     assert_eq!(o.code, 64, "unknown arguments are a usage error");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The edge-case probes from the review of the inline check: each one blocks or passes as listed. Several
+/// fooled an earlier version: here-strings, `uv run -`, heredocs piped to a shell, clustered `-c`, eval, echo pipes.
+#[test]
+fn logs_insights_review_probes() {
+    let d = world("repo-probes");
+    for (command, blocks) in [
+        (
+            "bash -lc \"python3 -c 'import boto3; boto3.client(\\\"logs\\\").start_query()'\"",
+            true,
+        ), // lc
+        ("sh -xc \"python3 -c 'x.start_query()'\"", true), // sh-xc
+        ("eval \"python3 -c 'x.start_query()'\"", true),   // eval
+        ("out=$(python3 - <<'PY'\nx.start_query()\nPY\n)", true), // subst-heredoc
+        ("(python3 - <<'PY'\nx.start_query()\nPY\n)", true), // subshell-heredoc
+        ("python3 <<< 'x.start_query()'", true),           // herestring
+        ("uv run - <<'PY'\nx.start_query()\nPY", true),    // uv-run-stdin
+        ("python3 -Ic 'x.start_query()'", true),           // Ic
+        ("python3 -c'x.start_query()'", true),             // c-attached
+        ("echo 'x.start_query()' | python3 -", true),      // echo-pipe
+        (
+            "echo 1 | xargs -I{} sh -c \"python3 -c 'x.start_query()'\"",
+            true,
+        ), // xargs-shc
+        ("env FOO=1 python3 - <<'PY'\nx.start_query()\nPY", true), // env-python-heredoc
+        ("sudo -u x python3 - <<'PY'\nx.start_query()\nPY", true), // sudo-heredoc
+        ("/usr/bin/python3 - <<'PY'\nx.start_query()\nPY", true), // abs-python
+        (
+            "tee -a s.py <<'EOF' >/dev/null\nx.start_query()\nEOF\npython3 s.py",
+            true,
+        ), // tee-append
+        (
+            "cat > s.py <<'EOF'\nx.start_query()\nEOF\npython3 ./s.py",
+            true,
+        ), // written-dot
+        (
+            "cat > sub2.py <<'EOF'\nx.start_query()\nEOF\npython3 sub2.py",
+            true,
+        ), // written-then-guard-on-disk
+        (
+            "cat > notes.md <<'A'; python3 - <<'B'\ncost_guard\nA\nx.start_query()\nB",
+            true,
+        ), // two-heredocs-one-line
+        ("cat <<'SH' | bash\npython3 -c 'x.start_query()'\nSH", true), // heredoc-then-pipe-bash
+        (
+            "python3 - <<'PY'\nimport cost_guard\nx.start_query()\nPY",
+            false,
+        ), // guarded-inline
+        (
+            "cat > n.md <<'EOF'\n.start_query(\nEOF\npython3 --version",
+            false,
+        ), // notes-only
+        (
+            "git commit -F - <<'EOF'\nfix: python3 x.start_query()\nEOF",
+            false,
+        ), // gitcommit
+    ] {
+        let o = bash(&d, command);
+        assert_eq!(
+            o.code,
+            if blocks { 2 } else { 0 },
+            "{command}\n{}",
+            o.stderr
+        );
+        assert_eq!(o.stdout, "", "{command}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
