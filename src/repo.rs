@@ -49,8 +49,7 @@ static SHELL_CMD: LazyLock<Regex> =
 static SHELL_RUN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"shell\s*=\s*True|os\.system\s*\(|os\.popen\s*\(").unwrap());
 static PYTHON: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(^|[\s;&|(/])(python[0-9.]*|uv run)\b").unwrap());
-static INLINE_C: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s-c\s").unwrap());
+    LazyLock::new(|| Regex::new(r#"(^|[\s;&|(/"'`])(python[0-9.]*|uv run)\b"#).unwrap());
 static PATH_VAR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))").unwrap()
 });
@@ -186,8 +185,8 @@ fn is_sep(w: &str) -> bool {
     SEPARATORS.contains(&w)
 }
 
-/// `first_program(text)`: the program of the last command in `text`, env assignments skipped.
-fn first_program(text: &str) -> String {
+/// `last_command(text)`: the words of the last command in `text`, trailing separators dropped.
+fn last_command(text: &str) -> Vec<String> {
     let mut seg = words(text);
     while seg.last().is_some_and(|w| is_sep(w)) {
         seg.pop();
@@ -197,29 +196,39 @@ fn first_program(text: &str) -> String {
         .rposition(|w| is_sep(w))
         .map(|i| i + 1)
         .unwrap_or(0);
-    seg[cut..]
+    seg.split_off(cut)
+}
+
+/// `first_program(text)`: the program of the last command in `text`, env assignments skipped.
+fn first_program(text: &str) -> String {
+    last_command(text)
         .iter()
         .find(|w| !ASSIGNMENT.is_match(w))
         .map(|w| pyfs::basename(w).to_string())
         .unwrap_or_default()
 }
 
-/// `split_heredocs(command)`: the command without heredoc bodies, and the bodies fed to a shell.
-fn split_heredocs(command: &str) -> (String, Vec<String>) {
+/// One heredoc: the line's text before its marker, the rest of the line after it, and the body.
+type Heredoc = (String, String, String);
+
+/// `scan_heredocs(command)`: the command without heredoc bodies, and every heredoc.
+fn scan_heredocs(command: &str) -> (String, Vec<Heredoc>) {
     let mut kept: Vec<&str> = Vec::new();
-    let mut shell_bodies = Vec::new();
-    let mut pending: Vec<(bool, String, bool, Vec<&str>)> = Vec::new();
+    let mut docs = Vec::new();
+    let mut pending: Vec<(bool, String, String, String, Vec<&str>)> = Vec::new();
     for line in command.split('\n') {
-        if let Some((strip, delim, to_shell, body)) = pending.first_mut() {
+        if let Some((strip, delim, before, after, body)) = pending.first_mut() {
             let cmp = if *strip {
                 line.trim_start_matches('\t')
             } else {
                 line
             };
             if cmp == delim {
-                if *to_shell {
-                    shell_bodies.push(body.join("\n"));
-                }
+                docs.push((
+                    std::mem::take(before),
+                    std::mem::take(after),
+                    body.join("\n"),
+                ));
                 pending.remove(0);
             } else {
                 body.push(line);
@@ -227,12 +236,217 @@ fn split_heredocs(command: &str) -> (String, Vec<String>) {
             continue;
         }
         kept.push(line);
-        for (start, _, dash, name) in heredoc_marks(line) {
-            let to_shell = SHELLS.contains(&first_program(&line[..start]).as_str());
-            pending.push((dash, name, to_shell, Vec::new()));
+        for (start, end, dash, name) in heredoc_marks(line) {
+            pending.push((
+                dash,
+                name,
+                line[..start].to_string(),
+                line[end..].to_string(),
+                Vec::new(),
+            ));
         }
     }
-    (kept.join("\n"), shell_bodies)
+    (kept.join("\n"), docs)
+}
+
+/// `heredoc_line(before, after)`: the heredoc's own command words, and the words of the command its line pipes into.
+fn heredoc_line(before: &str, after: &str) -> (Vec<String>, Vec<String>) {
+    let tail = words(after);
+    let cut = first_sep(&tail);
+    let piped: Vec<String> = if cut < tail.len() && tail[cut] == "|" {
+        let rest = &tail[cut + 1..];
+        rest[..first_sep(rest)].to_vec()
+    } else {
+        Vec::new()
+    };
+    let mut seg = last_command(before);
+    seg.extend_from_slice(&tail[..cut]);
+    (seg, piped)
+}
+
+fn has_shell(seg: &[String]) -> bool {
+    seg.iter().any(|w| SHELLS.contains(&pyfs::basename(w)))
+}
+
+/// `feeds_shell(before, after)`: a heredoc run by a shell, `bash <<EOF` or `cat <<EOF | bash`.
+fn feeds_shell(before: &str, after: &str) -> bool {
+    SHELLS.contains(&first_program(before).as_str()) || has_shell(&heredoc_line(before, after).1)
+}
+
+/// `split_heredocs(command)`: the command without heredoc bodies, and the bodies fed to a shell.
+fn split_heredocs(command: &str) -> (String, Vec<String>) {
+    let (kept, docs) = scan_heredocs(command);
+    let shell_bodies = docs
+        .into_iter()
+        .filter(|(before, after, _)| feeds_shell(before, after))
+        .map(|(_, _, body)| body)
+        .collect();
+    (kept, shell_bodies)
+}
+
+static PY_PROGRAM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^python[0-9.]*$").unwrap());
+static PY_C: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)^-[bBdEhiIOPqRsSuvVx]*c(.*)$").unwrap());
+static SH_C: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^-[A-Za-z]*c[A-Za-z]*$").unwrap());
+
+fn is_py_program(word: &str) -> bool {
+    PY_PROGRAM.is_match(pyfs::basename(word))
+}
+
+/// `runs_python(seg)`: these words run Python on the code fed to them (a python program, or `uv run -`).
+fn runs_python(seg: &[String]) -> bool {
+    seg.iter().any(|w| is_py_program(w))
+        || (0..seg.len().saturating_sub(1)).any(|i| {
+            pyfs::basename(&seg[i]) == "uv"
+                && seg[i + 1] == "run"
+                && seg[i + 2..].iter().any(|w| w == "-")
+        })
+}
+
+/// `python_c_arg(seg, i)`: for the python word at `i`, `-c CODE`, `-Ic CODE` or `-cCODE` anywhere after it.
+/// `None`: no `-c`; `Some(None)`: `-c` with nothing after it.
+fn python_c_arg(seg: &[String], i: usize) -> Option<Option<String>> {
+    for k in i + 1..seg.len() {
+        if let Some(m) = PY_C.captures(&seg[k]) {
+            let attached = &m[1];
+            if !attached.is_empty() {
+                return Some(Some(attached.to_string()));
+            }
+            return Some(seg.get(k + 1).cloned());
+        }
+    }
+    None
+}
+
+/// `shell_c_arg(seg, i)`: for the shell word at `i`, `-c` (alone or in a cluster such as `-lc`) among the options
+/// after it (long ones, `-o`/`-O` with their argument). `None`: no `-c`; `Some(None)`: `-c` with nothing after it.
+fn shell_c_arg(seg: &[String], i: usize) -> Option<Option<String>> {
+    let mut k = i + 1;
+    while k < seg.len()
+        && (seg[k].starts_with('-') || seg[k].starts_with('+'))
+        && seg[k] != "-"
+        && seg[k] != "--"
+    {
+        if SH_C.is_match(&seg[k]) {
+            return Some(seg.get(k + 1).cloned());
+        }
+        k += if ["-o", "+o", "-O", "+O"].contains(&seg[k].as_str()) {
+            2
+        } else {
+            1
+        };
+    }
+    None
+}
+
+/// Shell words as `script_paths` splits them: newlines and `( ) ; < > | &` end a command, quoting honoured.
+fn path_words(command: &str) -> Vec<String> {
+    shlex::split_with(command, PATH_PUNCT, " \t\r").unwrap_or_else(|_| py_split(command))
+}
+
+fn is_punct(tok: &str) -> bool {
+    !tok.is_empty() && tok.chars().all(|c| PATH_PUNCT.contains(c))
+}
+
+fn first_sep(ws: &[String]) -> usize {
+    ws.iter().position(|w| is_sep(w)).unwrap_or(ws.len())
+}
+
+/// `inline_python(command, depth)`: the code this command runs as Python without a file on disk (heredocs fed to
+/// Python, `-c` arguments, the same inside `bash -c` and shell heredocs), and the `.py` files a heredoc writes,
+/// keyed by normalised word. Heredocs that are only data are neither code nor a guard import.
+fn inline_python(
+    command: &str,
+    depth: u32,
+) -> (Vec<String>, std::collections::HashMap<String, String>) {
+    let (kept, docs) = scan_heredocs(command);
+    let mut code = Vec::new();
+    let mut written = std::collections::HashMap::new();
+    for (before, after, body) in docs {
+        let (seg, piped) = heredoc_line(&before, &after);
+        if runs_python(&last_command(&before)) || runs_python(&piped) {
+            code.push(body);
+        } else if feeds_shell(&before, &after) && depth < 3 {
+            let (more, files) = inline_python(&body, depth + 1);
+            code.extend(more);
+            written.extend(files);
+        } else {
+            for i in 0..seg.len() {
+                if (seg[i] == ">" || seg[i] == ">>")
+                    && i + 1 < seg.len()
+                    && seg[i + 1].ends_with(".py")
+                {
+                    written.insert(pyfs::normpath(&seg[i + 1]), body.clone());
+                }
+            }
+            if seg.first().is_some_and(|w| pyfs::basename(w) == "tee") {
+                for w in &seg[1..] {
+                    if w.ends_with(".py") {
+                        written.insert(pyfs::normpath(w), body.clone());
+                    }
+                }
+            }
+        }
+    }
+    // Here-strings (`python3 <<< CODE`, `cat <<< CODE | bash`) are stdin for their command, or the next one piped.
+    let mut segment: Vec<String> = Vec::new();
+    let mut stdin: Vec<String> = Vec::new();
+    let mut carry: Vec<String> = Vec::new();
+    let mut here = false;
+    let mut toks = path_words(&kept);
+    toks.push(";".into());
+    for tok in toks {
+        if here && !is_punct(&tok) {
+            stdin.push(tok);
+            here = false;
+            continue;
+        }
+        here = false;
+        if tok == "<<<" {
+            here = true;
+            continue;
+        }
+        if !is_punct(&tok) {
+            segment.push(tok);
+            continue;
+        }
+        let mut fed = std::mem::take(&mut carry);
+        fed.append(&mut stdin);
+        if !fed.is_empty() {
+            if runs_python(&segment) {
+                code.extend(fed);
+            } else if has_shell(&segment) && depth < 3 {
+                for s in &fed {
+                    let (more, files) = inline_python(s, depth + 1);
+                    code.extend(more);
+                    written.extend(files);
+                }
+            } else if tok == "|" || tok == "|&" {
+                carry = fed;
+            }
+        }
+        for (i, w) in segment.iter().enumerate() {
+            let name = pyfs::basename(w);
+            if PY_PROGRAM.is_match(name) {
+                if let Some(arg) = python_c_arg(&segment, i) {
+                    code.extend(arg);
+                    break;
+                }
+            }
+            if SHELLS.contains(&name) && depth < 3 {
+                if let Some(arg) = shell_c_arg(&segment, i) {
+                    if let Some(arg) = arg {
+                        let (more, files) = inline_python(&arg, depth + 1);
+                        code.extend(more);
+                        written.extend(files);
+                    }
+                    break;
+                }
+            }
+        }
+        segment.clear();
+    }
+    (code, written)
 }
 
 /// `raw_start_query(command, depth)`.
@@ -267,15 +481,17 @@ fn raw_start_query(command: &str, depth: u32) -> bool {
                     }
                 }
             }
-            if SHELLS.contains(&name)
-                && depth < 3
-                && segment[i + 1..(i + 3).min(segment.len())]
-                    .iter()
-                    .any(|w| w == "-c")
-            {
-                let k = i + 1 + segment[i + 1..].iter().position(|w| w == "-c").unwrap();
-                if k + 1 < segment.len() && raw_start_query(&segment[k + 1], depth + 1) {
-                    return true;
+            if SHELLS.contains(&name) && depth < 3 {
+                if let Some(Some(arg)) = shell_c_arg(&segment, i) {
+                    if raw_start_query(&arg, depth + 1) {
+                        return true;
+                    }
+                }
+                if let Some(k) = segment[i + 1..].iter().position(|w| w == "<<<") {
+                    let k = i + 1 + k;
+                    if k + 1 < segment.len() && raw_start_query(&segment[k + 1], depth + 1) {
+                        return true;
+                    }
                 }
             }
         }
@@ -402,14 +618,17 @@ fn reason(
     if !search(&PYTHON, command) {
         return Ok(None);
     }
+    let (code, written) = inline_python(command, 0);
     for (path, full) in script_paths(command, cwd, env)? {
-        let text = pyfs::read_text(&full, MAX_READ)?;
+        let text = match written.get(&pyfs::normpath(&path)) {
+            Some(t) => t.clone(),
+            None => pyfs::read_text(&full, MAX_READ)?,
+        };
         if unguarded(&text, &cfg.guard_module) {
             return Ok(Some(cfg.script_reason.replace("{path}", &path)));
         }
     }
-    let inline = command.contains("<<") || search(&INLINE_C, command);
-    if inline && unguarded(command, &cfg.guard_module) {
+    if code.iter().any(|c| unguarded(c, &cfg.guard_module)) {
         return Ok(Some(cfg.inline_reason.clone()));
     }
     Ok(None)

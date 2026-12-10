@@ -113,6 +113,93 @@ fn blocks_unguarded_queries_wherever_they_run() {
             "python3 - <<'EOF'\nimport boto3\nboto3.client('logs').start_query()\nEOF",
             "inline Python queries without the guard",
         ),
+        // Only the code Python runs counts: a notes heredoc naming the guard doesn't excuse an unguarded one.
+        (
+            "cat > notes.md <<'EOF'\nuse cost_guard\nEOF\npython3 - <<'PY'\nimport boto3\nboto3.client('logs').start_query()\nPY",
+            "inline Python queries without the guard",
+        ),
+        (
+            "cat <<'EOF' | python3 -\nimport boto3\nboto3.client('logs').start_query()\nEOF",
+            "inline Python queries without the guard",
+        ),
+        (
+            "cat <<'EOF' > s.py\nimport boto3\nboto3.client('logs').start_query()\nEOF\npython3 s.py",
+            "s.py queries without the guard",
+        ),
+        (
+            "bash -c \"python3 -c \\\"import boto3; boto3.client('logs').start_query()\\\"\"",
+            "inline Python queries without the guard",
+        ),
+        (
+            "bash <<'SH'\npython3 - <<'PY'\nimport boto3\nboto3.client('logs').start_query()\nPY\nSH",
+            "inline Python queries without the guard",
+        ),
+        (
+            "uv run --with boto3 python - <<'PY'\nimport boto3\nboto3.client('logs').start_query()\nPY",
+            "inline Python queries without the guard",
+        ),
+        // Stdin code: `uv run -`, a heredoc piped to a shell, here-strings (direct or piped).
+        (
+            "uv run - <<'PY'\nx.start_query()\nPY",
+            "inline Python queries without the guard",
+        ),
+        (
+            "cat <<'PY' | uv run -\nx.start_query()\nPY",
+            "inline Python queries without the guard",
+        ),
+        (
+            "cat <<'SH' | bash\npython3 -c 'x.start_query()'\nSH",
+            "inline Python queries without the guard",
+        ),
+        (
+            "python3 <<< 'x.start_query()'",
+            "inline Python queries without the guard",
+        ),
+        (
+            "cat <<< 'x.start_query()' | python3 -",
+            "inline Python queries without the guard",
+        ),
+        (
+            "bash <<< \"python3 -c 'x.start_query()'\"",
+            "inline Python queries without the guard",
+        ),
+        // -c in an option cluster, with code attached, or after long shell options.
+        (
+            "bash -lc \"python3 -c 'x.start_query()'\"",
+            "inline Python queries without the guard",
+        ),
+        (
+            "sh -xc \"python3 -c 'x.start_query()'\"",
+            "inline Python queries without the guard",
+        ),
+        (
+            "bash --norc --noprofile -c \"python3 -c 'x.start_query()'\"",
+            "inline Python queries without the guard",
+        ),
+        (
+            "bash -o pipefail -c \"python3 -c 'x.start_query()'\"",
+            "inline Python queries without the guard",
+        ),
+        (
+            "python3 -Ic 'x.start_query()'",
+            "inline Python queries without the guard",
+        ),
+        (
+            "python3 -c'x.start_query()'",
+            "inline Python queries without the guard",
+        ),
+        (
+            "bash -lc 'aws logs start-query --query-string x'",
+            "raw query: use the wrapper",
+        ),
+        (
+            "cat <<'SH' | bash\naws logs start-query --query-string x\nSH",
+            "raw query: use the wrapper",
+        ),
+        (
+            "bash <<< 'aws logs start-query --query-string x'",
+            "raw query: use the wrapper",
+        ),
     ] {
         let o = bash(&d, command);
         assert_eq!(
@@ -142,6 +229,16 @@ fn allows_guarded_missing_unknown_and_data() {
         "cat <<EOF\naws logs start-query\nEOF",
         "aws logs describe-queries",
         "python3 - <<'EOF'\nimport cost_guard, boto3\nboto3.client('logs').start_query()\nEOF",
+        // A heredoc that is only data (notes, a script written but not run) is not Python, whatever it mentions.
+        "cat > docs/notes.md <<'EOF'\nthe old pull called .start_query( directly\nEOF\npython3 sub/new.py",
+        "cat > docs/notes.md <<'EOF'\nthe old pull called .start_query( directly\nEOF\npython3 --version",
+        "cat <<'EOF' > s.py\nimport boto3\nboto3.client('logs').start_query()\nEOF",
+        "echo .start_query\\(; python3 -c 'import cost_guard'",
+        "python3 <<< 'import cost_guard; x.start_query()'",
+        "bash -lc \"python3 -c 'import cost_guard; x.start_query()'\"",
+        // -c after a script name belongs to the script, not to bash.
+        "bash run.sh -c \"python3 -c 'x.start_query()'\"",
+        "cat <<'EOF' | grep start_query\n.start_query(\nEOF",
     ] {
         let o = bash(&d, command);
         assert_eq!(
