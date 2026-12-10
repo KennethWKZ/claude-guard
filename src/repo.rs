@@ -273,6 +273,28 @@ fn has_shell(seg: &[String]) -> bool {
     seg.iter().any(|w| SHELLS.contains(&pyfs::basename(w)))
 }
 
+static PRINT_ESCAPE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\\(x[0-9A-Fa-f]{1,2}|[0-7]{1,3}|[nt\\])").unwrap());
+
+/// `printed(args)`: what `echo`/`printf` print, roughly: the arguments joined, with `\n`, `\t`, `\\`, `\xHH` and
+/// octal `\NNN` (printf's forms) decoded in one pass, so `printf 'cmd\n'` ends the last word and `\x73tart-query`
+/// spells the word. A decoded byte is the character U+00HH; anything else stays as written.
+fn printed(args: &[String]) -> String {
+    PRINT_ESCAPE
+        .replace_all(&args.join(" "), |c: &regex::Captures| {
+            let e = &c[1];
+            let code = match e.as_bytes()[0] {
+                b'n' => 10,
+                b't' => 9,
+                b'\\' => 92,
+                b'x' => u32::from_str_radix(&e[1..], 16).unwrap_or(0),
+                _ => u32::from_str_radix(e, 8).unwrap_or(0) & 0xFF,
+            };
+            char::from_u32(code).map(String::from).unwrap_or_default()
+        })
+        .into_owned()
+}
+
 /// `feeds_shell(before, after)`: a heredoc run by a shell, `bash <<EOF` or `cat <<EOF | bash`.
 fn feeds_shell(before: &str, after: &str) -> bool {
     SHELLS.contains(&first_program(before).as_str()) || has_shell(&heredoc_line(before, after).1)
@@ -431,7 +453,7 @@ fn inline_python(
             }
         }
         if (tok == "|" || tok == "|&") && segment.first().is_some_and(|w| is_printer(w)) {
-            carry.push(segment[1..].join(" "));
+            carry.push(printed(&segment[1..]));
         }
         for (i, w) in segment.iter().enumerate() {
             let name = pyfs::basename(w);
@@ -495,7 +517,7 @@ fn raw_start_query(command: &str, depth: u32) -> bool {
             return true;
         }
         piped = if (w == "|" || w == "|&") && segment.first().is_some_and(|x| is_printer(x)) {
-            vec![segment[1..].join(" ")]
+            vec![printed(&segment[1..])]
         } else {
             Vec::new()
         };

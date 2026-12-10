@@ -225,6 +225,36 @@ fn blocks_unguarded_queries_wherever_they_run() {
             "echo 'aws logs start-query --query-string x' | sh",
             "raw query: use the wrapper",
         ),
+        // A printf escape at the end of the last word (`start-query\n`) ends the word.
+        (
+            "printf 'aws logs start-query\\n' | bash",
+            "raw query: use the wrapper",
+        ),
+        (
+            "printf 'aws logs\\tstart-query\\n' | sh",
+            "raw query: use the wrapper",
+        ),
+        (
+            "printf 'import boto3\\nx.start_query()\\n' | python3",
+            "inline Python queries without the guard",
+        ),
+        // \xHH and octal \NNN spell the word as printf prints it.
+        (
+            r"printf '\x61ws logs start-query' | bash",
+            "raw query: use the wrapper",
+        ),
+        (
+            r"printf 'aws logs \x73tart-query' | sh",
+            "raw query: use the wrapper",
+        ),
+        (
+            r"printf 'aws logs \163tart-query' | bash",
+            "raw query: use the wrapper",
+        ),
+        (
+            r"printf 'x.\x73tart_query()' | python3",
+            "inline Python queries without the guard",
+        ),
     ] {
         let o = bash(&d, command);
         assert_eq!(
@@ -268,6 +298,8 @@ fn allows_guarded_missing_unknown_and_data() {
         "echo 'import cost_guard; x.start_query()' | python3 -",
         "eval \"python3 -c 'import cost_guard; x.start_query()'\"",
         "echo 'aws logs start-query' > notes.txt",
+        // `\\` prints one backslash, and the text after it stays literal: printf prints `\x73tart-query`.
+        r"printf 'aws logs \\x73tart-query' | bash",
     ] {
         let o = bash(&d, command);
         assert_eq!(
