@@ -63,6 +63,35 @@ fn tmpdir() -> String {
         .to_string()
 }
 
+/// A folder the guard sees as ordinary work, neither temp nor inside an agent worktree, for tests whose verdicts
+/// depend on that: cargo's target tmp, unless the build's target is in temp (`CARGO_TARGET_DIR=/tmp/...`) or in an
+/// agent worktree (`<repo>/.claude/worktrees/<name>/target`); then `~/.cache/claude-guard-tests`.
+fn neutral_dir() -> String {
+    let target = env!("CARGO_TARGET_TMPDIR");
+    let real = |p: &str| {
+        std::fs::canonicalize(p)
+            .map(|r| r.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| p.to_string())
+    };
+    let at = real(target);
+    let temp = [
+        real(&tmpdir()),
+        real("/tmp"),
+        "/private/var/folders".into(),
+        "/var/folders".into(),
+    ];
+    let in_temp = temp
+        .iter()
+        .any(|t| at == *t || at.starts_with(&format!("{t}/")));
+    if !in_temp && !at.contains("/.claude/worktrees/") {
+        return target.to_string();
+    }
+    let home = std::env::var("HOME").expect("HOME is set");
+    let dir = format!("{}/.cache/claude-guard-tests", home.trim_end_matches('/'));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 #[test]
 fn pip_rule() {
     let p = "pip"; // kept apart so this file's text doesn't trip the live pip hook
@@ -2118,7 +2147,7 @@ fn script_files_on_disk_every_rule() {
     // Outside the project and temp folders (a tool or dotfile): not read.
     let outside = format!(
         "{}/claude-guard-outside-{}.sh",
-        env!("CARGO_TARGET_TMPDIR"),
+        neutral_dir(),
         std::process::id()
     );
     std::fs::write(&outside, "sudo ls\n").unwrap();
@@ -4708,7 +4737,7 @@ fn git_rules_check_the_working_tree() {
     // Outside temp: repositories in a temp folder never ask.
     let root = format!(
         "{}/claude-guard-git-rules-{}",
-        env!("CARGO_TARGET_TMPDIR"),
+        neutral_dir(),
         std::process::id()
     );
     let _ = std::fs::remove_dir_all(&root);
@@ -5249,11 +5278,7 @@ fn git_worktree_remove_and_fresh_checkouts() {
     // Outside temp (cargo's target tmp): `worktree remove --force` asks only for real work; a throwaway worktree
     // (temp, `.claude/worktrees`) or one holding only ignored files or build output doesn't. Discards in a folder the
     // command itself checks out fresh don't ask either.
-    let root = format!(
-        "{}/wt-rules-{}",
-        env!("CARGO_TARGET_TMPDIR"),
-        std::process::id()
-    );
+    let root = format!("{}/wt-rules-{}", neutral_dir(), std::process::id());
     std::fs::create_dir_all(&root).unwrap();
     let git = |dir: &str, args: &[&str]| {
         let ok = Command::new("git")
@@ -5441,11 +5466,7 @@ fn agent_worktrees_are_the_agents_own() {
     // discards there don't ask and deletes below its root pass. Its root, its `.git` link, `.claude/worktrees`, a
     // folder only named like one, links leading out and work moved in from outside still deny; `git worktree add`
     // and `move` must land in the repository's own `.claude/worktrees`.
-    let root = format!(
-        "{}/agent-wt-{}",
-        env!("CARGO_TARGET_TMPDIR"),
-        std::process::id()
-    );
+    let root = format!("{}/agent-wt-{}", neutral_dir(), std::process::id());
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(format!("{root}/outside")).unwrap();
     let git = |dir: &str, args: &[&str]| {
