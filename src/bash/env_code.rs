@@ -261,14 +261,20 @@ pub(super) fn printed(code: &str, lang: Lang, print_mode: bool) -> Option<Printe
             .find([';', '\n'])
             .map_or(code.len(), |i| all.end() + i);
         let value = &code[all.end()..stmt_end];
+        // A reference inside a string literal assigns text, not the environment (`note = "print(os.environ)"`).
         if let Some(w) = WHOLE.find(value) {
-            if !harmless_whole(code, all.end() + w.start(), all.end() + w.end(), lang) {
+            let (s, e) = (all.end() + w.start(), all.end() + w.end());
+            if !in_text(s, e) && !harmless_whole(code, s, e, lang) {
                 whole_names.push(name.clone());
                 continue;
             }
         }
         if let Some(c) = SINGLE.captures(value) {
-            if let Some(v) = first_group(&c) {
+            // INFALLIBLE: group 0 is the whole match.
+            let m = c.get(0).expect("match");
+            if let Some(v) =
+                first_group(&c).filter(|_| !in_text(all.end() + m.start(), all.end() + m.end()))
+            {
                 single_names.push((name, v));
             }
         }

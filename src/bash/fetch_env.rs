@@ -127,8 +127,20 @@ pub(super) fn env_dump(
                 s[1..].join(" ")
             }
         })
-        .any(|code| CODE_DUMP.is_match(&code));
+        .any(|code| {
+            CODE_DUMP
+                .find_iter(&code)
+                .any(|m| !in_plain_literal(&code, m.start(), m.end()))
+        });
     interpreted.then(|| reason("the code")).flatten()
+}
+
+/// Whether `start..end` lies inside one single-line string literal with no `{` (text, not interpolated code).
+/// A literal that spans lines isn't trusted: a stray quote in a comment could otherwise hide real code.
+fn in_plain_literal(code: &str, start: usize, end: usize) -> bool {
+    super::key_files::literals(code)
+        .iter()
+        .any(|(a, b, t)| *a <= start && end <= *b && !t.contains('{') && !t.contains('\n'))
 }
 
 /// Whether `env ARGS` prints the environment: no command after its options and assignments, and not `-i`.

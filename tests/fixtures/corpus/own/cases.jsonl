@@ -355,6 +355,13 @@
 {"id":"env-dump.25","section":"environment dumps are blocked; one variable, or env as a wrapper, is not (Rust only)","command":"rg -F 'print(os.environ)' src","verdict":"allow"}
 {"id":"env-dump.26","section":"environment dumps are blocked; one variable, or env as a wrapper, is not (Rust only)","command":"git commit -m 'stop console.log(process.env) leak'","verdict":"allow"}
 {"id":"env-dump.27","section":"environment dumps are blocked; one variable, or env as a wrapper, is not (Rust only)","command":"python3 - <<'EOF'\nimport os\nprint(dict(os.environ))\nEOF","verdict":"block"}
+{"id":"env-dump.28","section":"environment dumps are blocked; one variable, or env as a wrapper, is not (Rust only)","command":"python3 - <<'EOF'\ns = \"never use print(os.environ) here\"\nopen('/tmp/doc.md', 'w').write(s)\nEOF","verdict":"allow"}
+{"id":"env-dump.29","section":"environment dumps are blocked; one variable, or env as a wrapper, is not (Rust only)","command":"python3 - <<'EOF'\nimport os\nnote = 'print(os.environ) dumps everything'\nprint(note)\nEOF","verdict":"allow"}
+{"id":"env-dump.30","section":"environment dumps are blocked; one variable, or env as a wrapper, is not (Rust only)","command":"python3 -c 'import os; msg = \"print(os.environ)\"; print(msg)'","verdict":"allow"}
+{"id":"env-dump.31","section":"environment dumps are blocked; one variable, or env as a wrapper, is not (Rust only)","command":"python3 - <<'EOF'\nimport os\nprint(\"about to dump\")\nprint(os.environ)\nEOF","verdict":"block"}
+{"id":"env-dump.32","section":"environment dumps are blocked; one variable, or env as a wrapper, is not (Rust only)","command":"python3 - <<'EOF'\nimport os\n# don't do this\nprint(os.environ)\n# it's bad\nEOF","verdict":"block"}
+{"id":"env-dump.33","section":"environment dumps are blocked; one variable, or env as a wrapper, is not (Rust only)","command":"python3 - <<'EOF'\nimport os\nprint(f\"{print(os.environ)}\")\nEOF","verdict":"block"}
+{"id":"env-dump.34","section":"environment dumps are blocked; one variable, or env as a wrapper, is not (Rust only)","command":"python3 - <<'EOF'\nimport os\ndoc = \"\"\"\nprint(os.environ)\n\"\"\"\nEOF","verdict":"block"}
 {"id":"secret-print.12","section":"printing a secret-looking variable asks; checking it is set does not (Rust only)","command":"printenv TOKENIZERS_PARALLELISM","verdict":"allow"}
 {"id":"secret-print.13","section":"printing a secret-looking variable asks; checking it is set does not (Rust only)","command":"printenv STRIPE_KEY_LIVE","verdict":"ask"}
 {"id":"git-discard.29","section":"git discards and deletes: with no hook cwd the working tree can't be checked, so they ask (Rust only)","command":"git clean -f --forc --no-dry-run","verdict":"ask"}
