@@ -31,7 +31,8 @@ Claude Code's sandbox and permission rules, not instead of them. See [What it do
 | `claude-guard session-name` | UserPromptSubmit, SessionStart | Names an unnamed session from Claude's own title for it | prints nothing |
 | `claude-guard repo pre-bash` | PreToolUse `Bash`, in one repo | Guards a repo configures in its own `.claude/repo-guard.json`: the Logs Insights cost guard (raw `aws logs start-query`, and Python that starts queries without the repo's guard module) and, for repos where sessions share one working tree, the shared-tree guard (git outside the commit queue, history and branch moves, discards, shell and interpreter writes to locked folders, the write ledger) | allows, logs one line (blocks once the repo opts in) |
 | `claude-guard repo pre-edit` | PreToolUse `Edit\|MultiEdit\|Write\|NotebookEdit`, in one repo | Refuses Claude's edits to files the repo's scripts own (generated files, a script-written ledger), matched case-insensitively against the configured patterns | allows, logs one line |
-| `claude-guard repo post-read` | PostToolUse `Read\|Bash`, in one repo | Tells a session that a file it read earlier in the repo's tracked folders was changed since by someone else (another session, a script, a person), so it reads it again before relying on it; per-session records shared with the repo's Edit hook | prints nothing, logs one line |
+| `claude-guard repo edit-lock pre\|post` | PreToolUse and PostToolUse `Edit\|MultiEdit\|Write`, in one repo | Makes Claude's edits to the repo's locked folders take the same per-file lock its scripts take (as a short lease), then records the write in the repo's write ledger and the session's post-read record | allows, logs one line |
+| `claude-guard repo post-read` | PostToolUse `Read\|Bash`, in one repo | Tells a session that a file it read earlier in the repo's tracked folders was changed since by someone else (another session, a script, a person), so it reads it again before relying on it; per-session records shared with `repo edit-lock post` | prints nothing, logs one line |
 | `claude-guard dns-nxdomain` | not a hook | A tiny DNS responder that answers "no such domain" for blocked domains (see below) | skips that reply |
 | `claude-guard dns <command>` | not a hook | Sets up and checks the macOS DNS blocklist that sends those domains to the responder (see below) | stops with the failing command's exit code |
 
@@ -111,7 +112,7 @@ use them. To check it works, ask Claude Code to run `grep -r x .`: the Bash guar
 | --- | --- | --- |
 | `~/.config/claude-guard/blocked-terms.txt` | `prompt`, `web pre` | Names to watch for (customers, projects): one per line, `#` starts a comment, matched in any case as whole words. Optional |
 | `~/.config/claude-guard/url-policy.json` | `web pre` | Your own `allow_hosts`, `block_hosts` and `warn_hosts` lists on top of the built-in ones. Optional |
-| `<repo>/.claude/repo-guard.json` | `repo pre-bash`, `repo pre-edit`, `repo post-read` | That repo's rules and wording (version 1): `error_log`; under `pre_bash.logs_insights` the `guard_module` name and the `raw_cli_reason`, `script_reason` (`{path}`), `inline_reason` and `block_message` (`{why}`) texts; for the shared-tree guard `repo_label`, `locked_dirs`, `output_dirs` and the `pre_bash.git` (`block_message` with `{op}` `{message}` `{advice}`, per-operation `messages` and `advice`, defaults, `saved_prune_message`), `shell_writes`, `interpreter_writes` and `write_ledger` (`dir`, `override_env`) sections. Each rule set is on when its section is there. For `repo post-read`, `post_read`: `tracked_dirs`, `untracked_dirs`, `generated`, `record_dir`, `layer_suffixes`, `entity_command` (`runner`, `command`, `schema_dir`, `folder_key`), `read_only_runner_commands` and the `messages` (`changed_elsewhere` and `during_command` with `{files}`, `stale`). For `repo pre-edit`, `pre_edit.rules`: an ordered list of `patterns` (Python regexes) and a `reason` (`{path}`). Found through `CLAUDE_PROJECT_DIR`; missing or invalid, the hook allows and says so in a `systemMessage` |
+| `<repo>/.claude/repo-guard.json` | `repo pre-bash`, `repo pre-edit`, `repo edit-lock`, `repo post-read` | That repo's rules and wording (version 1): `error_log`; under `pre_bash.logs_insights` the `guard_module` name and the `raw_cli_reason`, `script_reason` (`{path}`), `inline_reason` and `block_message` (`{why}`) texts; for the shared-tree guard `repo_label`, `locked_dirs`, `output_dirs` and the `pre_bash.git` (`block_message` with `{op}` `{message}` `{advice}`, per-operation `messages` and `advice`, defaults, `saved_prune_message`), `shell_writes`, `interpreter_writes` and `write_ledger` (`dir`, `override_env`) sections. Each rule set is on when its section is there. For `repo post-read`, `post_read`: `tracked_dirs`, `untracked_dirs`, `generated`, `record_dir`, `layer_suffixes`, `entity_command` (`runner`, `command`, `schema_dir`, `folder_key`), `read_only_runner_commands` and the `messages` (`changed_elsewhere` and `during_command` with `{files}`, `stale`). For `repo pre-edit`, `pre_edit.rules`: an ordered list of `patterns` (Python regexes) and a `reason` (`{path}`). For `repo edit-lock`, `locked_dirs` and `edit_lock`: `lock_dir`, `skip_dirs`, `ledger_dir`, `tools`, `lease_seconds`, `wait_seconds`, optional `wait_env`, `empty_stale_seconds`, `guard_stale_seconds`, `blocked` (`{holder}` `{lock}`), `holder_lease`, `holder_pid` (`{pid}`) and `holder_unknown`; with a `post_read` section it also writes the session's record. Found through `CLAUDE_PROJECT_DIR`; missing or invalid, the hook allows and says so in a `systemMessage` |
 
 Logs go to `~/.local/state/claude-guard/` (owner-only files; `husky.log` and `bash-crash.log` rotate to `<log>.1` at
 1 MB):
@@ -388,6 +389,23 @@ for tests). Bash file commands are not checked here. Ported from a Python hook a
 `tests/differential_repo_edit.rs`, which runs when `CLAUDE_GUARD_REF_REPO_EDIT` and `CLAUDE_GUARD_REF_REPO_CONFIG`
 point at the reference hook and its config.
 
+### `claude-guard repo edit-lock`
+
+Register `repo edit-lock pre` (PreToolUse) and `repo edit-lock post` (PostToolUse) in one repo's
+`.claude/settings.json`, for a repo whose scripts lock each file they write and where several sessions share one
+working tree. For a target in `locked_dirs` (outside `edit_lock.skip_dirs`), the lock is
+`<lock_dir>/<repo-relative path, % as %25 and / as %2F>.lock`, holding a script's pid or `lease <session> <until-ms>`.
+`pre` creates it exclusively as a lease of `lease_seconds`, renews the session's own lease, takes over a stale lock (a
+lease past its time, a dead pid, an empty lock older than `empty_stale_seconds`, one taker at a time under
+`<lock>.takeover`), and otherwise waits up to `wait_seconds` (`wait_env` overrides it) before exiting 2 with the
+`blocked` message on stderr. `post` adds an empty file named sha256(`<path>` NUL `<sha256 hex of content>`) to
+`ledger_dir`, gives the lease back, and writes the content to the session's post-read record in the same format as
+`repo post-read`, so the session never hears about its own write. An internal error allows the edit and logs one line
+to `error_log` (`--crash-log F` for tests). `--shadow [--log F]` takes no lock: it checks read-only that a live hook
+running at the same time left the lease, ledger entry and record this one would have, and logs `agree`/`disagree` to the
+shadow log. Ported from a Python hook and checked against it by `tests/differential_repo_lock.rs`, which runs when
+`CLAUDE_GUARD_REF_REPO_LOCK` and `CLAUDE_GUARD_REF_REPO_CONFIG` point at the reference hook and its config.
+
 ### `claude-guard repo post-read`
 
 Register it in one repo's `.claude/settings.json` (PostToolUse, matcher `Read|Bash`), for a repo where several sessions
@@ -398,7 +416,7 @@ goes, the next call says so once: "someone else" when the call could not have wr
 made only of known readers with nothing redirected into a file), "your command or another session" when a command
 that can write ran meanwhile and doesn't name the file, and nothing when the call read the new content or its own
 command names the file. The record format (`{"<path>": {"m": ..., "s": ..., "h": ...}}` as Python's `json.dump` writes
-it, under a `flock` on `<record>.lock`) is shared with the repo's Edit hook, so both can run side by side. A notice,
+it, under a `flock` on `<record>.lock`) is shared with `repo edit-lock post`, which records a session's own writes. A notice,
 never a block: an internal error prints nothing and logs one line to `error_log` (`--crash-log F` for tests). Ported
 from a Python hook and checked against it by `tests/differential_repo_read.rs`, which runs when
 `CLAUDE_GUARD_REF_REPO_READ` and `CLAUDE_GUARD_REF_REPO_CONFIG` point at the reference hook and its config.

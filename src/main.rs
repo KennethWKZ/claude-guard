@@ -47,6 +47,7 @@ mod quiet_panic;
 mod read;
 mod repo;
 mod repo_edit;
+mod repo_lock;
 mod repo_read;
 mod repo_tree;
 mod session_name;
@@ -88,7 +89,7 @@ fn home() -> String {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: claude-guard bash [--crash-log F] | read | husky | prompt [--strict] [--terms F] [--log F] | web pre|post [--policy F] [--log F] [--guard F] [--terms F] | web --list-hosts | session-name | repo pre-bash [--crash-log F] | repo pre-bash --shadow --reference F [--reference F ...] [--log F] | repo pre-edit [--crash-log F] | repo post-read [--crash-log F] | repo post-read --shadow --reference F [--records DIR] [--log F] | dns-nxdomain [--port N] [--log F] | dns list|install|agent|check|status|remove|diagnose|help | <hook> --shadow [pre|post] [--reference F] [--pip-reference F] [--terms F] [--policy F] [--log F] | --version"
+        "usage: claude-guard bash [--crash-log F] | read | husky | prompt [--strict] [--terms F] [--log F] | web pre|post [--policy F] [--log F] [--guard F] [--terms F] | web --list-hosts | session-name | repo pre-bash [--crash-log F] | repo pre-bash --shadow --reference F [--reference F ...] [--log F] | repo pre-edit [--crash-log F] | repo edit-lock pre|post [--crash-log F] [--shadow [--log F]] | repo post-read [--crash-log F] | repo post-read --shadow --reference F [--records DIR] [--log F] | dns-nxdomain [--port N] [--log F] | dns list|install|agent|check|status|remove|diagnose|help | <hook> --shadow [pre|post] [--reference F] [--pip-reference F] [--terms F] [--policy F] [--log F] | --version"
     );
     std::process::exit(64);
 }
@@ -185,6 +186,35 @@ fn main() {
             _ => usage(),
         };
         std::process::exit(repo_edit::main(crash_log.as_deref()));
+    }
+    if cmd == "repo" && args.get(1).map(String::as_str) == Some("edit-lock") {
+        // `repo edit-lock pre|post [--crash-log <file>] [--shadow [--log <file>]]`: the edit lock; exits 2 only when
+        // `pre` waited out a held lock. `--shadow` checks the live hook read-only and logs to the shadow log.
+        let mode = match args.get(2).map(String::as_str) {
+            Some(m @ ("pre" | "post")) => m.to_string(),
+            _ => usage(),
+        };
+        let (mut crash_log, mut shadow_log) = (None, None);
+        let mut it = args[3..].iter();
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--crash-log" => crash_log = Some(it.next().cloned().unwrap_or_else(|| usage())),
+                "--shadow" => {
+                    shadow_log.get_or_insert_with(|| {
+                        format!("{}/.local/state/claude-guard/shadow.log", home())
+                    });
+                }
+                "--log" if shadow_log.is_some() => {
+                    shadow_log = Some(it.next().cloned().unwrap_or_else(|| usage()));
+                }
+                _ => usage(),
+            }
+        }
+        std::process::exit(repo_lock::main(
+            &mode,
+            crash_log.as_deref(),
+            shadow_log.as_deref(),
+        ));
     }
     if cmd == "repo" && args.get(1).map(String::as_str) == Some("post-read") {
         // `repo post-read [--crash-log <file>]`: the stale-read notice; always exits 0.

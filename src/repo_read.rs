@@ -12,7 +12,7 @@
 //! - "your command or another session" when a Bash command that can write ran meanwhile and doesn't name the file;
 //! - not at all when the call read the new content, or wrote it (its own command names the file).
 //!
-//! The record format is shared with the repo's Edit hook (Python, `record_own_write`), so both can run side by side:
+//! The record format is shared with `repo edit-lock post` (src/repo_lock.rs), which records a session's own writes:
 //! `{"<rel>": {"m": <int>, "s": <int>, "h": "<hex>"}}` written as Python's `json.dump` writes it, insertion
 //! ordered (re-adding a path moves it last), at most 400 entries (the oldest drop), under an exclusive `flock` on
 //! `<record>.lock` (mode 0600), replaced atomically through `<record>.<pid>.tmp`. Records untouched for 7 days are
@@ -341,7 +341,7 @@ fn py_repr(v: &Value) -> String {
 }
 
 /// `str()` of a loaded JSON value.
-fn py_str_of(v: &Value) -> String {
+pub(crate) fn py_str_of(v: &Value) -> String {
     match v {
         Value::Null => "None".into(),
         Value::Bool(b) => if *b { "True" } else { "False" }.into(),
@@ -474,7 +474,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 // ------------------------------------------------------------------------------------------------ files
 
-type Res<T> = Result<T, String>;
+pub(crate) type Res<T> = Result<T, String>;
 
 fn has_nul(p: &str) -> bool {
     p.contains('\0')
@@ -482,7 +482,7 @@ fn has_nul(p: &str) -> bool {
 
 /// `{m: mtime_ns, s: size, h: sha256}` of a file, or None when it can't be read (gone, a folder). Err for a null
 /// byte in the path, which `os.stat` raised as ValueError.
-fn snapshot(full: &str) -> Res<Option<Value>> {
+pub(crate) fn snapshot(full: &str) -> Res<Option<Value>> {
     if has_nul(full) {
         return Err("ValueError: embedded null byte".into());
     }
@@ -523,7 +523,7 @@ fn tracked(cfg: &ReadConfig, repo: &str, path: Option<&Value>) -> Res<Option<Str
     tracked_str(cfg, repo, p)
 }
 
-fn tracked_str(cfg: &ReadConfig, repo: &str, p: &str) -> Res<Option<String>> {
+pub(crate) fn tracked_str(cfg: &ReadConfig, repo: &str, p: &str) -> Res<Option<String>> {
     if p.is_empty() {
         return Ok(None);
     }
@@ -549,7 +549,7 @@ fn tracked_str(cfg: &ReadConfig, repo: &str, p: &str) -> Res<Option<String>> {
 
 /// `<repo>/<record_dir>/<session>.json`: the session id as Python's `str()`, every character outside
 /// `[A-Za-z0-9_-]` as `_`, the first 80. None for no id.
-fn record_path(cfg: &ReadConfig, repo: &str, session: Option<&Value>) -> Option<String> {
+pub(crate) fn record_path(cfg: &ReadConfig, repo: &str, session: Option<&Value>) -> Option<String> {
     let s = match session {
         Some(v) if py_truthy(v) => py_str_of(v),
         _ => String::new(),
@@ -1009,7 +1009,7 @@ pub(crate) fn lock(path: &str) -> Res<Locked> {
 
 /// The record as loaded: {} where Python's `load` caught the error (missing, unreadable, bad UTF-8, bad JSON);
 /// Err where it didn't (nested too deep).
-fn load(path: &str) -> Res<Value> {
+pub(crate) fn load(path: &str) -> Res<Value> {
     let Ok(bytes) = fs::read(path) else {
         return Ok(Value::Object(Map::new()));
     };
@@ -1021,7 +1021,7 @@ fn load(path: &str) -> Res<Value> {
 }
 
 /// Write the record (the newest TRACK_MAX entries) through `<path>.<pid>.tmp`.
-fn save(path: &str, state: &Map<String, Value>) -> Res<()> {
+pub(crate) fn save(path: &str, state: &Map<String, Value>) -> Res<()> {
     fs::create_dir_all(pyfs::dirname(path)).map_err(|e| format!("OSError: {e}"))?;
     let skip = state.len().saturating_sub(TRACK_MAX);
     let body = format!(
