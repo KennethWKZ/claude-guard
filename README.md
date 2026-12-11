@@ -359,8 +359,7 @@ Register it in one repo's `.claude/settings.json` (PreToolUse, matcher `Bash`), 
 rule blocks a raw `aws ... logs ... start-query` the command runs itself (also through `bash -c`, a heredoc fed to a
 shell, `$(...)` and backticks), and Python that starts a query without naming the repo's `guard_module`: a `.py` file
 the command runs, found where it runs (after a `cd`, with `~` and `$VAR` expanded), or inline Python. Ported from a
-Python hook and checked against it by `tests/differential_repo.rs`, which runs when `CLAUDE_GUARD_REF_REPO_BASH` and
-`CLAUDE_GUARD_REF_REPO_CONFIG` point at the reference hooks and their config.
+Python hook and checked against it with a differential test until the switch; that hook is retired and the test with it.
 
 The shared-tree rules (`src/repo_tree.rs`, shell parsing in `src/shell_words.rs`) are for a repo where several
 sessions share one working tree, index and branch. They block git that stages or commits outside the repo's queue,
@@ -369,8 +368,8 @@ through `-c`, `--config-env`, `GIT_CONFIG_*` or a value saved in git config) or 
 shell writes (`>`, `tee`, `sed -i`, `cp`/`mv`, ...) onto files in `locked_dirs`; any use of the `write_ledger` folder
 or its override variable in what the command runs; and python, node, perl or ruby code that writes a file in the
 locked folders. Commands are followed through `cd`, `git -C`, `bash -c`, `eval`, substitutions, heredocs fed to a
-shell, scripts run by path, `xargs` and `find -exec`. Checked against the Python hooks by
-`tests/differential_repo_tree.rs` (same env vars). Both rule sets run on every call; the first block wins.
+shell, scripts run by path, `xargs` and `find -exec`. Checked against the Python hooks the same way until the switch.
+Both rule sets run on every call; the first block wins.
 
 An internal error allows the command and logs one line per rule set to the config's `error_log` (`--crash-log F`
 overrides it for tests). `repo pre-bash --shadow --reference <hook> [--reference <hook> ...]` runs next to the
@@ -385,9 +384,8 @@ project case-insensitively, as a lower-case repo-relative path. A target outside
 `pre_edit.rules` with a matching pattern denies, with its `reason` (`{path}` filled in). Patterns are Python regexes
 searched in the path; a bare `$` also matches before a final newline, as in Python, and syntax the `regex` crate lacks
 (lookarounds) is a config error. An internal error allows the edit and logs one line to `error_log` (`--crash-log F`
-for tests). Bash file commands are not checked here. Ported from a Python hook and checked against it by
-`tests/differential_repo_edit.rs`, which runs when `CLAUDE_GUARD_REF_REPO_EDIT` and `CLAUDE_GUARD_REF_REPO_CONFIG`
-point at the reference hook and its config.
+for tests). Bash file commands are not checked here. Ported from a Python hook and checked against it with a
+differential test until the switch; that hook is retired and the test with it.
 
 ### `claude-guard repo edit-lock`
 
@@ -403,8 +401,8 @@ lease past its time, a dead pid, an empty lock older than `empty_stale_seconds`,
 `repo post-read`, so the session never hears about its own write. An internal error allows the edit and logs one line
 to `error_log` (`--crash-log F` for tests). `--shadow [--log F]` takes no lock: it checks read-only that a live hook
 running at the same time left the lease, ledger entry and record this one would have, and logs `agree`/`disagree` to the
-shadow log. Ported from a Python hook and checked against it by `tests/differential_repo_lock.rs`, which runs when
-`CLAUDE_GUARD_REF_REPO_LOCK` and `CLAUDE_GUARD_REF_REPO_CONFIG` point at the reference hook and its config.
+shadow log. Ported from a Python hook and checked against it with a differential test and a shadow week until the
+switch; that hook is retired and the test with it.
 
 ### `claude-guard repo post-read`
 
@@ -418,8 +416,8 @@ that can write ran meanwhile and doesn't name the file, and nothing when the cal
 command names the file. The record format (`{"<path>": {"m": ..., "s": ..., "h": ...}}` as Python's `json.dump` writes
 it, under a `flock` on `<record>.lock`) is shared with `repo edit-lock post`, which records a session's own writes. A notice,
 never a block: an internal error prints nothing and logs one line to `error_log` (`--crash-log F` for tests). Ported
-from a Python hook and checked against it by `tests/differential_repo_read.rs`, which runs when
-`CLAUDE_GUARD_REF_REPO_READ` and `CLAUDE_GUARD_REF_REPO_CONFIG` point at the reference hook and its config.
+from a Python hook and checked against it with a differential test until the switch; that hook is retired and the test
+with it.
 
 `repo post-read --shadow --reference <hook> [--records DIR]` runs next to the Python hook during a shadow week. It
 prints nothing and returns at once; a detached copy runs both sides, each with its own records under `DIR` (default

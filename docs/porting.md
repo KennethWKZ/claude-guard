@@ -19,6 +19,9 @@ it is needed to use claude-guard.
   differential tests keep comparing two independent implementations. Size and workers:
   `CLAUDE_GUARD_DIFF_CASES`, `CLAUDE_GUARD_DIFF_WORKERS`. `tests/reference_driver.py` runs the Python bash, read and
   prompt guards in-process so thousands of cases take seconds (spot checked against real `python3 -I` runs).
+  The `repo` subcommands were checked the same way against a private repo's Python hooks, which were never copied
+  here. Once those hooks were retired, their differential tests were deleted: the Rust code is the reference now, and
+  `tests/table_repo*.rs` hold their cases.
 - **Shadow mode** ran each subcommand next to the live Python hook for real traffic before any switch (below).
 
 ```sh
