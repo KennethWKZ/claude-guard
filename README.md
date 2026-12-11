@@ -475,6 +475,11 @@ cargo deny check && cargo audit
 CI runs all of these on every push and pull request (`.github/workflows/ci.yml`). Dependencies are kept small:
 `serde_json` and `regex`, 13 crates in all, no proc macros; `Cargo.lock` is committed and builds use `--locked`.
 
+A macOS arm64 job (CI tests, the release tests or build) that ends `cancelled` with 0 steps run never got a runner:
+GitHub gives up after about 15 minutes ("The job was not acquired by Runner of type hosted"), whatever the job's
+`timeout-minutes` says, so raising it doesn't help. Rerun only the failed jobs with `gh run rerun <id> --failed`
+(same run, commit and tag); jobs that depend on them run again too.
+
 claude-guard started as a port of Python and shell hooks, checked against them with differential tests and a "shadow"
 mode that ran both side by side. Those original hooks are kept in `tests/reference/` as test-only references, so
 the differential tests run everywhere, CI included (with fewer generated cases there). `<hook> --shadow` without
