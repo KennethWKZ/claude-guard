@@ -1,9 +1,9 @@
 //! Shell command parsing for the per-repo guards, ported from a repo's Python `shell_words.py` function for
 //! function. Not a full shell: enough to find the commands a Bash tool call runs and the words they get, with
 //! quoting honoured, heredoc bodies set aside, comments dropped, command and process substitutions found, and paths
-//! resolved against the folder a `cd` moved to. Python's quirks are kept on purpose (the differential test against
-//! the Python module decides): character-level scans work on code points, `\s` and `str.split()` include
-//! U+001C..U+001F, `str.isdigit()` and `int()` use Python 3.9's Unicode tables.
+//! resolved against the folder a `cd` moved to. Python's quirks are kept on purpose (matched to the retired Python
+//! module; tests/table_repo*.rs hold the cases): character-level scans work on code points, `\s` and `str.split()`
+//! include U+001C..U+001F, `str.isdigit()` and `int()` use Python 3.9's Unicode tables.
 
 use crate::{pyfs, shlex};
 use regex::Regex;

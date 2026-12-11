@@ -21,8 +21,8 @@
 //! Failure behaviour: fails open. A notice, never a block: any internal error (and unreadable input) prints nothing,
 //! exits 0 and appends one line to the repo's error log, exactly where the Python hook raised (so a crash before the
 //! record is saved leaves it as it was). A missing or invalid config prints a `systemMessage` warning. Panics are
-//! caught. Python's quirks are kept on purpose (the differential test against the Python hook decides), e.g. the
-//! `startswith("..")` check that also leaves out a top-level folder named `..x`.
+//! caught. Python's quirks are kept on purpose (matched to the retired Python hook; tests/table_repo_read.rs holds
+//! the cases), e.g. the `startswith("..")` check that also leaves out a top-level folder named `..x`.
 //!
 //! Overrides are arguments: `--crash-log F` (tests) replaces the config's error log.
 
