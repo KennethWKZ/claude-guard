@@ -3,6 +3,9 @@
 //!   claude-guard bash [--crash-log F]  PreToolUse Bash guard (was guard-bash.py + block-pip.sh)
 //!   claude-guard read     PreToolUse Read guard (was guard-read-keys.py)
 //!   claude-guard husky    PostToolUse Bash|EnterWorktree and SessionStart hook (was husky-worktree-hooks.py)
+//!   claude-guard worktree create|remove [--settings F ...] [--no-deps] [--log F]
+//!                         WorktreeCreate/WorktreeRemove hooks: Claude Code's worktree layout, then husky hooks and
+//!                         dependency installs (pnpm, Composer); --settings and --no-deps are for tests
 //!   claude-guard prompt [--strict] [--terms F] [--log F]
 //!                         UserPromptSubmit guard (was guard-prompt.py; --strict for GraphMind's prompt hook)
 //!   claude-guard web pre|post [--policy F] [--log F] [--guard F] [--terms F]
@@ -55,6 +58,7 @@ mod shadow;
 mod shell_words;
 mod shlex;
 mod web;
+mod worktree;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -89,13 +93,13 @@ fn home() -> String {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: claude-guard bash [--crash-log F] | read | husky | prompt [--strict] [--terms F] [--log F] | web pre|post [--policy F] [--log F] [--guard F] [--terms F] | web --list-hosts | session-name | repo pre-bash [--crash-log F] | repo pre-bash --shadow --reference F [--reference F ...] [--log F] | repo pre-edit [--crash-log F] | repo edit-lock pre|post [--crash-log F] [--shadow [--log F]] | repo post-read [--crash-log F] | repo post-read --shadow --reference F [--records DIR] [--log F] | dns-nxdomain [--port N] [--log F] | dns list|install|agent|check|status|remove|diagnose|help | <hook> --shadow [pre|post] [--reference F] [--pip-reference F] [--terms F] [--policy F] [--log F] | --version"
+        "usage: claude-guard bash [--crash-log F] | read | husky | worktree create|remove [--settings F ...] [--no-deps] [--log F] | prompt [--strict] [--terms F] [--log F] | web pre|post [--policy F] [--log F] [--guard F] [--terms F] | web --list-hosts | session-name | repo pre-bash [--crash-log F] | repo pre-bash --shadow --reference F [--reference F ...] [--log F] | repo pre-edit [--crash-log F] | repo edit-lock pre|post [--crash-log F] [--shadow [--log F]] | repo post-read [--crash-log F] | repo post-read --shadow --reference F [--records DIR] [--log F] | dns-nxdomain [--port N] [--log F] | dns list|install|agent|check|status|remove|diagnose|help | <hook> --shadow [pre|post] [--reference F] [--pip-reference F] [--terms F] [--policy F] [--log F] | --version"
     );
     std::process::exit(64);
 }
 
 /// Subcommands Claude Code runs as hooks: their panics print nothing (`quiet_panic::quiet_everywhere`).
-const HOOKS: [&str; 7] = [
+const HOOKS: [&str; 8] = [
     "bash",
     "read",
     "husky",
@@ -103,6 +107,7 @@ const HOOKS: [&str; 7] = [
     "web",
     "session-name",
     "repo",
+    "worktree",
 ];
 
 fn main() {
@@ -234,6 +239,31 @@ fn main() {
         };
         let input = hookio::read_stdin();
         std::process::exit(repo::emit(&repo::decide(&input, crash_log.as_deref())));
+    }
+    if cmd == "worktree" {
+        // `worktree create|remove [--settings F ...] [--no-deps] [--log F]`: the overrides are for tests.
+        let mode = match args.get(1).map(String::as_str) {
+            Some(m @ ("create" | "remove")) => m.to_string(),
+            _ => usage(),
+        };
+        let mut opts = worktree::Options {
+            settings: None,
+            no_deps: false,
+            log: worktree::Options::default_log(),
+        };
+        let mut it = args[2..].iter();
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--settings" => opts
+                    .settings
+                    .get_or_insert_with(Vec::new)
+                    .push(it.next().cloned().unwrap_or_else(|| usage())),
+                "--no-deps" => opts.no_deps = true,
+                "--log" => opts.log = it.next().cloned().unwrap_or_else(|| usage()),
+                _ => usage(),
+            }
+        }
+        std::process::exit(worktree::main(&mode, &opts));
     }
     if cmd == "web" && args[1..] == ["--list-hosts"] {
         // The built-in block list for dns-blocklist; reads no stdin.

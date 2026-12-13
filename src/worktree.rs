@@ -1,0 +1,787 @@
+//! `claude-guard worktree create|remove`: Claude Code's WorktreeCreate and WorktreeRemove hooks.
+//!
+//! A WorktreeCreate hook replaces Claude Code's own worktree creation, and with it `worktree.baseRef`,
+//! `worktree.symlinkDirectories` and `.worktreeinclude`. `create` does those the way Claude Code does
+//! (`<repo>/.claude/worktrees/<name>` on branch `worktree-<name>`), then gets the worktree ready to run:
+//! husky's `.husky/_` and GraphMind hooks (the `husky` hook's copy), `pnpm install --frozen-lockfile
+//! --prefer-offline` for a pnpm lockfile, and for a Composer lockfile a copy-on-write clone of the main checkout's
+//! `vendor/` followed by `composer install --no-scripts` (and `package:discover` in a Laravel app).
+//!
+//! Failure: a worktree that can't be created exits 1, and Claude Code reports the failure. Setup steps fail open:
+//! each problem is a line on stderr and in ~/.local/state/claude-guard/worktree.log, and the path is still printed
+//! as the last stdout line. Installs write their output to stderr, never stdout. `remove` exits 1, keeping the
+//! worktree, when it has uncommitted or untracked changes, and keeps a branch whose commits no other ref holds.
+
+use crate::{hookio, husky, quiet_panic};
+use serde_json::Value;
+use std::fs;
+use std::os::fd::AsFd;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
+
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
+const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+const FETCH_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
+const LOCK_WAIT: Duration = Duration::from_secs(360);
+const NICE: &str = "10";
+const STALE_AGENT: Duration = Duration::from_secs(24 * 3600);
+
+type R<T> = Result<T, String>;
+
+pub struct Options {
+    /// Settings files to read instead of Claude Code's (tests), lowest precedence first.
+    pub settings: Option<Vec<String>>,
+    /// Skip the dependency installs (tests).
+    pub no_deps: bool,
+    pub log: String,
+}
+
+impl Options {
+    pub fn default_log() -> String {
+        format!("{}/.local/state/claude-guard/worktree.log", crate::home())
+    }
+}
+
+/// Run one hook call; returns the exit code.
+pub fn main(mode: &str, opts: &Options) -> i32 {
+    let input = hookio::read_stdin();
+    let Some(Value::Object(data)) = hookio::parse(&input) else {
+        return fail(opts, mode, "the hook input is not a JSON object");
+    };
+    let result = quiet_panic::guarded(|| match mode {
+        "create" => create(&data, opts),
+        _ => remove(&data, opts),
+    });
+    match result {
+        Ok(Ok(Some(path))) => {
+            println!("{path}");
+            0
+        }
+        Ok(Ok(None)) => 0,
+        Ok(Err(e)) => fail(opts, mode, &e),
+        Err(()) => fail(opts, mode, "internal error (panic)"),
+    }
+}
+
+fn fail(opts: &Options, mode: &str, e: &str) -> i32 {
+    eprintln!("claude-guard worktree {mode}: {e}");
+    log(opts, &format!("{mode}: {e}"));
+    1
+}
+
+fn warn(opts: &Options, w: &str) {
+    eprintln!("claude-guard worktree: {w}");
+    log(opts, &format!("create: {w}"));
+}
+
+fn log(opts: &Options, line: &str) {
+    crate::logfile::append(
+        &opts.log,
+        &format!(
+            "{} claude-guard {} {line}\n",
+            crate::now_utc(),
+            env!("CARGO_PKG_VERSION")
+        ),
+        crate::logfile::CRASH_CAP,
+    );
+}
+
+// ---------- create ----------
+
+fn create(data: &serde_json::Map<String, Value>, opts: &Options) -> R<Option<String>> {
+    let name = data
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or("no \"name\" in the hook input")?;
+    check_name(name)?;
+    let cwd = session_dir(data)?;
+    let main = main_root(&cwd)?;
+    let dir = format!("{main}/.claude/worktrees/{name}");
+    if Path::new(&dir).exists() {
+        // `claude --worktree <name>` reopening a worktree it made before.
+        if is_worktree_root(&dir) {
+            return Ok(Some(dir));
+        }
+        return Err(format!("{dir} exists and is not a git worktree"));
+    }
+    let settings = Settings::load(&main, opts);
+    let branch = format!("worktree-{name}");
+    if git(
+        &main,
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ],
+    )
+    .is_ok()
+    {
+        git(&main, &["worktree", "add", "--quiet", &dir, &branch])?;
+    } else {
+        let base = base_commit(&main, &cwd, &settings.base_ref);
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--no-track",
+                "-b",
+                &branch,
+                &dir,
+                &base,
+            ],
+        )?;
+    }
+    // From here on the worktree exists: nothing may stop its path from being printed.
+    match quiet_panic::guarded(|| setup(&main, &dir, &settings, opts)) {
+        Ok(warnings) => warnings.iter().for_each(|w| warn(opts, w)),
+        Err(()) => warn(opts, "setup stopped by an internal error (panic)"),
+    }
+    match quiet_panic::guarded(|| sweep_agent_worktrees(&main, &dir)) {
+        Ok(warnings) => warnings.iter().for_each(|w| warn(opts, w)),
+        Err(()) => warn(opts, "sweep stopped by an internal error (panic)"),
+    }
+    Ok(Some(dir))
+}
+
+/// Claude Code's names are slugs (`bold-oak-a3f2`, `agent-a1b2...`, a user's `feature/x`): refuse anything that
+/// could leave `.claude/worktrees/` or be read as a git option.
+fn check_name(name: &str) -> R<()> {
+    let ok_chars = name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '+'));
+    let ok_parts = name
+        .split('/')
+        .all(|p| !p.is_empty() && p != "." && p != ".." && !p.starts_with('-'));
+    if name.is_empty() || name.len() > 200 || !ok_chars || !ok_parts || name.ends_with(".lock") {
+        return Err(format!("refusing worktree name {name:?}"));
+    }
+    Ok(())
+}
+
+fn session_dir(data: &serde_json::Map<String, Value>) -> R<String> {
+    match data.get("cwd").and_then(Value::as_str) {
+        Some(c) if !c.is_empty() => Ok(c.to_string()),
+        _ => std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .map_err(|e| format!("no cwd: {e}")),
+    }
+}
+
+/// The main checkout's root: the folder holding the common `.git` directory, also when `start` is in a worktree.
+fn main_root(start: &str) -> R<String> {
+    let common = git(
+        start,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    match common.strip_suffix("/.git") {
+        Some(root) if !root.is_empty() => Ok(root.to_string()),
+        _ => Err(format!(
+            "{start}: not in a git checkout with a .git folder ({common})"
+        )),
+    }
+}
+
+fn is_worktree_root(dir: &str) -> bool {
+    let Ok(top) = git(dir, &["rev-parse", "--show-toplevel"]) else {
+        return false;
+    };
+    match (fs::canonicalize(&top), fs::canonicalize(dir)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// `worktree.baseRef`: "head" branches from the session's HEAD; "fresh" (the default) from `origin/HEAD`,
+/// fetched first when the last fetch is over a day old (capped, never prompting), else the local HEAD.
+fn base_commit(main: &str, cwd: &str, base_ref: &str) -> String {
+    let head = || git(cwd, &["rev-parse", "HEAD"]).unwrap_or_else(|_| "HEAD".into());
+    if base_ref == "head" {
+        return head();
+    }
+    let Ok(remote_head) = git(
+        main,
+        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+    ) else {
+        return head();
+    };
+    if fetch_is_stale(main) {
+        if let Some(branch) = remote_head.strip_prefix("refs/remotes/origin/") {
+            let _ = fetch(main, branch);
+        }
+    }
+    git(
+        main,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "refs/remotes/origin/HEAD^{commit}",
+        ],
+    )
+    .unwrap_or_else(|_| head())
+}
+
+fn fetch_is_stale(main: &str) -> bool {
+    let Ok(common) = git(
+        main,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ) else {
+        return false;
+    };
+    fs::metadata(format!("{common}/FETCH_HEAD"))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .is_none_or(|age| age > FETCH_MAX_AGE)
+}
+
+fn fetch(main: &str, branch: &str) -> R<()> {
+    let mut c = Command::new("git");
+    c.args(["-C", main, "fetch", "--quiet", "origin", branch])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        c.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    run_with_timeout(c, FETCH_TIMEOUT)
+}
+
+// ---------- settings ----------
+
+struct Settings {
+    base_ref: String,
+    symlinks: Vec<String>,
+}
+
+impl Settings {
+    /// Claude Code's settings files, lowest precedence first: user, project, local project, managed.
+    /// `baseRef` takes the last one set; `symlinkDirectories` joins them all.
+    fn load(main: &str, opts: &Options) -> Settings {
+        let files = opts.settings.clone().unwrap_or_else(|| {
+            let user_dir = std::env::var("CLAUDE_CONFIG_DIR")
+                .unwrap_or_else(|_| format!("{}/.claude", crate::home()));
+            vec![
+                format!("{user_dir}/settings.json"),
+                format!("{main}/.claude/settings.json"),
+                format!("{main}/.claude/settings.local.json"),
+                "/Library/Application Support/ClaudeCode/managed-settings.json".into(),
+            ]
+        });
+        let mut s = Settings {
+            base_ref: "fresh".into(),
+            symlinks: Vec::new(),
+        };
+        for f in files {
+            let Ok(text) = fs::read_to_string(&f) else {
+                continue;
+            };
+            let Some(wt) = hookio::parse(text.as_bytes()).and_then(|v| v.get("worktree").cloned())
+            else {
+                continue;
+            };
+            if let Some(b) = wt.get("baseRef").and_then(Value::as_str) {
+                s.base_ref = b.to_string();
+            }
+            for d in wt
+                .get("symlinkDirectories")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if !s.symlinks.iter().any(|x| x == d) {
+                    s.symlinks.push(d.to_string());
+                }
+            }
+        }
+        s
+    }
+}
+
+// ---------- setup ----------
+
+fn setup(main: &str, dir: &str, settings: &Settings, opts: &Options) -> Vec<String> {
+    let mut warnings = Vec::new();
+    symlink_dirs(main, dir, &settings.symlinks, &mut warnings);
+    if let Err(e) = worktree_include(main, dir) {
+        warnings.push(format!(".worktreeinclude: {e}"));
+    }
+    let husky_input =
+        serde_json::json!({"hook_event_name": "SessionStart", "cwd": dir}).to_string();
+    if let husky::Outcome::Error(e) = husky::decide(husky_input.as_bytes(), false) {
+        warnings.push(format!("husky hooks: {e}"));
+    }
+    if !opts.no_deps {
+        install_deps(main, dir, &mut warnings);
+    }
+    warnings
+}
+
+/// A relative path that stays inside the folder it's joined to.
+fn safe_rel(p: &str) -> bool {
+    let p = p.trim_end_matches('/');
+    !p.is_empty()
+        && !p.starts_with('/')
+        && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+}
+
+fn symlink_dirs(main: &str, dir: &str, list: &[String], warnings: &mut Vec<String>) {
+    for d in list {
+        if !safe_rel(d) {
+            warnings.push(format!("symlinkDirectories: skipped {d:?}"));
+            continue;
+        }
+        let d = d.trim_end_matches('/');
+        let (src, dst) = (format!("{main}/{d}"), format!("{dir}/{d}"));
+        if !Path::new(&src).is_dir() || Path::new(&dst).symlink_metadata().is_ok() {
+            continue;
+        }
+        let made = Path::new(&dst)
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| std::os::unix::fs::symlink(&src, &dst));
+        if let Err(e) = made {
+            warnings.push(format!("symlinkDirectories {d}: {e}"));
+        }
+    }
+}
+
+/// Copy what `.worktreeinclude` names and git ignores, as Claude Code does; whole folders are cloned at once.
+fn worktree_include(main: &str, dir: &str) -> R<()> {
+    let include = format!("{main}/.worktreeinclude");
+    if !Path::new(&include).is_file() {
+        return Ok(());
+    }
+    let listed = git(
+        main,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--directory",
+            "-z",
+            &format!("--exclude-from={include}"),
+        ],
+    )?;
+    let candidates: Vec<&str> = listed
+        .split('\0')
+        .filter(|p| !p.is_empty() && safe_rel(p) && !p.starts_with(".claude/worktrees"))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let ignored = git_stdin(
+        main,
+        &["check-ignore", "-z", "--stdin"],
+        &candidates.join("\0"),
+    )?;
+    let mut errors = Vec::new();
+    for p in ignored.split('\0').filter(|p| !p.is_empty()) {
+        let p = p.trim_end_matches('/');
+        let (src, dst) = (format!("{main}/{p}"), format!("{dir}/{p}"));
+        if Path::new(&dst).symlink_metadata().is_ok() {
+            continue;
+        }
+        if let Err(e) = Path::new(&dst)
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .map_err(|e| e.to_string())
+            .and_then(|()| clone_path(&src, &dst))
+        {
+            errors.push(format!("{p}: {e}"));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+fn install_deps(main: &str, dir: &str, warnings: &mut Vec<String>) {
+    let has = |f: &str| Path::new(&format!("{dir}/{f}")).is_file();
+    if !has("pnpm-lock.yaml") && !has("composer.lock") {
+        return;
+    }
+    // Agents often start together: one install per repository at a time keeps the Mac usable.
+    let _lock = match RepoLock::acquire(main) {
+        Ok(l) => Some(l),
+        Err(e) => {
+            warnings.push(format!("install lock: {e}; installing without it"));
+            None
+        }
+    };
+    if has("pnpm-lock.yaml") {
+        let r = run_logged(
+            dir,
+            &[
+                "nice",
+                "-n",
+                NICE,
+                "pnpm",
+                "install",
+                "--frozen-lockfile",
+                "--prefer-offline",
+            ],
+        );
+        if let Err(e) = r {
+            warnings.push(format!("pnpm install: {e}"));
+        }
+    }
+    if has("composer.lock") {
+        let (src, dst) = (format!("{main}/vendor"), format!("{dir}/vendor"));
+        if Path::new(&src).is_dir() && Path::new(&dst).symlink_metadata().is_err() {
+            if let Err(e) = clone_path(&src, &dst) {
+                warnings.push(format!("vendor clone: {e}; composer installs it in full"));
+            }
+        }
+        let r = run_logged(
+            dir,
+            &[
+                "nice",
+                "-n",
+                NICE,
+                "composer",
+                "install",
+                "--no-scripts",
+                "--prefer-dist",
+                "--no-interaction",
+                "--no-progress",
+            ],
+        );
+        match r {
+            Err(e) => warnings.push(format!("composer install: {e}")),
+            Ok(()) if has("artisan") => {
+                // --no-scripts skips Laravel's cache clear; a cached provider of a removed package breaks artisan.
+                for f in ["packages.php", "services.php"] {
+                    let _ = fs::remove_file(format!("{dir}/bootstrap/cache/{f}"));
+                }
+                if let Err(e) = run_logged(
+                    dir,
+                    &["nice", "-n", NICE, "php", "artisan", "package:discover"],
+                ) {
+                    warnings.push(format!("artisan package:discover: {e}"));
+                }
+            }
+            Ok(()) => {}
+        }
+    }
+}
+
+// ---------- remove ----------
+
+fn remove(data: &serde_json::Map<String, Value>, _opts: &Options) -> R<Option<String>> {
+    let p = data
+        .get("worktree_path")
+        .and_then(Value::as_str)
+        .ok_or("no \"worktree_path\" in the hook input")?;
+    if !Path::new(p).exists() {
+        return Ok(None);
+    }
+    if !p.contains("/.claude/worktrees/") || !is_worktree_root(p) {
+        return Err(format!(
+            "{p} is not a worktree under .claude/worktrees; left alone"
+        ));
+    }
+    let main = main_root(p)?;
+    if let Some(b) = remove_worktree(&main, p, false)? {
+        eprintln!(
+            "claude-guard worktree remove: kept branch {b}: it has commits no other ref holds"
+        );
+    }
+    Ok(None)
+}
+
+/// Remove a clean worktree and its `worktree-*` branch. Returns the branch name when it was kept because it
+/// holds commits no other ref has; with `only_if_no_commits`, such a worktree is left whole instead.
+fn remove_worktree(main: &str, p: &str, only_if_no_commits: bool) -> R<Option<String>> {
+    // Our own symlinkDirectories links show as untracked: they don't count as work, and go before the remove.
+    let status = git(p, &["status", "--porcelain", "-z"])?;
+    let (ours, work): (Vec<&str>, Vec<&str>) = status
+        .split('\0')
+        .filter(|e| !e.is_empty())
+        .partition(|e| e.strip_prefix("?? ").is_some_and(|f| own_link(main, p, f)));
+    if !work.is_empty() {
+        return Err(format!("{p} has uncommitted or untracked changes; kept"));
+    }
+    let branch = git(p, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .ok()
+        .filter(|b| b.starts_with("worktree-"));
+    let unique = match &branch {
+        Some(b) => !git(
+            main,
+            &[
+                "rev-list",
+                "--max-count=1",
+                b,
+                "--not",
+                &format!("--exclude={b}"),
+                "--branches",
+                "--tags",
+                "--remotes",
+            ],
+        )?
+        .is_empty(),
+        None => false,
+    };
+    if unique && only_if_no_commits {
+        return Err(format!("{p} has commits no other ref holds; kept"));
+    }
+    for e in ours {
+        let f = e[3..].trim_end_matches('/');
+        fs::remove_file(format!("{p}/{f}")).map_err(|err| format!("unlink {f}: {err}"))?;
+    }
+    git(main, &["worktree", "remove", p])?;
+    match branch {
+        Some(b) if unique => Ok(Some(b)),
+        Some(b) => git(main, &["branch", "-D", "--quiet", &b]).map(|_| None),
+        None => Ok(None),
+    }
+}
+
+/// Claude Code calls no WorktreeRemove for a subagent worktree a hook made, and removes its own clean ones at
+/// once. So each create clears this repository's `agent-*` worktrees that are a day old, unlocked, clean and
+/// hold no commits of their own.
+fn sweep_agent_worktrees(main: &str, keep: &str) -> Vec<String> {
+    let Ok(list) = git(main, &["worktree", "list", "--porcelain"]) else {
+        return Vec::new();
+    };
+    let prefix = format!("{main}/.claude/worktrees/agent-");
+    let mut warnings = Vec::new();
+    for block in list.split("\n\n") {
+        let Some(path) = block.lines().find_map(|l| l.strip_prefix("worktree ")) else {
+            continue;
+        };
+        let locked = block
+            .lines()
+            .any(|l| l == "locked" || l.starts_with("locked "));
+        if !path.starts_with(&prefix) || path == keep || locked || !older_than(path, STALE_AGENT) {
+            continue;
+        }
+        if let Err(e) = remove_worktree(main, path, true) {
+            warnings.push(format!("sweep: {e}"));
+        }
+    }
+    warnings
+}
+
+/// The worktree's git link file (written at creation) is older than `age`.
+fn older_than(path: &str, age: Duration) -> bool {
+    fs::symlink_metadata(format!("{path}/.git"))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .is_some_and(|a| a > age)
+}
+
+/// `f` (relative to worktree `wt`) is a symlink to the same path in the main checkout, as `symlink_dirs` makes.
+fn own_link(main: &str, wt: &str, f: &str) -> bool {
+    let f = f.trim_end_matches('/');
+    safe_rel(f)
+        && fs::read_link(format!("{wt}/{f}"))
+            .is_ok_and(|t| t.to_string_lossy() == format!("{main}/{f}"))
+}
+
+// ---------- processes and files ----------
+
+/// `git -C dir args...`: trimmed stdout, or an error naming the command and git's message.
+fn git(dir: &str, args: &[&str]) -> R<String> {
+    git_stdin(dir, args, "")
+}
+
+fn git_stdin(dir: &str, args: &[&str], input: &str) -> R<String> {
+    use std::io::Write;
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(if input.is_empty() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("git: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(input.as_bytes())
+            .map_err(|e| format!("git: {e}"))?;
+    }
+    let out = child.wait_with_output().map_err(|e| format!("git: {e}"))?;
+    // check-ignore exits 1 when nothing is ignored: an empty answer, not an error.
+    let empty_ok = args.first() == Some(&"check-ignore") && out.status.code() == Some(1);
+    if out.status.success() || empty_ok {
+        let s = String::from_utf8_lossy(&out.stdout);
+        return Ok(s.trim_end_matches('\n').to_string());
+    }
+    Err(format!(
+        "git {}: {}",
+        args.first().unwrap_or(&""),
+        String::from_utf8_lossy(&out.stderr).trim()
+    ))
+}
+
+/// Run a setup command in `dir` with its output on our stderr (stdout carries only the worktree path).
+fn run_logged(dir: &str, argv: &[&str]) -> R<()> {
+    let err = std::io::stderr()
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|e| e.to_string())?;
+    let err2 = err.try_clone().map_err(|e| e.to_string())?;
+    let mut c = Command::new(argv[0]);
+    c.args(&argv[1..])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(err))
+        .stderr(Stdio::from(err2));
+    run_with_timeout(c, INSTALL_TIMEOUT)
+}
+
+fn run_with_timeout(mut c: Command, limit: Duration) -> R<()> {
+    let mut child = c.spawn().map_err(|e| e.to_string())?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) if st.success() => return Ok(()),
+            Ok(Some(st)) => return Err(format!("exited with {st}")),
+            Ok(None) if start.elapsed() > limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("stopped after {}s", limit.as_secs()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+/// Copy a file or a whole folder: one APFS clone (shares blocks until either side writes), else `cp -R`.
+fn clone_path(src: &str, dst: &str) -> R<()> {
+    if clonefile(src, dst).is_ok() {
+        return Ok(());
+    }
+    let out = Command::new("cp")
+        .args(["-R", src, dst])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cp: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "cp: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn clonefile(src: &str, dst: &str) -> R<()> {
+    use std::ffi::{CString, c_char, c_int};
+    unsafe extern "C" {
+        fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> c_int;
+    }
+    const CLONE_NOFOLLOW: u32 = 1;
+    let s = CString::new(src).map_err(|e| e.to_string())?;
+    let d = CString::new(dst).map_err(|e| e.to_string())?;
+    // SAFETY: both pointers are NUL-terminated strings that outlive the call; clonefile only reads them.
+    let rc = unsafe { clonefile(s.as_ptr(), d.as_ptr(), CLONE_NOFOLLOW) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().to_string())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clonefile(_src: &str, _dst: &str) -> R<()> {
+    Err("no clonefile on this system".into())
+}
+
+/// A per-repository lock folder under the temp dir; a holder that died is cleared by the next waiter.
+struct RepoLock(String);
+
+impl RepoLock {
+    fn acquire(main: &str) -> R<RepoLock> {
+        let base = std::env::temp_dir().join("claude-guard-worktree-locks");
+        fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+        let path = base
+            .join(format!("{:016x}", fnv1a(main)))
+            .to_string_lossy()
+            .into_owned();
+        let start = Instant::now();
+        loop {
+            if fs::create_dir(&path).is_ok() {
+                let _ = fs::write(format!("{path}/pid"), std::process::id().to_string());
+                return Ok(RepoLock(path));
+            }
+            let holder = fs::read_to_string(format!("{path}/pid")).unwrap_or_default();
+            let dead = !holder.trim().is_empty() && !pid_alive(holder.trim());
+            if dead {
+                let _ = fs::remove_dir_all(&path);
+                continue;
+            }
+            if start.elapsed() > LOCK_WAIT {
+                return Err(format!("still held after {}s", LOCK_WAIT.as_secs()));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+}
+
+impl Drop for RepoLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn pid_alive(pid: &str) -> bool {
+    pid.chars().all(|c| c.is_ascii_digit())
+        && Command::new("kill")
+            .args(["-0", pid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+}
+
+fn fnv1a(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names() {
+        for ok in ["bold-oak-a3f2", "agent-a1b2c3", "feature/x", "v1.2_x+y"] {
+            assert!(check_name(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "", "../x", "a/../b", "/abs", "-x", "a//b", "x.lock", "a b", "a\nb", "a/.", "a;b",
+        ] {
+            assert!(check_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn rel_paths() {
+        assert!(safe_rel(".husky/_/"));
+        assert!(safe_rel("node_modules"));
+        for bad in ["", "/etc", "../x", "a/../b", ".", "a//b"] {
+            assert!(!safe_rel(bad), "{bad:?}");
+        }
+    }
+}

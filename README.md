@@ -346,6 +346,42 @@ the commit hooks) and GraphMind's hook files (`post-commit`, ... with a `# graph
 has a `.husky/` folder but lacks them. It never runs git or anything from the repository, never overwrites a file, and
 always exits 0.
 
+### `claude-guard worktree create|remove`
+
+Claude Code's `WorktreeCreate` and `WorktreeRemove` hooks, for worktrees that are ready to run: subagents with
+`isolation: worktree`, `claude --worktree` and EnterWorktree all get their dependencies installed before the agent
+starts. A `WorktreeCreate` hook replaces Claude Code's own worktree creation, and with it `worktree.baseRef`,
+`worktree.symlinkDirectories` and `.worktreeinclude`, so `create` does those the same way:
+
+- the worktree goes to `<repo>/.claude/worktrees/<name>` on a new branch `worktree-<name>` (an existing branch of that
+  name is checked out instead; an existing worktree of that name is reused), branched from `origin/HEAD` (`"fresh"`,
+  fetched first when the last fetch is over a day old, capped at 5 seconds and never prompting) or the session's
+  `HEAD` (`"head"`); with no `origin/HEAD` it falls back to `HEAD`. The branch tracks nothing;
+- `symlinkDirectories` from the user, project, local and managed settings are linked to the main checkout's folders;
+- `.worktreeinclude` entries that git ignores are copied, whole folders as one APFS clone;
+- husky's `.husky/_` and GraphMind's hook files, as `claude-guard husky` copies them;
+- a `pnpm-lock.yaml`: `pnpm install --frozen-lockfile --prefer-offline`. A `composer.lock`: the main checkout's
+  `vendor/` cloned (copy-on-write, so it takes no space until a file changes), then
+  `composer install --no-scripts --prefer-dist`, and in a Laravel app `bootstrap/cache/{packages,services}.php`
+  cleared and `php artisan package:discover`. Installs run under `nice`, one at a time per repository, for at most
+  5 minutes each, with their output on stderr.
+
+It prints the path as the only stdout line. A worktree it can't create exits 1. Setup problems fail open: a line on
+stderr and in `~/.local/state/claude-guard/worktree.log`, and the worktree is still returned.
+
+Claude Code sends no `WorktreeRemove` for a subagent worktree a hook made, so each `create` also removes the
+repository's `agent-*` worktrees that are over a day old, unlocked, clean and hold no commits of their own.
+
+`remove` deletes a clean worktree (its own symlinks don't count as changes) and its `worktree-*` branch, keeping
+a branch with commits no other branch, tag or remote branch holds. A worktree with uncommitted or untracked
+changes, or a path outside `.claude/worktrees/`, makes it exit 1 and stays. `--settings F` (repeatable) and
+`--no-deps` are for tests.
+
+```json
+"WorktreeCreate": [{ "hooks": [{ "type": "command", "command": "claude-guard worktree create", "timeout": 600 }] }],
+"WorktreeRemove": [{ "hooks": [{ "type": "command", "command": "claude-guard worktree remove" }] }]
+```
+
 ### `claude-guard session-name`
 
 A session that still has its default `<folder>-<hex>` name gets one made from Claude's latest title for the
