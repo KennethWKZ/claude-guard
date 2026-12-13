@@ -382,6 +382,27 @@ changes, or a path outside `.claude/worktrees/`, makes it exit 1 and stays. `--s
 "WorktreeRemove": [{ "hooks": [{ "type": "command", "command": "claude-guard worktree remove" }] }]
 ```
 
+**Ports.** Each checkout gets 10 ports of its own between 20000 and 29999, so dev servers in parallel worktrees
+never collide. `create` assigns the range (free in the registry and on 127.0.0.1 at that moment), `remove` gives it
+back. The registry is `~/.local/state/claude-guard/worktree-ports.json`; entries whose folder is gone are dropped.
+`claude-guard worktree ports`, run anywhere in a checkout (the main checkout too, which gets a range on first ask),
+prints `PORT`, `PORT_RANGE` and `CLAUDE_WORKTREE_PORT_BASE`.
+
+**Dev servers tied to the worktree.** `claude-guard worktree run -- <command>` runs the command with those three
+variables set, in its own process group, and records it under the checkout's git folder. Removing the worktree
+(`remove`, `rm`, the sweep) stops every recorded group first: TERM, then KILL after 5 seconds; the sweep leaves a
+worktree whose server still runs. INT, TERM and HUP sent to `run` reach the group, and `run` exits with the
+command's code. Point the server at the port: `run -- sh -c 'pnpm dev --port "$PORT"'`, or run a server that
+reads `PORT` itself.
+
+**From a terminal**, in any folder of the repository:
+
+- `claude-guard worktree new <name> [--head]`: the same worktree the hook makes (branch `worktree-<name>`, setup,
+  installs, ports); `--head` branches from the current commit whatever `worktree.baseRef` says. Prints the path.
+- `claude-guard worktree list`: the `.claude/worktrees/` worktrees with branch, `clean` or `changes`, ports and
+  running `run` commands.
+- `claude-guard worktree rm <name or path>`: `remove`'s checks and cleanup, server stop included.
+
 ### `claude-guard session-name`
 
 A session that still has its default `<folder>-<hex>` name gets one made from Claude's latest title for the

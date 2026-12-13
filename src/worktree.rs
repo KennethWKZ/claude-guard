@@ -34,6 +34,8 @@ pub struct Options {
     pub settings: Option<Vec<String>>,
     /// Skip the dependency installs (tests).
     pub no_deps: bool,
+    /// `worktree new --head`: branch from the current commit whatever `worktree.baseRef` says.
+    pub base_ref: Option<String>,
     pub log: String,
 }
 
@@ -87,9 +89,168 @@ fn log(opts: &Options, line: &str) {
     );
 }
 
+// ---------- terminal commands ----------
+
+/// `worktree new <name> [--head]`, `rm <name or path>`, `list`, `ports`: the same worktrees from a terminal.
+pub fn cli(mode: &str, args: &[String], opts: &Options) -> i32 {
+    let r = quiet_panic::guarded(|| match mode {
+        "new" => cli_new(args, opts),
+        "rm" => cli_rm(args),
+        "list" => cli_list(),
+        _ => cli_ports(),
+    });
+    match r {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => {
+            eprintln!("claude-guard worktree {mode}: {e}");
+            1
+        }
+        Err(()) => {
+            eprintln!("claude-guard worktree {mode}: internal error (panic)");
+            1
+        }
+    }
+}
+
+fn here() -> R<String> {
+    std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .map_err(|e| format!("no current folder: {e}"))
+}
+
+fn cli_new(args: &[String], opts: &Options) -> R<()> {
+    let [name] = args else {
+        return Err("usage: claude-guard worktree new <name> [--head]".into());
+    };
+    let mut data = serde_json::Map::new();
+    data.insert("name".into(), Value::from(name.as_str()));
+    data.insert("cwd".into(), Value::from(here()?));
+    let dir = create(&data, opts)?.ok_or("no worktree made")?;
+    println!("{dir}");
+    Ok(())
+}
+
+fn cli_rm(args: &[String]) -> R<()> {
+    let [target] = args else {
+        return Err("usage: claude-guard worktree rm <name or path>".into());
+    };
+    let main = main_root(&here()?)?;
+    let p = if target.starts_with('/') {
+        target.trim_end_matches('/').to_string()
+    } else {
+        check_name(target)?;
+        format!("{main}/.claude/worktrees/{target}")
+    };
+    if !p.contains("/.claude/worktrees/") || !is_worktree_root(&p) {
+        return Err(format!("{p} is not a worktree under .claude/worktrees"));
+    }
+    let main = main_root(&p)?;
+    match remove_worktree(&main, &p, false)? {
+        Some(b) => println!("removed {p}; kept branch {b}: it has commits no other ref holds"),
+        None => println!("removed {p}"),
+    }
+    Ok(())
+}
+
+fn cli_list() -> R<()> {
+    let main = main_root(&here()?)?;
+    let list = git(&main, &["worktree", "list", "--porcelain"])?;
+    let prefix = format!("{main}/.claude/worktrees/");
+    let mut rows = Vec::new();
+    for block in list.split("\n\n") {
+        let Some(path) = block.lines().find_map(|l| l.strip_prefix("worktree ")) else {
+            continue;
+        };
+        let Some(name) = path.strip_prefix(&prefix) else {
+            continue;
+        };
+        let branch = block
+            .lines()
+            .find_map(|l| l.strip_prefix("branch refs/heads/"))
+            .unwrap_or("(detached)");
+        let state = match git(path, &["status", "--porcelain", "-z"]) {
+            // Our own symlinkDirectories links aren't changes (as in `remove_worktree`).
+            Ok(st)
+                if st.split('\0').filter(|e| !e.is_empty()).all(|e| {
+                    e.strip_prefix("?? ")
+                        .is_some_and(|f| own_link(&main, path, f))
+                }) =>
+            {
+                "clean"
+            }
+            Ok(_) => "changes",
+            Err(_) => "?",
+        };
+        let ports = crate::worktree_ports::lookup(path).map_or("-".to_string(), |b| {
+            format!("{b}-{}", b + crate::worktree_ports::SIZE - 1)
+        });
+        let running = git(path, &["rev-parse", "--absolute-git-dir"])
+            .map(|g| crate::worktree_run::running(&g))
+            .unwrap_or_default();
+        let run = if running.is_empty() {
+            "-".to_string()
+        } else {
+            running
+                .iter()
+                .map(|(_, c)| c.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        rows.push([
+            name.to_string(),
+            branch.to_string(),
+            state.to_string(),
+            ports,
+            run,
+        ]);
+    }
+    if rows.is_empty() {
+        println!("no worktrees under {prefix}");
+        return Ok(());
+    }
+    let head = ["NAME", "BRANCH", "STATE", "PORTS", "RUNNING"];
+    let widths: Vec<usize> = (0..4)
+        .map(|i| {
+            rows.iter()
+                .map(|r| r[i].len())
+                .chain([head[i].len()])
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let line = |c: [&str; 5]| {
+        format!(
+            "{:w0$}  {:w1$}  {:w2$}  {:w3$}  {}",
+            c[0],
+            c[1],
+            c[2],
+            c[3],
+            c[4],
+            w0 = widths[0],
+            w1 = widths[1],
+            w2 = widths[2],
+            w3 = widths[3]
+        )
+    };
+    println!("{}", line(head).trim_end());
+    for r in &rows {
+        println!("{}", line([&r[0], &r[1], &r[2], &r[3], &r[4]]).trim_end());
+    }
+    Ok(())
+}
+
+fn cli_ports() -> R<()> {
+    let top = git(&here()?, &["rev-parse", "--show-toplevel"])?;
+    let base = crate::worktree_ports::allocate(&top)?;
+    for (k, v) in crate::worktree_run::port_env(base) {
+        println!("{k}={v}");
+    }
+    Ok(())
+}
+
 // ---------- create ----------
 
-fn create(data: &serde_json::Map<String, Value>, opts: &Options) -> R<Option<String>> {
+pub(crate) fn create(data: &serde_json::Map<String, Value>, opts: &Options) -> R<Option<String>> {
     let name = data
         .get("name")
         .and_then(Value::as_str)
@@ -105,7 +266,10 @@ fn create(data: &serde_json::Map<String, Value>, opts: &Options) -> R<Option<Str
         }
         return Err(format!("{dir} exists and is not a git worktree"));
     }
-    let settings = Settings::load(&main, opts);
+    let mut settings = Settings::load(&main, opts);
+    if let Some(b) = &opts.base_ref {
+        settings.base_ref = b.clone();
+    }
     let branch = format!("worktree-{name}");
     if git(
         &main,
@@ -140,6 +304,13 @@ fn create(data: &serde_json::Map<String, Value>, opts: &Options) -> R<Option<Str
         Ok(warnings) => warnings.iter().for_each(|w| warn(opts, w)),
         Err(()) => warn(opts, "setup stopped by an internal error (panic)"),
     }
+    match crate::worktree_ports::allocate(&dir) {
+        Ok(base) => eprintln!(
+            "claude-guard worktree: ports {base}-{} for dev servers (claude-guard worktree run -- <command> sets PORT)",
+            base + crate::worktree_ports::SIZE - 1
+        ),
+        Err(e) => warn(opts, &format!("ports: {e}")),
+    }
     match quiet_panic::guarded(|| sweep_agent_worktrees(&main, &dir)) {
         Ok(warnings) => warnings.iter().for_each(|w| warn(opts, w)),
         Err(()) => warn(opts, "sweep stopped by an internal error (panic)"),
@@ -149,7 +320,7 @@ fn create(data: &serde_json::Map<String, Value>, opts: &Options) -> R<Option<Str
 
 /// Claude Code's names are slugs (`bold-oak-a3f2`, `agent-a1b2...`, a user's `feature/x`): refuse anything that
 /// could leave `.claude/worktrees/` or be read as a git option.
-fn check_name(name: &str) -> R<()> {
+pub(crate) fn check_name(name: &str) -> R<()> {
     let ok_chars = name
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '+'));
@@ -172,7 +343,7 @@ fn session_dir(data: &serde_json::Map<String, Value>) -> R<String> {
 }
 
 /// The main checkout's root: the folder holding the common `.git` directory, also when `start` is in a worktree.
-fn main_root(start: &str) -> R<String> {
+pub(crate) fn main_root(start: &str) -> R<String> {
     let common = git(
         start,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -185,7 +356,7 @@ fn main_root(start: &str) -> R<String> {
     }
 }
 
-fn is_worktree_root(dir: &str) -> bool {
+pub(crate) fn is_worktree_root(dir: &str) -> bool {
     let Ok(top) = git(dir, &["rev-parse", "--show-toplevel"]) else {
         return false;
     };
@@ -500,7 +671,7 @@ fn remove(data: &serde_json::Map<String, Value>, _opts: &Options) -> R<Option<St
 
 /// Remove a clean worktree and its `worktree-*` branch. Returns the branch name when it was kept because it
 /// holds commits no other ref has; with `only_if_no_commits`, such a worktree is left whole instead.
-fn remove_worktree(main: &str, p: &str, only_if_no_commits: bool) -> R<Option<String>> {
+pub(crate) fn remove_worktree(main: &str, p: &str, only_if_no_commits: bool) -> R<Option<String>> {
     // Our own symlinkDirectories links show as untracked: they don't count as work, and go before the remove.
     let status = git(p, &["status", "--porcelain", "-z"])?;
     let (ours, work): (Vec<&str>, Vec<&str>) = status
@@ -537,7 +708,13 @@ fn remove_worktree(main: &str, p: &str, only_if_no_commits: bool) -> R<Option<St
         let f = e[3..].trim_end_matches('/');
         fs::remove_file(format!("{p}/{f}")).map_err(|err| format!("unlink {f}: {err}"))?;
     }
+    if let Ok(git_dir) = git(p, &["rev-parse", "--absolute-git-dir"]) {
+        for problem in crate::worktree_run::stop_all(&git_dir) {
+            eprintln!("claude-guard worktree: {problem}");
+        }
+    }
     git(main, &["worktree", "remove", p])?;
+    crate::worktree_ports::release(p);
     match branch {
         Some(b) if unique => Ok(Some(b)),
         Some(b) => git(main, &["branch", "-D", "--quiet", &b]).map(|_| None),
@@ -546,8 +723,8 @@ fn remove_worktree(main: &str, p: &str, only_if_no_commits: bool) -> R<Option<St
 }
 
 /// Claude Code calls no WorktreeRemove for a subagent worktree a hook made, and removes its own clean ones at
-/// once. So each create clears this repository's `agent-*` worktrees that are a day old, unlocked, clean and
-/// hold no commits of their own.
+/// once. So each create clears this repository's `agent-*` worktrees that are a day old, unlocked, clean, hold no
+/// commits of their own and run no `worktree run` server.
 fn sweep_agent_worktrees(main: &str, keep: &str) -> Vec<String> {
     let Ok(list) = git(main, &["worktree", "list", "--porcelain"]) else {
         return Vec::new();
@@ -562,6 +739,12 @@ fn sweep_agent_worktrees(main: &str, keep: &str) -> Vec<String> {
             .lines()
             .any(|l| l == "locked" || l.starts_with("locked "));
         if !path.starts_with(&prefix) || path == keep || locked || !older_than(path, STALE_AGENT) {
+            continue;
+        }
+        // A dev server still running there (`worktree run`) means someone is using it.
+        let serving = git(path, &["rev-parse", "--absolute-git-dir"])
+            .is_ok_and(|g| !crate::worktree_run::running(&g).is_empty());
+        if serving {
             continue;
         }
         if let Err(e) = remove_worktree(main, path, true) {
@@ -591,7 +774,7 @@ fn own_link(main: &str, wt: &str, f: &str) -> bool {
 // ---------- processes and files ----------
 
 /// `git -C dir args...`: trimmed stdout, or an error naming the command and git's message.
-fn git(dir: &str, args: &[&str]) -> R<String> {
+pub(crate) fn git(dir: &str, args: &[&str]) -> R<String> {
     git_stdin(dir, args, "")
 }
 
@@ -744,7 +927,7 @@ impl Drop for RepoLock {
     }
 }
 
-fn pid_alive(pid: &str) -> bool {
+pub(crate) fn pid_alive(pid: &str) -> bool {
     pid.chars().all(|c| c.is_ascii_digit())
         && Command::new("kill")
             .args(["-0", pid])
@@ -754,7 +937,7 @@ fn pid_alive(pid: &str) -> bool {
             .is_ok_and(|s| s.success())
 }
 
-fn fnv1a(s: &str) -> u64 {
+pub(crate) fn fnv1a(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     })

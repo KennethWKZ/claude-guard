@@ -105,6 +105,7 @@ fn hook(r: &Repo, mode: &str, input: &str, deps: bool) -> Out {
     }
     let mut env: Vec<(&str, &str)> = GIT_ENV.to_vec();
     env.push(("PATH", &path));
+    env.push(("HOME", &r.root));
     run_in(&cmd, input, &env, None)
 }
 
@@ -492,4 +493,281 @@ fn create_sweeps_stale_clean_agent_worktrees_only() {
     ] {
         assert!(Path::new(&wt(kept)).exists(), "{kept} kept");
     }
+}
+
+// ---------- ports, run and the terminal commands ----------
+
+/// Run `claude-guard worktree <args>` in `cwd` with the repo's HOME (its own port registry).
+fn wt(r: &Repo, cwd: &str, args: &[&str]) -> Out {
+    let mut cmd = vec![BIN, "worktree"];
+    cmd.extend_from_slice(args);
+    let mut env: Vec<(&str, &str)> = GIT_ENV.to_vec();
+    env.push(("HOME", &r.root));
+    run_in(&cmd, "", &env, Some(cwd))
+}
+
+fn registry(r: &Repo) -> serde_json::Value {
+    let text = fs::read_to_string(format!(
+        "{}/.local/state/claude-guard/worktree-ports.json",
+        r.root
+    ))
+    .unwrap_or_else(|_| "{}".into());
+    serde_json::from_str(&text).unwrap()
+}
+
+fn base_for(r: &Repo, dir: &str) -> u64 {
+    let key = fs::canonicalize(dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    registry(r)[&key]
+        .as_u64()
+        .unwrap_or_else(|| panic!("no range for {key}: {}", registry(r)))
+}
+
+#[test]
+fn create_gives_each_worktree_its_own_port_range_and_remove_frees_it() {
+    let r = repo("ports");
+    let a = create(&r, "pa", false);
+    let b = create(&r, "pb", false);
+    let (da, db) = (a.stdout.trim().to_string(), b.stdout.trim().to_string());
+    let (ba, bb) = (base_for(&r, &da), base_for(&r, &db));
+    assert!((20_000..=29_990).contains(&ba) && ba % 10 == 0, "{ba}");
+    assert!(ba.abs_diff(bb) >= 10, "ranges overlap: {ba} {bb}");
+    assert!(
+        a.stderr.contains(&format!("ports {ba}-{}", ba + 9)),
+        "{}",
+        a.stderr
+    );
+    assert_eq!(remove(&r, &da).code, 0);
+    let key = fs::canonicalize(&db)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let reg = registry(&r);
+    assert_eq!(reg.as_object().unwrap().len(), 1, "{reg}");
+    assert!(reg.get(&key).is_some());
+}
+
+#[test]
+fn ports_command_prints_the_checkouts_range() {
+    let r = repo("ports-cmd");
+    let dir = create(&r, "pc", false).stdout.trim().to_string();
+    let base = base_for(&r, &dir);
+    let o = wt(&r, &format!("{dir}/"), &["ports"]);
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(
+        o.stdout,
+        format!(
+            "PORT={base}\nPORT_RANGE={base}-{}\nCLAUDE_WORKTREE_PORT_BASE={base}\n",
+            base + 9
+        )
+    );
+    // The main checkout gets a range on first ask, and the same one again.
+    let m1 = wt(&r, &r.main, &["ports"]);
+    let m2 = wt(&r, &r.main, &["ports"]);
+    assert_eq!(m1.code, 0, "{m1:?}");
+    assert_eq!(m1.stdout, m2.stdout);
+    assert_ne!(m1.stdout, o.stdout);
+}
+
+#[test]
+fn run_passes_ports_and_exit_code_and_clears_its_record() {
+    let r = repo("run");
+    let dir = create(&r, "rn", false).stdout.trim().to_string();
+    let base = base_for(&r, &dir);
+    let out = format!("{}/run-env", r.root);
+    let o = wt(
+        &r,
+        &dir,
+        &[
+            "run",
+            "--",
+            "sh",
+            "-c",
+            &format!("echo \"$PORT $PORT_RANGE\" > {out}; exit 3"),
+        ],
+    );
+    assert_eq!(o.code, 3, "{o:?}");
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        format!("{base} {base}-{}\n", base + 9)
+    );
+    let git_dir = git(&dir, &["rev-parse", "--absolute-git-dir"]);
+    let left = fs::read_dir(format!("{git_dir}/claude-guard-tether"))
+        .map(|d| d.count())
+        .unwrap_or(0);
+    assert_eq!(left, 0, "record left behind");
+    assert_eq!(
+        wt(&r, &dir, &["run"]).code,
+        1,
+        "no command is a usage error"
+    );
+}
+
+fn alive(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .status()
+        .unwrap()
+        .success()
+}
+
+fn wait_for(path: &str) -> String {
+    for _ in 0..100 {
+        if let Ok(s) = fs::read_to_string(path) {
+            if !s.trim().is_empty() {
+                return s.trim().to_string();
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("{path} never written");
+}
+
+/// Start `worktree run -- sh -c 'echo $$ > pidfile; sleep 60'` in the background; returns (run's child, server pid).
+fn start_server(r: &Repo, dir: &str, tag: &str) -> (std::process::Child, String) {
+    let pidfile = format!("{}/{tag}.pid", r.root);
+    let child = Command::new(BIN)
+        .args([
+            "worktree",
+            "run",
+            "--",
+            "sh",
+            "-c",
+            &format!("echo $$ > {pidfile}; exec sleep 60"),
+        ])
+        .current_dir(dir)
+        .envs(GIT_ENV)
+        .env("HOME", &r.root)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = wait_for(&pidfile);
+    (child, pid)
+}
+
+#[test]
+fn removing_a_worktree_stops_its_dev_server() {
+    let r = repo("tether");
+    let dir = create(&r, "tt", false).stdout.trim().to_string();
+    let (mut child, pid) = start_server(&r, &dir, "tt");
+    assert!(alive(&pid));
+    let listed = wt(&r, &r.main, &["list"]);
+    assert!(listed.stdout.contains("sh -c echo"), "{listed:?}");
+    let o = wt(&r, &r.main, &["rm", "tt"]);
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(!Path::new(&dir).exists());
+    let _ = child.wait();
+    assert!(!alive(&pid), "server still running after rm");
+}
+
+#[test]
+fn run_forwards_term_to_the_server() {
+    let r = repo("term");
+    let dir = create(&r, "tm", false).stdout.trim().to_string();
+    let (mut child, pid) = start_server(&r, &dir, "tm");
+    Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    let st = child.wait().unwrap();
+    assert_eq!(st.code(), Some(143), "{st:?}");
+    assert!(!alive(&pid));
+}
+
+#[test]
+fn terminal_new_list_rm() {
+    let r = repo("cli");
+    let made = wt(
+        &r,
+        &r.main,
+        &[
+            "new",
+            "from-terminal",
+            "--no-deps",
+            "--settings",
+            &r.settings,
+        ],
+    );
+    assert_eq!(made.code, 0, "{made:?}");
+    let dir = format!("{}/.claude/worktrees/from-terminal", r.main);
+    assert_eq!(made.stdout.trim(), dir);
+    assert_eq!(
+        fs::read_to_string(format!("{dir}/f")).unwrap(),
+        "pushed\n",
+        "default base is fresh"
+    );
+    let head = wt(
+        &r,
+        &r.main,
+        &[
+            "new",
+            "from-head",
+            "--head",
+            "--no-deps",
+            "--settings",
+            &r.settings,
+        ],
+    );
+    assert_eq!(head.code, 0, "{head:?}");
+    assert_eq!(
+        fs::read_to_string(format!("{}/.claude/worktrees/from-head/f", r.main)).unwrap(),
+        "local\n"
+    );
+    let list = wt(&r, &r.main, &["list"]);
+    assert_eq!(list.code, 0, "{list:?}");
+    assert!(list.stdout.starts_with("NAME"), "{}", list.stdout);
+    assert!(
+        list.stdout
+            .contains("from-terminal  worktree-from-terminal  clean"),
+        "{}",
+        list.stdout
+    );
+    assert_eq!(wt(&r, &r.main, &["rm", "../escape"]).code, 1);
+    let rm = wt(&r, &r.main, &["rm", "from-terminal"]);
+    assert_eq!(rm.code, 0, "{rm:?}");
+    assert!(rm.stdout.starts_with("removed "));
+    assert!(!Path::new(&dir).exists());
+}
+
+#[test]
+fn sweep_leaves_an_agent_worktree_with_a_running_server() {
+    let r = repo("sweep-serving");
+    let dir = create(&r, "agent-serving", false).stdout.trim().to_string();
+    let (mut child, pid) = start_server(&r, &dir, "sv");
+    age(&dir);
+    assert_eq!(create(&r, "agent-next", false).code, 0);
+    assert!(
+        Path::new(&dir).exists(),
+        "swept a worktree whose server runs"
+    );
+    assert!(alive(&pid));
+    Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    let _ = child.wait();
+}
+
+#[test]
+fn list_counts_its_own_links_as_clean() {
+    let r = repo("list-links");
+    fs::create_dir_all(format!("{}/.cache-a", r.main)).unwrap();
+    fs::write(
+        &r.settings,
+        r#"{"worktree":{"symlinkDirectories":[".cache-a"]}}"#,
+    )
+    .unwrap();
+    assert_eq!(create(&r, "lk", false).code, 0);
+    let list = wt(&r, &r.main, &["list"]);
+    assert!(
+        list.stdout.contains("lk    worktree-lk  clean"),
+        "{}",
+        list.stdout
+    );
+    fs::write(format!("{}/.claude/worktrees/lk/new.txt", r.main), "x\n").unwrap();
+    let list = wt(&r, &r.main, &["list"]);
+    assert!(list.stdout.contains("changes"), "{}", list.stdout);
 }
