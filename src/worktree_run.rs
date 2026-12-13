@@ -1,6 +1,6 @@
 //! `claude-guard worktree run -- <command>`: start a dev server (or any long command) tied to the checkout it runs
 //! in. It gets the checkout's ports in `PORT` (the range's first port), `PORT_RANGE` (`first-last`) and
-//! `CLAUDE_WORKTREE_PORT_BASE`, runs in its own process group, and is recorded under the checkout's git folder
+//! `CLAUDE_WORKTREE_PORT_BASE` (and, in a worktree, its own `DB_DATABASE`), runs in its own process group, and is recorded under the checkout's git folder
 //! (`<git dir>/claude-guard-tether/<pid>`). Removing the worktree (`worktree remove`, `worktree rm`, the sweep) stops
 //! every recorded group first: TERM, then KILL after 5 seconds. INT, TERM and HUP sent to `run` reach the group too.
 
@@ -65,11 +65,16 @@ fn run_inner(argv: &[String]) -> R<i32> {
     };
     let top = git(".", &["rev-parse", "--show-toplevel"])?;
     let git_dir = git(".", &["rev-parse", "--absolute-git-dir"])?;
-    let base = worktree_ports::allocate(&top)?;
+    let env = crate::worktree::checkout_env(&top)?;
+    let base: u16 = env
+        .iter()
+        .find(|(k, _)| k == "PORT")
+        .and_then(|(_, v)| v.parse().ok())
+        .ok_or("no port range")?;
     catch_signals();
     let mut child = Command::new(prog)
         .args(args)
-        .envs(port_env(base))
+        .envs(env)
         .stdin(Stdio::inherit())
         .process_group(0)
         .spawn()

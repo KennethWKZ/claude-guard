@@ -395,6 +395,15 @@ worktree whose server still runs. INT, TERM and HUP sent to `run` reach the grou
 command's code. Point the server at the port: `run -- sh -c 'pnpm dev --port "$PORT"'`, or run a server that
 reads `PORT` itself.
 
+**A test database per worktree.** In a `.claude/worktrees/` worktree, `ports` and `run` also give
+`DB_DATABASE=<repo>_wt_<worktree>_test` (lower case, `[a-z0-9_]`, at most 64 characters) and create that database
+if it's missing, in the shared `local-mysql` container on `127.0.0.1:3307`, so checkouts whose migrations differ
+never share a schema. The main checkout gets none and keeps its usual database. Removing the worktree drops it,
+unless a connection still uses it (kept, with a warning). Every statement runs inside the container through
+`docker exec local-mysql` with the container's own root password, never on a command line, and only after
+`docker port local-mysql 3306/tcp` shows `127.0.0.1:3307` and the name is exactly that worktree's. No Docker or no
+such container: nothing happens on removal.
+
 **From a terminal**, in any folder of the repository:
 
 - `claude-guard worktree new <name> [--head]`: the same worktree the hook makes (branch `worktree-<name>`, setup,

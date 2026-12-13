@@ -241,11 +241,27 @@ fn cli_list() -> R<()> {
 
 fn cli_ports() -> R<()> {
     let top = git(&here()?, &["rev-parse", "--show-toplevel"])?;
-    let base = crate::worktree_ports::allocate(&top)?;
-    for (k, v) in crate::worktree_run::port_env(base) {
+    for (k, v) in checkout_env(&top)? {
         println!("{k}={v}");
     }
     Ok(())
+}
+
+/// What a command in checkout `top` gets: its ports and, in a `.claude/worktrees/` worktree, its own test
+/// database (`DB_DATABASE`, created if missing; a problem there is a warning, not a failure).
+pub(crate) fn checkout_env(top: &str) -> R<Vec<(String, String)>> {
+    let base = crate::worktree_ports::allocate(top)?;
+    let mut env = crate::worktree_run::port_env(base);
+    if let Some(db) = main_root(top)
+        .ok()
+        .and_then(|m| crate::worktree_db::name_for(&m, top))
+    {
+        if let Err(e) = crate::worktree_db::ensure(&db) {
+            eprintln!("claude-guard worktree: database {db}: {e}");
+        }
+        env.push(("DB_DATABASE".into(), db));
+    }
+    Ok(env)
 }
 
 // ---------- create ----------
@@ -715,6 +731,13 @@ pub(crate) fn remove_worktree(main: &str, p: &str, only_if_no_commits: bool) -> 
     }
     git(main, &["worktree", "remove", p])?;
     crate::worktree_ports::release(p);
+    if let Some(db) = crate::worktree_db::name_for(main, p) {
+        match crate::worktree_db::drop(&db) {
+            Ok(true) => eprintln!("claude-guard worktree: dropped database {db}"),
+            Ok(false) => {}
+            Err(e) => eprintln!("claude-guard worktree: database {db}: {e}"),
+        }
+    }
     match branch {
         Some(b) if unique => Ok(Some(b)),
         Some(b) => git(main, &["branch", "-D", "--quiet", &b]).map(|_| None),

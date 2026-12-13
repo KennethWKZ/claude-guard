@@ -7,8 +7,8 @@
 //!                         WorktreeCreate/WorktreeRemove hooks: Claude Code's worktree layout, then husky hooks,
 //!                         dependency installs (pnpm, Composer) and a port range; --settings and --no-deps are for tests
 //!   claude-guard worktree new <name> [--head] | rm <name|path> | list | ports | run -- <command>
-//!                         the same worktrees from a terminal; ports prints the checkout's range; run starts a dev
-//!                         server on it, stopped when the worktree is removed
+//!                         the same worktrees from a terminal; ports prints the checkout's range (and a worktree's
+//!                         own test database); run starts a dev server on it, stopped when the worktree is removed
 //!   claude-guard prompt [--strict] [--terms F] [--log F]
 //!                         UserPromptSubmit guard (was guard-prompt.py; --strict for GraphMind's prompt hook)
 //!   claude-guard web pre|post [--policy F] [--log F] [--guard F] [--terms F]
@@ -62,6 +62,7 @@ mod shell_words;
 mod shlex;
 mod web;
 mod worktree;
+mod worktree_db;
 mod worktree_ports;
 mod worktree_run;
 

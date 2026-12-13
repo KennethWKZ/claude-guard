@@ -78,6 +78,30 @@ fn repo(tag: &str) -> Repo {
         .unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
     }
+    // A fake docker for the shared MySQL container, so no test reaches a real one: databases live as lines in
+    // <root>/dbs, `port` answers from <root>/docker-port (127.0.0.1:3307 by default, "none" = no container), and
+    // open connections per database come from <root>/busy-<name>.
+    let docker = format!("{bin}/docker");
+    fs::write(
+        &docker,
+        format!(
+            r#"#!/bin/sh
+R={root}
+echo "docker $*" >> $R/docker-calls
+if [ "$1" = port ]; then p=$(cat $R/docker-port 2>/dev/null || echo 127.0.0.1:3307); [ "$p" = none ] && exit 1; echo "$p"; exit 0; fi
+for sql; do :; done
+touch $R/dbs
+case "$sql" in
+  "CREATE DATABASE IF NOT EXISTS"*) n=$(echo "$sql" | cut -d'`' -f2); grep -qx "$n" $R/dbs || echo "$n" >> $R/dbs ;;
+  "DROP DATABASE IF EXISTS"*) n=$(echo "$sql" | cut -d'`' -f2); grep -vx "$n" $R/dbs > $R/dbs.new; mv $R/dbs.new $R/dbs ;;
+  *SCHEMATA*) n=$(echo "$sql" | cut -d"'" -f2); grep -cx "$n" $R/dbs ;;
+  *PROCESSLIST*) n=$(echo "$sql" | cut -d"'" -f2); cat $R/busy-$n 2>/dev/null || echo 0 ;;
+esac
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
     let settings = format!("{root}/settings.json");
     fs::write(&settings, "{}").unwrap();
     Repo {
@@ -501,8 +525,10 @@ fn create_sweeps_stale_clean_agent_worktrees_only() {
 fn wt(r: &Repo, cwd: &str, args: &[&str]) -> Out {
     let mut cmd = vec![BIN, "worktree"];
     cmd.extend_from_slice(args);
+    let path = format!("{}:{}", r.bin, env_or("PATH", "/usr/bin:/bin"));
     let mut env: Vec<(&str, &str)> = GIT_ENV.to_vec();
     env.push(("HOME", &r.root));
+    env.push(("PATH", &path));
     run_in(&cmd, "", &env, Some(cwd))
 }
 
@@ -559,7 +585,7 @@ fn ports_command_prints_the_checkouts_range() {
     assert_eq!(
         o.stdout,
         format!(
-            "PORT={base}\nPORT_RANGE={base}-{}\nCLAUDE_WORKTREE_PORT_BASE={base}\n",
+            "PORT={base}\nPORT_RANGE={base}-{}\nCLAUDE_WORKTREE_PORT_BASE={base}\nDB_DATABASE=main_wt_pc_test\n",
             base + 9
         )
     );
@@ -569,6 +595,10 @@ fn ports_command_prints_the_checkouts_range() {
     assert_eq!(m1.code, 0, "{m1:?}");
     assert_eq!(m1.stdout, m2.stdout);
     assert_ne!(m1.stdout, o.stdout);
+    assert!(
+        !m1.stdout.contains("DB_DATABASE"),
+        "the main checkout keeps the shared database"
+    );
 }
 
 #[test]
@@ -640,6 +670,10 @@ fn start_server(r: &Repo, dir: &str, tag: &str) -> (std::process::Child, String)
         .current_dir(dir)
         .envs(GIT_ENV)
         .env("HOME", &r.root)
+        .env(
+            "PATH",
+            format!("{}:{}", r.bin, env_or("PATH", "/usr/bin:/bin")),
+        )
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -770,4 +804,119 @@ fn list_counts_its_own_links_as_clean() {
     fs::write(format!("{}/.claude/worktrees/lk/new.txt", r.main), "x\n").unwrap();
     let list = wt(&r, &r.main, &["list"]);
     assert!(list.stdout.contains("changes"), "{}", list.stdout);
+}
+
+// ---------- a database per worktree ----------
+
+fn dbs(r: &Repo) -> Vec<String> {
+    fs::read_to_string(format!("{}/dbs", r.root))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn ports_and_run_create_the_worktrees_database_and_rm_drops_it() {
+    let r = repo("db");
+    let dir = create(&r, "agent-db1", false).stdout.trim().to_string();
+    assert!(dbs(&r).is_empty(), "create alone makes no database");
+    let o = wt(&r, &dir, &["ports"]);
+    assert!(
+        o.stdout.contains("DB_DATABASE=main_wt_agent_db1_test\n"),
+        "{o:?}"
+    );
+    assert_eq!(dbs(&r), ["main_wt_agent_db1_test"]);
+    let out = format!("{}/db-env", r.root);
+    let run = wt(
+        &r,
+        &dir,
+        &[
+            "run",
+            "--",
+            "sh",
+            "-c",
+            &format!("echo $DB_DATABASE > {out}"),
+        ],
+    );
+    assert_eq!(run.code, 0, "{run:?}");
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        "main_wt_agent_db1_test\n"
+    );
+    // A second worktree's database is its own and survives the first one's removal.
+    let other = create(&r, "agent-db2", false).stdout.trim().to_string();
+    wt(&r, &other, &["ports"]);
+    assert_eq!(dbs(&r).len(), 2);
+    let rm = wt(&r, &r.main, &["rm", "agent-db1"]);
+    assert_eq!(rm.code, 0, "{rm:?}");
+    assert!(
+        rm.stderr
+            .contains("dropped database main_wt_agent_db1_test"),
+        "{}",
+        rm.stderr
+    );
+    assert_eq!(dbs(&r), ["main_wt_agent_db2_test"]);
+}
+
+#[test]
+fn a_database_still_in_use_is_kept() {
+    let r = repo("db-busy");
+    let dir = create(&r, "busy", false).stdout.trim().to_string();
+    wt(&r, &dir, &["ports"]);
+    fs::write(format!("{}/busy-main_wt_busy_test", r.root), "2\n").unwrap();
+    let rm = wt(&r, &r.main, &["rm", "busy"]);
+    assert_eq!(rm.code, 0, "the worktree still goes: {rm:?}");
+    assert!(!Path::new(&dir).exists());
+    assert!(
+        rm.stderr.contains("2 open connection(s); kept"),
+        "{}",
+        rm.stderr
+    );
+    assert_eq!(dbs(&r), ["main_wt_busy_test"]);
+}
+
+#[test]
+fn the_sweep_drops_a_stale_agent_worktrees_database() {
+    let r = repo("db-sweep");
+    let dir = create(&r, "agent-old", false).stdout.trim().to_string();
+    wt(&r, &dir, &["ports"]);
+    age(&dir);
+    assert_eq!(create(&r, "agent-new", false).code, 0);
+    assert!(!Path::new(&dir).exists());
+    assert!(dbs(&r).is_empty(), "{:?}", dbs(&r));
+}
+
+#[test]
+fn a_container_published_elsewhere_is_never_touched() {
+    let r = repo("db-elsewhere");
+    let dir = create(&r, "w", false).stdout.trim().to_string();
+    fs::write(format!("{}/docker-port", r.root), "0.0.0.0:3306\n").unwrap();
+    let o = wt(&r, &dir, &["ports"]);
+    assert!(o.stdout.contains("DB_DATABASE=main_wt_w_test"), "{o:?}");
+    assert!(
+        o.stderr.contains("isn't published on 127.0.0.1:3307"),
+        "{}",
+        o.stderr
+    );
+    let calls = fs::read_to_string(format!("{}/docker-calls", r.root)).unwrap();
+    assert!(!calls.contains("exec"), "{calls}");
+    let rm = wt(&r, &r.main, &["rm", "w"]);
+    assert_eq!(rm.code, 0);
+    assert!(
+        !fs::read_to_string(format!("{}/docker-calls", r.root))
+            .unwrap()
+            .contains("exec")
+    );
+}
+
+#[test]
+fn no_container_means_quiet_removal() {
+    let r = repo("db-none");
+    fs::write(format!("{}/docker-port", r.root), "none").unwrap();
+    let dir = create(&r, "q", false).stdout.trim().to_string();
+    let rm = wt(&r, &r.main, &["rm", "q"]);
+    assert_eq!(rm.code, 0, "{rm:?}");
+    assert!(!rm.stderr.contains("database"), "{}", rm.stderr);
+    assert!(!Path::new(&dir).exists());
 }
