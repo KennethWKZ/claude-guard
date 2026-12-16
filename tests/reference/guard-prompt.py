@@ -110,10 +110,11 @@ TOKENISH_RE = re.compile(r"[A-Za-z0-9+/=_-]{20,}")
 # JPN place-of-birth codes: states 01-16 and 21-59, foreign 60-68, 71-72, 74-79, 82-93, 98-99.
 PB_CODES = {f"{n:02d}" for n in [*range(1, 17), *range(21, 60), *range(60, 69), 71, 72, *range(74, 80),
                                  *range(82, 94), 98, 99]}
-IC_RE = re.compile(r"(?<![\d-])(\d{2})(\d{2})(\d{2})(-?)(\d{2})\4(\d{4})(?![\d-])")
+IC_RE = re.compile(r"(?<![\dA-Za-z-])(\d{2})(\d{2})(\d{2})(-?)(\d{2})\4(\d{4})(?![\dA-Za-z-])")
 DAYS = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-HEX = frozenset("0123456789abcdefABCDEF")
-HEX_RUN_MIN = 32  # hashes (SHA-256, SHA-1, MD5, git ids) are at least this long
+# Payment references that open with a YYMMDD date: docs/adr/0001-malaysian-ic-boundaries.md
+REF_PREFIXES = ("MYDN", "FPX")
+REF_SEPARATORS = " \t:#"
 
 
 def block(rule, what, way_out="Remove it and send again."):
@@ -198,16 +199,20 @@ def blocked_term(prompt, terms):
     return rx.search(prompt) is not None
 
 
-def in_hex_run(s, a, b):
-    """s[a:b] is all hex and sits in a hex run of HEX_RUN_MIN or more; stops looking once that long."""
-    if any(ch not in HEX for ch in s[a:b]):
-        return False
-    lo, hi = a, b
-    while lo > 0 and hi - lo < HEX_RUN_MIN and s[lo - 1] in HEX:
-        lo -= 1
-    while hi < len(s) and hi - lo < HEX_RUN_MIN and s[hi] in HEX:
-        hi += 1
-    return hi - lo >= HEX_RUN_MIN
+def after_ref_prefix(s, start):
+    """The match at start follows a REF_PREFIXES entry (ASCII, any case, not the end of a longer word) and any run
+    of REF_SEPARATORS."""
+    k = start
+    while k > 0 and s[k - 1] in REF_SEPARATORS:
+        k -= 1
+    for p in REF_PREFIXES:
+        a = k - len(p)
+        if a < 0:
+            continue
+        w = s[a:k]
+        if w.isascii() and w.upper() == p and not (a > 0 and s[a - 1].isascii() and s[a - 1].isalpha()):
+            return True
+    return False
 
 
 def malaysian_ic(prompt):
@@ -215,7 +220,7 @@ def malaysian_ic(prompt):
         _, mm, dd, _, pb, _ = m.groups()
         month, day = int(mm), int(dd)
         if (1 <= month <= 12 and 1 <= day <= DAYS[month - 1] and pb in PB_CODES
-                and not in_hex_run(prompt, m.start(), m.end())):
+                and not after_ref_prefix(prompt, m.start())):
             return True
     return False
 

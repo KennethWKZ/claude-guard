@@ -315,7 +315,9 @@ Checks each prompt, in this order:
    `/usr/local/bin`. gitleaks runs in `/` with a clean environment and a 1 s timeout, so a repository's gitleaks
    config can't allowlist anything.
 2. Malaysian IC numbers (YYMMDD-PB-###G: dashes all or none, a real month and day, a place-of-birth code that is
-   actually issued).
+   actually issued). Digits with an ASCII letter right before or after them (hashes, references like
+   `MYDN261211…`) don't count, nor do digits after `MYDN` or `FPX` and a space, `:` or `#`
+   ([ADR 0001](docs/adr/0001-malaysian-ic-boundaries.md)).
 3. Names from `blocked-terms.txt`: a name warns and the prompt goes through, with one line in `allow-name.log`.
    `--strict` blocks a name instead and logs nothing (for tools that pass prompts on to other services).
 

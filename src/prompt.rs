@@ -5,8 +5,8 @@
 //!    digits. gitleaks runs in `/` (nobody can plant a .gitleaks.toml there) with a clean environment, /dev/null as
 //!    its ignore file and a 1 s timeout; if it is missing, fails or times out, the built-in rules stand.
 //! 2. Malaysian IC numbers: YYMMDD-PB-###G, all dashes or none, real month and day, a place-of-birth code JPN issues.
-//!    Twelve digits inside a run of 32 or more ASCII hex characters (a SHA-256, SHA-1, MD5 or git id) are part of a
-//!    hash, not an IC number.
+//!    Digits with an ASCII letter right before or after them (a hash, an order or payment reference) are not an IC
+//!    number, nor are digits after a payment-reference prefix (`MYDN`, `FPX`) and spaces, `:` or `#`.
 //! 3. Names from ~/.config/claude-guard/blocked-terms.txt (`--terms <file>`): case-insensitive, whole words.
 //!
 //! A secret or an IC number blocks ({"decision": "block"}) with the rule name only, never the matched text. A
@@ -460,32 +460,36 @@ fn pb_code_ok(pb: &[char]) -> bool {
     matches!(n, 1..=16 | 21..=68 | 71 | 72 | 74..=79 | 82..=93 | 98 | 99)
 }
 
-/// Hashes (SHA-256, SHA-1, MD5, git ids) are at least this many hex characters.
-const HEX_RUN_MIN: usize = 32;
+// Payment references that open with a YYMMDD date: docs/adr/0001-malaysian-ic-boundaries.md
+const REF_PREFIXES: [&str; 2] = ["MYDN", "FPX"];
+const REF_SEPARATORS: [char; 4] = [' ', '\t', ':', '#'];
 
-/// guard-prompt's `in_hex_run`: the match `c[a..b]` is all ASCII hex and sits in a run of at least `HEX_RUN_MIN`
-/// ASCII hex characters. Stops looking once the run is long enough, so a long hex blob stays linear.
-fn in_hex_run(c: &[char], a: usize, b: usize) -> bool {
-    if !c[a..b].iter().all(char::is_ascii_hexdigit) {
-        return false;
+/// guard-prompt's `after_ref_prefix`: the match at `start` follows a `REF_PREFIXES` entry (ASCII, any case, not the
+/// end of a longer word) and any run of `REF_SEPARATORS`.
+fn after_ref_prefix(c: &[char], start: usize) -> bool {
+    let mut k = start;
+    while k > 0 && REF_SEPARATORS.contains(&c[k - 1]) {
+        k -= 1;
     }
-    let (mut lo, mut hi) = (a, b);
-    while lo > 0 && hi - lo < HEX_RUN_MIN && c[lo - 1].is_ascii_hexdigit() {
-        lo -= 1;
-    }
-    while hi < c.len() && hi - lo < HEX_RUN_MIN && c[hi].is_ascii_hexdigit() {
-        hi += 1;
-    }
-    hi - lo >= HEX_RUN_MIN
+    REF_PREFIXES.iter().any(|p| {
+        let Some(a) = k.checked_sub(p.len()) else {
+            return false;
+        };
+        c[a..k]
+            .iter()
+            .zip(p.chars())
+            .all(|(x, y)| x.to_ascii_uppercase() == y)
+            && !(a > 0 && c[a - 1].is_ascii_alphabetic())
+    })
 }
 
-/// guard-prompt's IC_RE `(?<![\d-])(\d{2})(\d{2})(\d{2})(-?)(\d{2})\4(\d{4})(?![\d-])` run with finditer, then
-/// the month, day and place-of-birth check on each match, skipping a match that is part of a hex hash.
+/// guard-prompt's IC_RE `(?<![\dA-Za-z-])(\d{2})(\d{2})(\d{2})(-?)(\d{2})\4(\d{4})(?![\dA-Za-z-])` run with
+/// finditer, then the month, day, place-of-birth and reference-prefix check on each match.
 pub(crate) fn malaysian_ic(prompt: &str) -> bool {
     let c: Vec<char> = prompt.chars().collect();
     let n = c.len();
     let d = |i: usize| i < n && py_is_digit(c[i]);
-    let edge = |i: usize| py_is_digit(c[i]) || c[i] == '-';
+    let edge = |i: usize| py_is_digit(c[i]) || c[i] == '-' || c[i].is_ascii_alphabetic();
     let mut s = 0;
     while s + 12 <= n {
         let matched = (|| {
@@ -524,7 +528,7 @@ pub(crate) fn malaysian_ic(prompt: &str) -> bool {
             && day >= 1
             && day <= DAYS[month as usize - 1]
             && pb_code_ok(&c[pb..pb + 2])
-            && !in_hex_run(&c, s, end)
+            && !after_ref_prefix(&c, s)
         {
             return true;
         }

@@ -159,7 +159,8 @@ const SPACES: &[&str] = &[
 ];
 const EDGES: &[&str] = &[
     "", "", "", " ", "x", "X", "1", "_", "-", ".", "é", "\u{301}", "\u{93e}", "٣", "Ⅻ", "²", "/",
-    "\"", "(", "‿", "\u{200d}", "ß", "K",
+    "\"", "(", "‿", "\u{200d}", "ß", "K", "MYDN", "mydn ", "FPX: ", "fpx#\t", "XFPX ", "FPX/ ",
+    "ı",
 ];
 const FILLER: &[&str] = &[
     "please check why the payout is stuck",
@@ -357,7 +358,7 @@ fn fragment(rng: &mut Rng, secrets: &[String]) -> String {
         }
         4 => format!("{}{}{}", rng.pick(EDGES), ic(rng), rng.pick(EDGES)),
         5 => {
-            // An IC inside hex: runs around the 32-character hash cut-off, either case, sometimes a non-hex letter.
+            // An IC inside hex, either case, sometimes a non-hex letter.
             let (l, r) = (rng.below(26), rng.below(26));
             format!(
                 "{}{}{}{}",

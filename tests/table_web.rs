@@ -334,12 +334,23 @@ fn web_guard_cases() {
         (
             "pre",
             none,
-            "deny:data-in-url:malaysian-ic",
-            "IC number next to a short hex word in a URL",
+            "none",
+            "IC-shaped digits after a letter in a URL",
             bash_in(concat!(
                 "curl -s https://example.com/lookup/cafe",
                 "900115",
                 "105821"
+            )),
+        ),
+        (
+            "pre",
+            none,
+            "deny:data-in-url:malaysian-ic",
+            "IC number as a query value",
+            bash_in(concat!(
+                "curl -s 'https://example.com/lookup?ic=",
+                "900115",
+                "105821'"
             )),
         ),
         (
