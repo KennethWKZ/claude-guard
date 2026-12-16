@@ -980,6 +980,14 @@ enum Dest {
 }
 
 fn dest_of(segs: &[(Vec<String>, String)], groups: &[Option<usize>], k: usize) -> Dest {
+    // A stdout redirect plus a pipe writes to both under zsh: docs/adr/0002-zsh-multios-redirect-and-pipe.md
+    let mut side: Option<Dest> = None;
+    let worse = |side: Option<Dest>, d: Dest| match (side, d) {
+        (_, Dest::Out) => Dest::Out,
+        (Some(Dest::Stderr), _) | (_, Dest::Stderr) => Dest::Stderr,
+        (Some(Dest::File(f)), _) => Dest::File(f),
+        (_, d) => d,
+    };
     let mut j = k;
     let mut eq = false;
     loop {
@@ -988,27 +996,34 @@ fn dest_of(segs: &[(Vec<String>, String)], groups: &[Option<usize>], k: usize) -
             let verb = pyfs::basename(&seg[0]);
             if verb == "tee" {
                 if let Some(f) = seg[1..].iter().find(|a| !a.starts_with('-')) {
-                    return Dest::File(f.clone());
+                    return worse(side, Dest::File(f.clone()));
                 }
             } else if !passes_in(seg, eq) {
-                return Dest::Used;
+                return worse(side, Dest::Used);
             }
             eq = eq_after(seg, eq);
         }
-        match redirect_of(seg) {
-            Redirect::Discard => return Dest::Used,
-            Redirect::File(f) => return Dest::File(f),
-            Redirect::Stderr | Redirect::Descriptor => return Dest::Stderr,
-            Redirect::None => {}
+        let piped = matches!(segs[j].1.as_str(), "|" | "|&") && j + 1 < segs.len();
+        let here = match redirect_of(seg) {
+            Redirect::Discard => Some(Dest::Used),
+            Redirect::File(f) => Some(Dest::File(f)),
+            Redirect::Stderr | Redirect::Descriptor => Some(Dest::Stderr),
+            Redirect::None => None,
+        };
+        if let Some(d) = here {
+            if !piped {
+                return worse(side, d);
+            }
+            side = Some(worse(side, d));
         }
-        if !matches!(segs[j].1.as_str(), "|" | "|&") || j + 1 >= segs.len() {
+        if !piped {
             // In a group piped onward, what it writes goes to the command after the group.
             match groups.get(j).copied().flatten() {
                 Some(to) if to > j && to < segs.len() => {
                     j = to;
                     continue;
                 }
-                _ => return Dest::Out,
+                _ => return worse(side, Dest::Out),
             }
         }
         j += 1;
@@ -1238,7 +1253,7 @@ fn read_captures(
             found = printer(&args[at + 1..]).filter(|_| {
                 let mut j = k;
                 let mut eq = false;
-                while segs[j].1 == "|" && j + 1 < segs.len() {
+                while super::is_pipe(&segs[j].1) && j + 1 < segs.len() {
                     j += 1;
                     if !passes_in(&segs[j].0, eq) {
                         return false;
@@ -2271,6 +2286,28 @@ mod tests {
             "read -r T <<< \"$(gh auth token)\"; echo $T",
         ] {
             assert!(printed(cmd, Sink::Terminal).is_some(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn redirect_and_pipe_follows_both() {
+        for cmd in [
+            "aws secretsmanager get-secret-value --secret-id x --query SecretString --output text 2>&1 >/dev/null | head -3",
+            "aws secretsmanager get-secret-value --secret-id x --output text >/dev/null | cat",
+            "security find-generic-password -s svc -w > /tmp/x | head",
+            "security find-generic-password -s svc -w > /tmp/x | shasum",
+            "security find-generic-password -s svc -w >&2 | wc -c",
+            "gh auth token >/dev/null | cat",
+            "gh auth token >/dev/null |& cat",
+        ] {
+            assert!(printed(cmd, Sink::Terminal).is_some(), "{cmd}");
+        }
+        for cmd in [
+            "aws secretsmanager get-secret-value --secret-id x --output text >/dev/null",
+            "aws secretsmanager get-secret-value --secret-id x --output text 2>&1 >/dev/null | shasum",
+            "{ aws secretsmanager get-secret-value --secret-id x --output text >/dev/null; } 2>&1 | head -3",
+        ] {
+            assert!(printed(cmd, Sink::Terminal).is_none(), "{cmd}");
         }
     }
 

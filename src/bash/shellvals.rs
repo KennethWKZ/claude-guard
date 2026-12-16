@@ -234,7 +234,11 @@ impl<'a> Values<'a> {
         self.step()?;
         let tokens = super::lex_lines(inner).ok()?;
         let segs = super::segments_with_seps(tokens);
-        if segs.is_empty() || segs[..segs.len() - 1].iter().any(|(_, sep)| sep != "|") {
+        if segs.is_empty()
+            || segs[..segs.len() - 1]
+                .iter()
+                .any(|(_, sep)| !super::is_pipe(sep))
+        {
             return None;
         }
         let pipeline: Vec<Vec<String>> = segs.into_iter().map(|(s, _)| s).collect();
@@ -679,7 +683,7 @@ fn producers(segs: &[(Vec<String>, String)]) -> Vec<(String, Vec<Vec<String>>)> 
     for k in 0..segs.len() {
         let seg = &segs[k].0;
         let mut start = k;
-        while start > 0 && segs[start - 1].1 == "|" {
+        while start > 0 && super::is_pipe(&segs[start - 1].1) {
             start -= 1;
         }
         let before: Vec<Vec<String>> = segs[start..k].iter().map(|(s, _)| s.clone()).collect();

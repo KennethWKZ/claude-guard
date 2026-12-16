@@ -467,7 +467,7 @@ pub(super) fn key_file_reason(
         // $HOME/.ssh/x.pub; create it: ssh-keygen …"`) names no file. A path argument is still checked.
         let function = funcs.iter().any(|f| f == first);
         let bases = bases(args, cwd, cds);
-        let piped_to = (sep == "|")
+        let piped_to = super::is_pipe(sep)
             .then(|| segs.get(k + 1))
             .flatten()
             .and_then(|(s, _)| s.first())

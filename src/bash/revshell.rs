@@ -211,7 +211,7 @@ mod tests {
         let mut out = Vec::new();
         let mut cur: Vec<String> = Vec::new();
         for w in s.split_whitespace() {
-            if w == "|" || w == ";" {
+            if crate::bash::is_pipe(w) || w == ";" {
                 out.push((std::mem::take(&mut cur), w.to_string()));
             } else {
                 cur.push(w.to_string());

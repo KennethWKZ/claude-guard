@@ -53,7 +53,7 @@ if __name__ == "__main__" and not sys.flags.dont_write_bytecode:
 
 import fnmatch, glob, json, os, re, shlex, sys
 
-SEPARATORS = {";", "&&", "||", "|", "&", "(", ")", "!"}
+SEPARATORS = {";", "&&", "||", "|", "|&", "&", "(", ")", "!"}
 PREFIXES = {"command", "builtin", "exec", "nohup", "time", "env", "xargs", "nice"}
 # Shell keywords in front of a command (for ...; do CMD, if ...; then CMD, { CMD; }). Skipped so CMD is
 # judged as itself: otherwise `do sudo ...` slips past the verb rules and `do jq '.env.X' f` looks like a read.

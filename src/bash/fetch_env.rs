@@ -75,7 +75,7 @@ pub(super) fn env_dump(
             // The stage's own words: up to the first operator word.
             let end = w
                 .iter()
-                .position(|x| matches!(x.as_str(), "|" | "||" | "&&" | ";" | ")" | "&"))
+                .position(|x| matches!(x.as_str(), "|" | "|&" | "||" | "&&" | ";" | ")" | "&"))
                 .unwrap_or(w.len());
             w.first()
                 .is_some_and(|v| super::secrets::redacts(pyfs::basename(v), &w[1..end.max(1)]))

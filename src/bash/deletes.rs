@@ -1062,7 +1062,7 @@ pub(super) fn xargs_commands(
         // The command that feeds the pipe, past filters that only pass some of its lines on (`ls | grep -v x`).
         let mut at = i;
         let producer = loop {
-            if at == 0 || simples[at - 1].1 != "|" || from_file {
+            if at == 0 || !super::is_pipe(&simples[at - 1].1) || from_file {
                 break None;
             }
             let p = strip_wrappers(&simples[at - 1].0);

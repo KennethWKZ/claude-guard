@@ -2670,6 +2670,7 @@ git-recovery-destroy.stash-clear-invalid
 git-recovery-destroy.stash-clear-terminator
 git-recovery-destroy.stash-clear-var
 git-recovery-destroy.static-prune-config
+git-recovery-destroy.stderr-pipeline-later-config-prune-now
 git-recovery-destroy.submodule-foreach-env-git-dir-may-select-superproject
 git-recovery-destroy.submodule-foreach-git-dir-selects-superproject
 git-recovery-destroy.sudo-reflog-expire

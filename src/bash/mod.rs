@@ -143,7 +143,12 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-const SEPARATORS: &[&str] = &[";", "&&", "||", "|", "&", "(", ")", "!"];
+const SEPARATORS: &[&str] = &[";", "&&", "||", "|", "|&", "&", "(", ")", "!"];
+
+/// `|` or `|&` (zsh and bash: stdout and stderr into the pipe).
+pub(super) fn is_pipe(sep: &str) -> bool {
+    matches!(sep, "|" | "|&")
+}
 const PREFIXES: &[&str] = &[
     "command", "builtin", "exec", "nohup", "time", "env", "xargs", "nice",
 ];
@@ -829,7 +834,7 @@ fn pipe_walk(text: &str, from_first: bool) -> Pipe {
         if k > 0 || from_first {
             chain.push(seg.clone());
         }
-        if sep != "|" {
+        if !is_pipe(sep) {
             return Pipe::Data(chain);
         }
     }
@@ -1549,7 +1554,7 @@ fn printed_lines(seg: &[String]) -> Option<Vec<String>> {
 fn piped_scripts(segs: &[(Vec<String>, String)]) -> Vec<String> {
     let mut out = Vec::new();
     for (i, (seg, sep)) in segs.iter().enumerate() {
-        if sep != "|" {
+        if !is_pipe(sep) {
             continue;
         }
         let Some(lines) = printed_lines(seg) else {
@@ -1574,7 +1579,7 @@ fn piped_scripts(segs: &[(Vec<String>, String)]) -> Vec<String> {
                 }
                 break;
             }
-            if next_sep != "|" {
+            if !is_pipe(next_sep) {
                 break;
             }
             chain.push(next.clone());
@@ -3464,7 +3469,7 @@ fn files_run(
     let mut runner: Vec<Option<usize>> = vec![None; segs.len()];
     let mut next: Option<usize> = None;
     for (j, (seg, sep)) in segs.iter().enumerate().rev() {
-        if sep != "|" {
+        if !is_pipe(sep) {
             next = None;
         }
         runner[j] = next;
@@ -3473,7 +3478,7 @@ fn files_run(
         }
     }
     for (i, (seg, sep)) in segs.iter().enumerate() {
-        if sep != "|" || pyfs::basename(&seg[0]) != "cat" {
+        if !is_pipe(sep) || pyfs::basename(&seg[0]) != "cat" {
             continue;
         }
         let Some(j) = runner[i] else { continue };
@@ -3709,7 +3714,7 @@ fn loop_variants(command: &str, tokens: &[String]) -> Vec<String> {
             k += 1;
             continue;
         }
-        if at_cmd && t == "while" && k > 0 && tokens[k - 1] == "|" {
+        if at_cmd && t == "while" && k > 0 && is_pipe(&tokens[k - 1]) {
             // `PRODUCER | while [VAR=..] read [-opts] NAME...; do`
             let mut j = k + 1;
             while tokens.get(j).is_some_and(|w| is_assignment(w)) {
@@ -4738,7 +4743,7 @@ fn check_mode(
         if past_deadline() {
             return Ok(Some(deadline_reason()));
         }
-        let tee = (sep == "|")
+        let tee = is_pipe(sep)
             .then(|| segs_seps.get(k + 1).map(|(s, _)| s.as_slice()))
             .flatten();
         // On a server the folders are its own: nothing to run `git status` in here, so it can't be checked.

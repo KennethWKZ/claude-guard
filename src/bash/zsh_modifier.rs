@@ -717,7 +717,7 @@ fn pipe_from(
             return Pipe::Shell(shell, chain);
         }
         chain.push(seg.clone());
-        if sep != "|" {
+        if !super::is_pipe(sep) {
             return Pipe::Data;
         }
     }
@@ -752,7 +752,7 @@ fn heredoc_reader(h: &Heredoc, ctx: Shell) -> Option<(Shell, Vec<Vec<String>>)> 
     }
     let tokens = lex_lines(&format!("true {}", h.after)).ok()?;
     let segs = segments_with_seps(tokens);
-    if segs.first().is_none_or(|(_, sep)| sep != "|") {
+    if segs.first().is_none_or(|(_, sep)| !super::is_pipe(sep)) {
         return None;
     }
     match pipe_from(&segs, 1, Vec::new(), ctx) {
@@ -880,7 +880,7 @@ fn runs(s: &Scan, cwd: &Cwd, ctx: Shell) -> Vec<Run> {
     for j in (0..segs.len()).rev() {
         first[j] = if readers[j].is_some() {
             Some(j)
-        } else if segs[j].1 == "|" {
+        } else if super::is_pipe(&segs[j].1) {
             first[j + 1]
         } else {
             None
@@ -893,7 +893,7 @@ fn runs(s: &Scan, cwd: &Cwd, ctx: Shell) -> Vec<Run> {
     };
     // `echo '...' | zsh`, `printf ... | sed ... | bash`.
     for (i, (seg, sep)) in segs.iter().enumerate() {
-        if sep != "|" {
+        if !super::is_pipe(sep) {
             continue;
         }
         let Some(lines) = printed_lines(seg) else {
@@ -923,7 +923,7 @@ fn runs(s: &Scan, cwd: &Cwd, ctx: Shell) -> Vec<Run> {
         }
     }
     for (i, (seg, sep)) in segs.iter().enumerate() {
-        if sep != "|" || pyfs::basename(&seg[0]) != "cat" {
+        if !super::is_pipe(sep) || pyfs::basename(&seg[0]) != "cat" {
             continue;
         }
         if let Some((shell, chain)) = shell_from(i + 1) {
