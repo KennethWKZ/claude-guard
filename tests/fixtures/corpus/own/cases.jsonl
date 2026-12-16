@@ -158,6 +158,18 @@
 {"id":"text-that-mentions-env-is.1","section":"text that mentions .env is not a read","command":"python3 - <<'PY' ... \"<code>.env</code> and <code>.env.local</code>\" PY","verdict":"allow"}
 {"id":"text-that-mentions-env-is.2","section":"text that mentions .env is not a read","command":"git commit -m \"docs: never commit .env.production\"","verdict":"allow"}
 {"id":"text-that-mentions-env-is.3","section":"text that mentions .env is not a read","command":"git commit -m \"msg\" .env","verdict":"block"}
+{"id":"text-that-mentions-env-is.4","section":"text that mentions .env is not a read","command":"git commit -m 'update web.env'","verdict":"allow"}
+{"id":"text-that-mentions-env-is.5","section":"text that mentions .env is not a read","command":"git commit -am 'update web.env'","verdict":"allow"}
+{"id":"text-that-mentions-env-is.6","section":"text that mentions .env is not a read","command":"git commit --message='update web.env'","verdict":"allow"}
+{"id":"text-that-mentions-env-is.7","section":"text that mentions .env is not a read","command":"git tag -a v1 -m 'rotate web.env'","verdict":"allow"}
+{"id":"text-that-mentions-env-is.8","section":"text that mentions .env is not a read","command":"git commit -F web.env","verdict":"block"}
+{"id":"text-that-mentions-env-is.9","section":"text that mentions .env is not a read","command":"jq -n --arg c 'echo x >> f.env' '{}'","verdict":"allow"}
+{"id":"text-that-mentions-env-is.10","section":"text that mentions .env is not a read","command":"jq -n --argjson n 1 --arg c 'unlink web.env' '{}'","verdict":"allow"}
+{"id":"text-that-mentions-env-is.11","section":"text that mentions .env is not a read","command":"jq -n --rawfile c .env '{}'","verdict":"block"}
+{"id":"text-that-mentions-env-is.12","section":"text that mentions .env is not a read","command":"echo x >> f.env","verdict":"allow"}
+{"id":"text-that-mentions-env-is.13","section":"text that mentions .env is not a read","command":"git add .env","verdict":"block"}
+{"id":"text-that-mentions-env-is.14","section":"text that mentions .env is not a read","command":"git -C \"$d\" add .env.testing","verdict":"block"}
+{"id":"text-that-mentions-env-is.15","section":"text that mentions .env is not a read","command":"git add -A","verdict":"allow"}
 {"id":"rg-hidden-no-ignore-are.1","section":"rg --hidden / --no-ignore are fine once every .env file is excluded","command":"rg --hidden -g '!.env*' pat .","verdict":"allow"}
 {"id":"rg-hidden-no-ignore-are.2","section":"rg --hidden / --no-ignore are fine once every .env file is excluded","command":"rg -n \"pnpm import|pnpm -s\" --hidden -g '!.env*' -g '!node_modules' -g '!decks' .","verdict":"allow"}
 {"id":"rg-hidden-no-ignore-are.3","section":"rg --hidden / --no-ignore are fine once every .env file is excluded","command":"rg -l --hidden --no-ignore -g '!.env*' pat","verdict":"allow"}

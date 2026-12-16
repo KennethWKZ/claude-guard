@@ -1591,6 +1591,55 @@ fn piped_scripts(segs: &[(Vec<String>, String)]) -> Vec<String> {
 
 /// Arguments of a simple command that aren't files it reads: write redirect targets, a jq/yq filter, search
 /// patterns (`rg 'process\.env' src`; Rust only), and what follows a case arm's end (Rust only).
+/// The index and name of git's subcommand: the first word after its global options (`git -C dir commit`).
+fn git_subcommand(args: &[String]) -> Option<(usize, &str)> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(
+            a,
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+        ) {
+            i += 2;
+        } else if a.starts_with('-') {
+            i += 1;
+        } else {
+            return Some((i, a));
+        }
+    }
+    None
+}
+
+/// Words that are text, never a file: a jq or yq `--arg`/`--argjson` name and value, and a `git commit` or
+/// `git tag` message (`-m MSG`, `-am MSG`, `-mMSG`, `--message MSG`, `--message=MSG`).
+fn text_arg_indices(verb: &str, args: &[String]) -> Vec<usize> {
+    let mut out = Vec::new();
+    if contains(JQ_VERBS, verb) {
+        for (i, a) in args.iter().enumerate() {
+            if a == "--arg" || a == "--argjson" {
+                out.extend([i + 1, i + 2]);
+            }
+        }
+    } else if verb == "git" {
+        if let Some((s, "commit" | "tag")) = git_subcommand(args) {
+            for (i, a) in args.iter().enumerate().skip(s + 1) {
+                if a == "--message" {
+                    out.push(i + 1);
+                } else if a.starts_with("--message=") {
+                    out.push(i);
+                } else if let Some(cluster) = a.strip_prefix('-').filter(|c| !c.starts_with('-')) {
+                    match cluster.find('m') {
+                        Some(p) if p + 1 == cluster.len() => out.push(i + 1),
+                        Some(_) => out.push(i),
+                        None => {}
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn not_read_indices(verb: &str, args: &[String]) -> HashSet<usize> {
     let mut written: HashSet<usize> = args
         .iter()
@@ -1602,6 +1651,7 @@ fn not_read_indices(verb: &str, args: &[String]) -> HashSet<usize> {
         written.insert(f);
     }
     written.extend(search_pattern_indices(verb, args));
+    written.extend(text_arg_indices(verb, args));
     // `ssm SERVER -- COMMAND`: the command runs on the server and is checked there.
     if verb == "ssm" {
         if let Some(dash) = args.iter().position(|a| a == "--") {
@@ -4545,6 +4595,29 @@ fn check_mode(
                             ))
                     });
                 }
+            }
+            // `git add` of a test file (`.env.test`, `.env.testing`, `.env.ci`) whose contents hold nothing
+            // secret-looking stages it without printing it; a real secrets file stays blocked (Rust only).
+            if verb == "git" && git_subcommand(args).is_some_and(|(_, s)| s == "add") {
+                let base = args
+                    .windows(2)
+                    .find(|w| w[0] == "-C")
+                    .map(|w| w[1].as_str())
+                    .filter(|d| !d.contains('$'));
+                let in_c = args.iter().any(|a| a == "-C");
+                secret.retain(|f| {
+                    let path = match base {
+                        _ if f.starts_with('/') => f.clone(),
+                        Some(d) => format!("{}/{f}", d.trim_end_matches('/')),
+                        None if in_c => return true,
+                        None => f.clone(),
+                    };
+                    !(infra::test_env_name(f)
+                        && matches!(
+                            read_script_cd(&path, cwd, true, &cds),
+                            scripts::Script::Text(ref t, _) if infra::env_file_safe(t)
+                        ))
+                });
             }
             // Creating a .env from a template (`cp .env.example .env`) writes it without reading it.
             if (verb == "cp" || verb == "install")

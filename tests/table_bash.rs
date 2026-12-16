@@ -4730,6 +4730,79 @@ fn dotenv_loaders_of_safe_test_files() {
     );
 }
 
+/// `git add` of a test file with nothing secret-looking stages it without reading it, also through a literal
+/// `-C DIR`; a real secrets file, a test file holding a secret, a missing one or a `-C` the guard can't resolve stay
+/// blocked. jq `--arg` values and git commit/tag messages are text, not files.
+#[test]
+fn git_add_test_files_and_text_args() {
+    let dir = format!("{}/claude-guard-gitadd-{}", tmpdir(), std::process::id());
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(format!("{dir}/sub")).unwrap();
+    // Fixture values are built from parts: no secret-shaped literal sits in the test source.
+    let app_key = ["base64:", "q8Zr2vT0pLm9XwYc7Hn3Kd5Fs1Gb6Je4"].concat();
+    let files = [
+        (
+            ".env.testing",
+            "DB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_PORT=3307\nDB_DATABASE=app_test\n"
+                .to_string(),
+        ),
+        (
+            ".env.test",
+            "DATABASE_URL=mysql://root@127.0.0.1:3307/app_test\n".to_string(),
+        ),
+        ("sub/.env.testing", format!("APP_KEY={app_key}\n")),
+        (".env", "X=1\n".to_string()),
+    ];
+    for (name, body) in &files {
+        std::fs::write(format!("{dir}/{name}"), body).unwrap();
+    }
+    let c_dir = format!("git -C {dir} add .env.testing");
+    const ENV: &str = "reading a secrets file";
+    let cases: Vec<(&str, &str, &str)> = vec![
+        // (command, cwd: "d" the fixture folder or "/" , verdict: "" allow or a deny reason part)
+        ("git add .env.testing", "d", ""),
+        ("git add .env.test .env.testing", "d", ""),
+        (c_dir.as_str(), "/", ""),
+        ("git add -A", "d", ""),
+        ("git add .env", "d", ENV),
+        ("git add sub/.env.testing", "d", ENV),
+        ("git add missing/.env.testing", "d", ENV),
+        ("git -C \"$d\" add .env.testing", "d", ENV),
+        ("git diff .env.testing", "d", ENV),
+        ("jq -n --arg c 'echo x >> f.env' '{}'", "d", ""),
+        ("jq -n --argjson n 1 --arg c 'cat web.env' '{}'", "d", ""),
+        ("jq -n --rawfile c .env '{}'", "d", ENV),
+        ("git commit -m 'update web.env'", "d", ""),
+        ("git commit -am 'update web.env'", "d", ""),
+        ("git commit --message='update web.env'", "d", ""),
+        ("git -C . tag -a v1 -m 'web.env'", "d", ""),
+        ("git commit -F web.env", "d", ENV),
+        ("cat 'my dir/web.env'", "d", ENV),
+    ];
+    let mut fails = Vec::new();
+    for (cmd, at, want) in &cases {
+        let cwd = if *at == "d" { dir.as_str() } else { *at };
+        let input =
+            serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": cwd})
+                .to_string();
+        let o = run(&["bash"], &input);
+        let ok = match *want {
+            "" => o.stdout.trim().is_empty(),
+            w => o.stdout.contains("\"deny\"") && o.stdout.contains(w),
+        };
+        if !ok {
+            fails.push(format!("cmd={cmd:?} want={want:?} got={}", o.stdout.trim()));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        fails.is_empty(),
+        "{} failed:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+}
+
 /// git discards and cleans ask only when `git status` (or `git clean --dry-run`) in the hook's cwd shows something to
 /// lose, and that check never runs code the repository configures (a clean filter, core.fsmonitor).
 #[test]

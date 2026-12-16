@@ -101,6 +101,43 @@ def jq_filter_index(verb, args):
     return None
 
 
+def git_subcommand(args):
+    """(index, name) of git's subcommand: the first word after its global options (`git -C dir commit`)."""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"):
+            i += 2
+        elif a.startswith("-"):
+            i += 1
+        else:
+            return i, a
+    return None, None
+
+
+def text_arg_indices(verb, args):
+    """Words that are text, never a file: a jq/yq --arg/--argjson name and value, a git commit or tag message."""
+    out = set()
+    if verb in JQ_VERBS:
+        for i, a in enumerate(args):
+            if a in ("--arg", "--argjson"):
+                out.update((i + 1, i + 2))
+    elif verb == "git":
+        s, sub = git_subcommand(args)
+        if sub in ("commit", "tag"):
+            for i in range(s + 1, len(args)):
+                a = args[i]
+                if a == "--message":
+                    out.add(i + 1)
+                elif a.startswith("--message="):
+                    out.add(i)
+                elif a.startswith("-") and not a.startswith("--"):
+                    p = a[1:].find("m")
+                    if p >= 0:
+                        out.add(i + 1 if p + 1 == len(a) - 1 else i)
+    return out
+
+
 # A heredoc start: <<EOF, <<-EOF, <<'EOF', <<"EOF" (not the <<< here-string).
 HEREDOC = re.compile(r"(?<!<)<<(-?)[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "eval", "source", "."}
@@ -282,6 +319,7 @@ def check(command, cwd=None):
             written = {i + 1 for i, a in enumerate(args) if a in WRITE_REDIRECTS}
             # A jq/yq filter such as '.env.FOO' is a path into the JSON, not a file name.
             written.add(jq_filter_index(verb, args))
+            written |= text_arg_indices(verb, args)
             secret = [a for i, a in enumerate(args) if i not in written and not a.split("=", 1)[-1].startswith("!")
                       and (is_secret_env(a) or glob_hits_secret(a, cwd))]
             # Creating a .env from a template (`cp .env.example .env`) writes it without reading it.
