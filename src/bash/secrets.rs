@@ -979,11 +979,75 @@ enum Dest {
     Out,
 }
 
-fn dest_of(segs: &[(Vec<String>, String)], groups: &[Option<usize>], k: usize) -> Dest {
+/// zsh's MULTIOS is still on when `tokens` start: off only after a leading run of option commands (`unsetopt
+/// multios`, `setopt no_multios`, `set +o multios`) that surely ran: joined by `;` or a newline, or `&&` after it.
+fn multios_on(tokens: &[String]) -> bool {
+    let norm = |w: &str| w.to_ascii_lowercase().replace('_', "");
+    let mut on = true;
+    // After an `&&`, a later option command may not have run: it can turn MULTIOS back on, never off.
+    let mut sure = true;
+    let mut words: Vec<&str> = Vec::new();
+    for t in tokens
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(";"))
+    {
+        if matches!(t, "|" | "|&" | "||" | "&" | "(" | ")" | "!") {
+            return on;
+        }
+        if !matches!(t, ";" | "\n" | "&&") {
+            words.push(t);
+            continue;
+        }
+        let Some((&verb, args)) = words.split_first() else {
+            continue;
+        };
+        let mut turn = |want_on: bool| {
+            if want_on {
+                on = true;
+            } else if sure {
+                on = false;
+            }
+        };
+        match verb {
+            "setopt" | "unsetopt" => {
+                for a in args.iter().filter(|a| !a.starts_with(['-', '+'])) {
+                    match norm(a).as_str() {
+                        "multios" => turn(verb == "setopt"),
+                        "nomultios" => turn(verb == "unsetopt"),
+                        _ => {}
+                    }
+                }
+            }
+            "set" => {
+                for w in args.windows(2) {
+                    match (w[0], norm(w[1]).as_str()) {
+                        ("-o", "multios") | ("+o", "nomultios") => turn(true),
+                        ("+o", "multios") | ("-o", "nomultios") => turn(false),
+                        _ => {}
+                    }
+                }
+            }
+            _ => return on,
+        }
+        if t == "&&" {
+            sure = false;
+        }
+        words.clear();
+    }
+    on
+}
+
+fn dest_of(
+    segs: &[(Vec<String>, String)],
+    groups: &[Option<usize>],
+    k: usize,
+    multios: bool,
+) -> Dest {
     // A stdout redirect plus a pipe writes to both under zsh: docs/adr/0002-zsh-multios-redirect-and-pipe.md
     let mut side: Option<Dest> = None;
+    // Stderr and a file block in every sink, this level's output only at the terminal.
     let worse = |side: Option<Dest>, d: Dest| match (side, d) {
-        (_, Dest::Out) => Dest::Out,
         (Some(Dest::Stderr), _) | (_, Dest::Stderr) => Dest::Stderr,
         (Some(Dest::File(f)), _) => Dest::File(f),
         (_, d) => d,
@@ -1011,7 +1075,7 @@ fn dest_of(segs: &[(Vec<String>, String)], groups: &[Option<usize>], k: usize) -
             Redirect::None => None,
         };
         if let Some(d) = here {
-            if !piped {
+            if !piped || !multios {
                 return worse(side, d);
             }
             side = Some(worse(side, d));
@@ -1053,7 +1117,7 @@ pub(super) fn printer_reason(level: &Level, sink: Sink) -> Option<String> {
         } else {
             continue;
         };
-        let to = match dest_of(&level.segs, &level.groups, k) {
+        let to = match dest_of(&level.segs, &level.groups, k, multios_on(&level.tokens)) {
             _ if file => Some("into a file".to_string()),
             Dest::File(f) => Some(format!("into a file ({f})")),
             Dest::Stderr => Some("into Claude's context".to_string()),
@@ -1191,7 +1255,7 @@ fn captured_print(level: &Level, sink: Sink) -> Option<String> {
         let Some((name, prefix, label)) = hit else {
             continue;
         };
-        let to = match dest_of(&level.segs, &level.groups, k) {
+        let to = match dest_of(&level.segs, &level.groups, k, multios_on(&level.tokens)) {
             _ if verbose => "into Claude's context (verbose output)".to_string(),
             Dest::File(f) => format!("into a file ({f})"),
             Dest::Out if sink == Sink::Terminal => "into Claude's context".to_string(),
@@ -1401,7 +1465,7 @@ pub(super) fn used_wrapped(level: &Level, sink: Sink) -> Vec<(String, Sink)> {
             (None, Some((_, e))) => e,
             (None, None) => continue,
         };
-        let used = match dest_of(&level.segs, &level.groups, k) {
+        let used = match dest_of(&level.segs, &level.groups, k, multios_on(&level.tokens)) {
             Dest::Used => true,
             Dest::Out => sink == Sink::Capture,
             Dest::File(_) | Dest::Stderr => false,
@@ -2076,7 +2140,7 @@ pub(super) fn upload_reason(
         for (k, seg) in eff.iter().enumerate() {
             let mut t = up.taints(seg)?;
             if up.source_of(seg)?.is_some() {
-                if let Dest::File(f) = dest_of(segs, &[], k) {
+                if let Dest::File(f) = dest_of(segs, &[], k, false) {
                     t.push(clean(&f).to_string());
                 }
             }
@@ -2309,6 +2373,58 @@ mod tests {
         ] {
             assert!(printed(cmd, Sink::Terminal).is_none(), "{cmd}");
         }
+    }
+
+    #[test]
+    fn multios_off_only_when_surely_run() {
+        let on = |c: &str| multios_on(&crate::shlex::split_python(c).unwrap());
+        for c in [
+            "unsetopt multios; cmd",
+            "unsetopt MULTIOS; cmd",
+            "setopt no_multios; cmd",
+            "setopt NO_MULTI_OS; cmd",
+            "set +o multios; cmd",
+            "set -o nomultios; cmd",
+            "unsetopt multios && cmd",
+            "setopt extendedglob; unsetopt multios; cmd",
+        ] {
+            assert!(!on(c), "{c}");
+        }
+        for c in [
+            "cmd",
+            "unsetopt multios; setopt multios; cmd",
+            "setopt extendedglob && unsetopt multios; cmd",
+            "false || unsetopt multios; cmd",
+            "{ unsetopt multios; }; cmd",
+            "( unsetopt multios ); cmd",
+            "cmd; unsetopt multios",
+            "unsetopt multios | cat; cmd",
+            "unsetopt multios & cmd",
+        ] {
+            assert!(on(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn multios_off_keeps_the_redirect() {
+        for cmd in [
+            "unsetopt multios; aws secretsmanager get-secret-value --secret-id x --output text >/dev/null | cat",
+            "setopt no_multios; gh auth token 2>&1 >/dev/null | head -3",
+        ] {
+            assert!(printed(cmd, Sink::Terminal).is_none(), "{cmd}");
+        }
+        for cmd in [
+            "unsetopt multios; gh auth token | cat",
+            "unsetopt multios; gh auth token > /tmp/t | cat",
+        ] {
+            assert!(printed(cmd, Sink::Terminal).is_some(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_file_write_blocks_in_a_capture() {
+        let cmd = "aws secretsmanager get-secret-value --secret-id x --output text > /tmp/s | cat";
+        assert!(printed(cmd, Sink::Capture).is_some(), "{cmd}");
     }
 
     #[test]

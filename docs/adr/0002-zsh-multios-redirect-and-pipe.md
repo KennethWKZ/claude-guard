@@ -26,7 +26,13 @@ A group's own pipe is not MULTIOS: in `{ cmd >/dev/null; } 2>&1 | head` the comm
 
 - Under bash, `cmd 2>&1 >/dev/null | head` sends only stderr into the pipe; the guard now blocks it anyway, because
   the hook can't tell which shell runs the command and Claude's is zsh.
-- `unsetopt multios` earlier in the same command is not honoured; such a command is judged as zsh's default.
+- A command that opens with `unsetopt multios`, `setopt no_multios` (any case, underscores ignored), `set +o multios`
+  or `set -o nomultios` keeps bash's meaning: the redirect wins and the pipe gets nothing. Only a leading run of
+  option commands joined by `;` or a newline counts, since each surely ran; after an `&&` a later one may not have
+  run, so it can turn MULTIOS back on but not off. Option commands after `||`, `|`, `&`, or inside a group or
+  subshell leave MULTIOS on. `emulate sh` and similar are not read.
+- Destinations rank stderr, then a file, then this command's output, then "used": a file write blocks wherever the
+  command runs, including inside `$(…)`, where its output alone would not.
 - `|&` is now a command separator for every bash rule, the same as `|` (it was read as a word, so
   `cmd >/dev/null |& cat` stayed one command and its pipe was never followed). The Python reference
   (`tests/reference/guard-bash.py`) splits on it too.
