@@ -48,6 +48,10 @@
 //!  21. A reverse shell: a shell wired to a network connection (`/dev/tcp`, `nc -e`, `socat EXEC:`, an
 //!      interactive shell piped to a network client, interpreter code handing a socket to a shell): Rust only
 //!      (`revshell`).
+//!  22. `>/dev/null` on a command that is also piped onward (`cmd 2>&1 >/dev/null | head`), any command: zsh's
+//!      MULTIOS writes stdout to /dev/null and into the pipe, so it isn't dropped. Text zsh runs only (the command
+//!      and its `$(...)` bodies); a leading `unsetopt multios` turns it off. Rust only; checked last, after rule 7
+//!      (`secrets::multios_discard_reason`).
 //!
 //! Asks for approval instead (Claude Code shows a dialog), when no rule above blocks; Rust only:
 //!   - git commands that would lose work: discards and cleans only when `git status` shows something to lose,
@@ -5299,6 +5303,23 @@ pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
             Err(()) => {
                 let e = format!("{} in the zsh modifier check", quiet_panic::panic_error());
                 log_crash(crash_log, "zsh-modifier", &e);
+                return Verdict::Deny {
+                    reason: format!("guard-bash: {}", crash_reason(crash_log, &e)),
+                    crash: true,
+                };
+            }
+        }
+        match quiet_panic::guarded(|| secrets::multios_discard_reason(c)) {
+            Ok(Some(reason)) => {
+                return Verdict::Deny {
+                    reason: format!("guard-bash: {reason}"),
+                    crash: false,
+                };
+            }
+            Ok(None) => {}
+            Err(()) => {
+                let e = format!("{} in the zsh MULTIOS check", quiet_panic::panic_error());
+                log_crash(crash_log, "zsh-multios", &e);
                 return Verdict::Deny {
                     reason: format!("guard-bash: {}", crash_reason(crash_log, &e)),
                     crash: true,

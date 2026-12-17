@@ -118,6 +118,11 @@ impl Level {
         if !TRIGGERS.iter().any(|t| whole.contains(t)) {
             return None;
         }
+        Level::lex(command, whole, lines)
+    }
+
+    /// The level whatever words it holds; None when the text doesn't lex.
+    fn lex(command: &str, whole: &str, lines: bool) -> Option<Level> {
         let chars: Vec<char> = command.chars().collect();
         let spans = super::substitution_spans(&chars);
         let mut text = String::with_capacity(command.len());
@@ -1092,6 +1097,47 @@ fn dest_of(
         }
         j += 1;
     }
+}
+
+/// How deep `$(…)` bodies are followed by `multios_discard_reason`.
+const MULTIOS_MAX_DEPTH: usize = 50;
+
+/// Rust only, for any command: a `>/dev/null` on a command that is also piped onward keeps stdout in the pipe
+/// while MULTIOS is on (docs/adr/0003-zsh-multios-discard-before-a-pipe.md). Reads the text zsh runs: the command
+/// and its `$(…)` bodies; what bash, sh or a wrapper runs from a string isn't zsh and has no MULTIOS.
+pub(super) fn multios_discard_reason(command: &str) -> Option<String> {
+    multios_discard_at(command, true, 0)
+}
+
+fn multios_discard_at(command: &str, inherited: bool, depth: usize) -> Option<String> {
+    if depth > MULTIOS_MAX_DEPTH || !command.contains("/dev/null") || !command.contains('|') {
+        return None;
+    }
+    let level = Level::lex(command, command, true)?;
+    let on = inherited && multios_on(&level.tokens);
+    if on {
+        for (k, (seg, sep)) in level.segs.iter().enumerate() {
+            let piped = matches!(sep.as_str(), "|" | "|&") && k + 1 < level.segs.len();
+            if piped && matches!(redirect_of(seg), Redirect::Discard) {
+                let verb = seg.first().map_or("", String::as_str);
+                let shown = if verb.starts_with(MARK) {
+                    "$(…)"
+                } else {
+                    verb
+                };
+                return Some(format!(
+                    "zsh writes stdout to every place it is sent (MULTIOS is on in Claude's shell), so `>/dev/null` \
+                     on `{shown}` doesn't drop its stdout while it is also piped (`{sep}`): stdout still goes into \
+                     the pipe. To pipe only stderr, write `{{ cmd >/dev/null; }} 2>&1 | …`; to drop all output, \
+                     leave out the pipe; or start the command with `unsetopt multios;` for bash's meaning."
+                ));
+            }
+        }
+    }
+    level
+        .bodies
+        .iter()
+        .find_map(|b| multios_discard_at(b, on, depth + 1))
 }
 
 /// The block reason for a secret manager read or an auth-token printer at this level whose value goes straight

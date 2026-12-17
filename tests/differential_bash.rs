@@ -1718,6 +1718,15 @@ fn known_difference(
     {
         return Some("zsh-modifier-rule");
     }
+    // The zsh MULTIOS rule is Rust only (docs/adr/0003-zsh-multios-discard-before-a-pipe.md) and runs after the
+    // zsh modifier rule, so the reference allowed it.
+    if reference.stdout.is_empty()
+        && reference.code == 0
+        && rust.code == 0
+        && rule(&rust.stdout).starts_with("zsh writes stdout")
+    {
+        return Some("zsh-multios-rule");
+    }
     // Strings run as commands (`bash -c`, eval, here-strings, `source <(echo ...)`, `echo ... | bash`) are checked
     // with every rule in Rust (pip included); Python read each as one word. Rust checks them only after the rest
     // of the command passed, so the difference is always Python letting through (allow, or block-pip's exit 2)

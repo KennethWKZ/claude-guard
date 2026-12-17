@@ -201,6 +201,12 @@ A hook prints nothing to stderr on a panic, since its message could quote the co
    find-generic-password -w` (and `find-internet-password`), `aws configure get aws_secret_access_key` /
    `aws_session_token`, `aws configure export-credentials`, `az account get-access-token`, `kubectl config view
    --raw`. `gh auth status`, `gcloud auth list`, `aws configure list` and `aws sts get-caller-identity` stay allowed.
+9. `>/dev/null` on a command that is also piped onward, whatever the command (Rust only): zsh's MULTIOS writes stdout
+   to `/dev/null` and into the pipe, so `./helper.sh 2>&1 >/dev/null | head` shows stdout too. The reason gives the
+   forms that do what was meant: `{ cmd >/dev/null; } 2>&1 | …` to pipe only stderr, no pipe to drop everything, or a
+   leading `unsetopt multios;`. `2>/dev/null |`, a group's own pipe and strings bash or sh run (`bash -c '…'`) are
+   allowed; it reads the command and its `$(…)` bodies. Runs last, after rule 7. Decision:
+   [docs/adr/0003](docs/adr/0003-zsh-multios-discard-before-a-pipe.md).
 
 A newline outside quotes and heredoc bodies ends a command, as `;` does (`cd x⏎sudo ls` is caught; the Python guard
 read a newline as a space), and backslash-newline continues the line. The rules hold inside loops, `if` blocks and

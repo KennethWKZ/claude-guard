@@ -519,6 +519,80 @@ fn zsh_modifier_rule() {
     assert_eq!((o.code, o.stdout.as_str()), (2, ""), "{}", o.stdout);
 }
 
+/// Rule 22: `>/dev/null` on a command piped onward, any command (docs/adr/0003-zsh-multios-discard-before-a-pipe.md).
+#[test]
+fn zsh_multios_discard_rule() {
+    let deny = [
+        "./helper.sh 2>&1 >/dev/null | head -1",
+        "./helper.sh 2>&1 1>/dev/null | head -1",
+        "./helper.sh &>/dev/null | wc -l",
+        "./helper.sh >>/dev/null | cat",
+        "./helper.sh >/dev/null |& cat",
+        "X=$(./helper.sh 2>&1 >/dev/null | head -1)",
+        "echo \"$(echo \"$(./helper.sh >/dev/null | cat)\")\"",
+        "unsetopt multios && setopt multios; ./helper.sh >/dev/null | cat",
+        "false || unsetopt multios; ./helper.sh >/dev/null | cat",
+        "{ unsetopt multios; }; ./helper.sh >/dev/null | cat",
+        "ls⏎./helper.sh >/dev/null | head",
+    ];
+    let allow = [
+        "./helper.sh 2>/dev/null | head -1",
+        "./helper.sh 2> /dev/null | head -1",
+        "{ ./helper.sh >/dev/null; } 2>&1 | head -1",
+        "unsetopt multios; ./helper.sh 2>&1 >/dev/null | head -1",
+        "setopt no_multios; X=$(./helper.sh >/dev/null | cat)",
+        "set -o nomultios; ./helper.sh >/dev/null | cat",
+        "bash -c './helper.sh 2>&1 >/dev/null | head -1'",
+        "sh -c './helper.sh >/dev/null | cat'",
+        "./helper.sh >/dev/null",
+        "./helper.sh > out.log | cat",
+        "./helper.sh >/dev/null; ls | cat",
+        "./helper.sh | grep x >/dev/null",
+        "echo '>/dev/null | cat'",
+    ];
+    let mut fails = Vec::new();
+    for c in &deny {
+        let o = run(&["bash"], &bash_input(&c.replace('⏎', "\n")));
+        if !(o.code == 0
+            && o.stdout.contains("\"permissionDecision\": \"deny\"")
+            && o.stdout.contains("guard-bash: zsh writes stdout")
+            && o.stdout.contains("unsetopt multios;"))
+        {
+            fails.push(format!(
+                "want=deny :: {c:?} -> {} {}",
+                o.code,
+                o.stdout.trim()
+            ));
+        }
+    }
+    for c in &allow {
+        let o = run(&["bash"], &bash_input(c));
+        if (o.code, o.stdout.as_str()) != (0, "") {
+            fails.push(format!(
+                "want=allow :: {c:?} -> {} {}",
+                o.code,
+                o.stdout.trim()
+            ));
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+    let o = run(
+        &["bash"],
+        &bash_input("./helper.sh 2>&1 >/dev/null | head -1"),
+    );
+    assert!(
+        o.stdout.contains("on `./helper.sh`"),
+        "the reason quotes the command: {}",
+        o.stdout
+    );
+    let o = run(&["bash"], &bash_input("sudo ls >/dev/null | cat"));
+    assert!(
+        o.stdout.contains("sudo is blocked"),
+        "another rule's verdict comes first: {}",
+        o.stdout
+    );
+}
+
 /// Every rule also holds inside `bash -c STRING` (and sh, zsh, dash, ksh; `-lc`, `-ec`, options before `-c`),
 /// nested or not. Rust only: the Python guard read the string as one word, so these cases stay out of
 /// tests/fixtures/corpus/own/cases.jsonl (the differential test lists them as a known difference).
