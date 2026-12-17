@@ -53,9 +53,9 @@ tag)
   "$hook" --check-text "$notes" >/dev/null || die "the notes failed the pre-push scan (lines above)"
   # The newest ci.yml run for exactly this commit must have finished with success.
   run=$(gh run list -R KennethWKZ/claude-guard -w ci.yml --commit "$rel" -L 1 \
-    --json databaseId,status,conclusion,headSha -q '.[0] | "\(.databaseId) \(.status) \(.conclusion) \(.headSha)"')
+    --json databaseId,status,conclusion,headSha -q '.[0] | "\(.databaseId)|\(.status)|\(.conclusion)|\(.headSha)"')
   [ -n "$run" ] || die "no ci.yml run for $rel yet"
-  read -r id state conclusion sha <<<"$run"
+  IFS='|' read -r id state conclusion sha <<<"$run"
   [ "$sha" = "$rel" ] || die "ci.yml run $id is for $sha, not $rel"
   [ "$state" = completed ] || die "ci.yml run $id is $state; wait for it"
   [ "$conclusion" = success ] || die "ci.yml run $id ended $conclusion (cancelled with 0 steps = no runner: gh run rerun $id -R KennethWKZ/claude-guard --failed)"
