@@ -519,6 +519,71 @@ fn zsh_modifier_rule() {
     assert_eq!((o.code, o.stdout.as_str()), (2, ""), "{}", o.stdout);
 }
 
+/// Rule 23: `ok <id>` runs a line saved for the person (docs/adr/0004-ok-saved-lines-are-for-the-person.md).
+#[test]
+fn ok_saved_line_rule() {
+    let deny = [
+        "ok 7f3a2c",
+        "ok 7F3A2C",
+        "~/.local/bin/ok 7f3a2c",
+        "/opt/tools/ok 0a1b2c",
+        "timeout 30 ok 7f3a2c",
+        "nice -n 5 ok 7f3a2c",
+        "cd /tmp && ok 7f3a2c",
+        "ls; ok 7f3a2c",
+        "bash -c 'ok 7f3a2c'",
+        "sh -c \"ok 7f3a2c\"",
+        "ok 7f3a2c  # cd /srv && node x.mjs",
+    ];
+    let allow = [
+        "ok",
+        "ok --help",
+        "ok -h",
+        "ok --save 'ls -la'",
+        "ok 7f3a2c9",
+        "ok 7f3a2",
+        "ok zz3a2c",
+        "ok 7f3a2c extra",
+        "echo ok 7f3a2c",
+        "echo '! ok 7f3a2c'",
+        "okay 7f3a2c",
+        "grep -n ok notes.txt",
+    ];
+    let mut fails = Vec::new();
+    for c in &deny {
+        let o = run(&["bash"], &bash_input(c));
+        if !(o.code == 0
+            && o.stdout.contains("\"permissionDecision\": \"deny\"")
+            && o.stdout
+                .contains("guard-bash: Running a saved `ok` line is for the person")
+            && o.stdout.contains("! ok "))
+        {
+            fails.push(format!(
+                "want=deny :: {c:?} -> {} {}",
+                o.code,
+                o.stdout.trim()
+            ));
+        }
+    }
+    for c in &allow {
+        let o = run(&["bash"], &bash_input(c));
+        if (o.code, o.stdout.as_str()) != (0, "") {
+            fails.push(format!(
+                "want=allow :: {c:?} -> {} {}",
+                o.code,
+                o.stdout.trim()
+            ));
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+    let o = run(&["bash"], &bash_input("ok 7F3A2C"));
+    assert!(
+        o.stdout.contains("`! ok 7F3A2C`"),
+        "the reason names the line to show: {}",
+        o.stdout
+    );
+}
+
 /// Rule 22: `>/dev/null` on a command piped onward, any command (docs/adr/0003-zsh-multios-discard-before-a-pipe.md).
 #[test]
 fn zsh_multios_discard_rule() {

@@ -52,6 +52,9 @@
 //!      MULTIOS writes stdout to /dev/null and into the pipe, so it isn't dropped. Text zsh runs only (the command
 //!      and its `$(...)` bodies); a leading `unsetopt multios` turns it off. Rust only; checked last, after rule 7
 //!      (`secrets::multios_discard_reason`).
+//!  23. `ok <6-hex id>` (heeler-kit's runner for a line saved for the person to approve), also after a wrapper or in
+//!      `bash -c`: the guard can't see what the saved line runs. `ok`, `ok --save …` and `ok --help` pass. Rust only
+//!      (`ok_run_reason`).
 //!
 //! Asks for approval instead (Claude Code shows a dialog), when no rule above blocks; Rust only:
 //!   - git commands that would lose work: discards and cleans only when `git status` shows something to lose,
@@ -3429,6 +3432,27 @@ fn rust_anything_reason(seg: &[String]) -> Option<String> {
     ))
 }
 
+/// The reason to block `ok <id>`, heeler-kit's runner for a command a script saved for the person to approve
+/// (docs/adr/0004-ok-saved-lines-are-for-the-person.md). As the verb or after a wrapper; `ok`, `ok --save …` pass.
+fn ok_run_reason(seg: &[String]) -> Option<String> {
+    let verb = pyfs::basename(&seg[0]);
+    let args: &[String] = if verb == "ok" {
+        &seg[1..]
+    } else if contains(RUN_WRAPPERS, verb) || verb.starts_with('-') {
+        let i = seg.iter().position(|a| pyfs::basename(a) == "ok")?;
+        &seg[i + 1..]
+    } else {
+        return None;
+    };
+    match args {
+        [id] if id.len() == 6 && id.bytes().all(|b| b.is_ascii_hexdigit()) => Some(format!(
+            "Running a saved `ok` line is for the person: `ok {id}` runs a command a script saved for them to \
+             approve, and the guard can't see what it runs. Show them `! ok {id}` to type instead."
+        )),
+        _ => None,
+    }
+}
+
 /// `echo ... > FILE` / `printf ... >> FILE`: (FILE, the lines written).
 fn printed_to_file(seg: &[String]) -> Option<(String, String)> {
     let i = seg
@@ -4408,6 +4432,9 @@ fn check_mode(
             ));
         }
         if let Some(r) = rust_anything_reason(&seg) {
+            block!(r);
+        }
+        if let Some(r) = ok_run_reason(&seg) {
             block!(r);
         }
         if verb == "rm" {

@@ -1526,3 +1526,15 @@
 {"id":"zsh-multios.15","section":"zsh MULTIOS: >/dev/null on a command piped onward still sends stdout into the pipe","command":"./x.sh >/dev/null && echo ok | cat","verdict":"allow"}
 {"id":"zsh-multios.16","section":"zsh MULTIOS: >/dev/null on a command piped onward still sends stdout into the pipe","command":"./x.sh > out.log | cat","verdict":"allow"}
 {"id":"zsh-multios.17","section":"zsh MULTIOS: >/dev/null on a command piped onward still sends stdout into the pipe","command":"grep -q x notes.txt >/dev/null || echo missing","verdict":"allow"}
+{"id":"ok-saved-line.1","section":"ok <6-hex id>: a line a script saved for the person to approve; Claude never runs it","command":"ok 7f3a2c","verdict":"block"}
+{"id":"ok-saved-line.2","section":"ok <6-hex id>: a line a script saved for the person to approve; Claude never runs it","command":"ok 7F3A2C","verdict":"block"}
+{"id":"ok-saved-line.3","section":"ok <6-hex id>: a line a script saved for the person to approve; Claude never runs it","command":"~/.local/bin/ok 0a1b2c","verdict":"block"}
+{"id":"ok-saved-line.4","section":"ok <6-hex id>: a line a script saved for the person to approve; Claude never runs it","command":"timeout 30 ok 7f3a2c","verdict":"block"}
+{"id":"ok-saved-line.5","section":"ok <6-hex id>: a line a script saved for the person to approve; Claude never runs it","command":"cd /tmp && ok 7f3a2c","verdict":"block"}
+{"id":"ok-saved-line.6","section":"ok <6-hex id>: a line a script saved for the person to approve; Claude never runs it","command":"ok","verdict":"allow"}
+{"id":"ok-saved-line.7","section":"ok <6-hex id>: a line a script saved for the person to approve; Claude never runs it","command":"ok --save 'ls -la'","verdict":"allow"}
+{"id":"ok-saved-line.8","section":"ok <6-hex id>: a line a script saved for the person to approve; Claude never runs it","command":"ok --help","verdict":"allow"}
+{"id":"ok-saved-line.9","section":"ok <6-hex id>: a line a script saved for the person to approve; Claude never runs it","command":"ok 7f3a2c9","verdict":"allow"}
+{"id":"ok-saved-line.10","section":"ok <6-hex id>: a line a script saved for the person to approve; Claude never runs it","command":"ok zz3a2c","verdict":"allow"}
+{"id":"ok-saved-line.11","section":"ok <6-hex id>: a line a script saved for the person to approve; Claude never runs it","command":"echo ok 7f3a2c","verdict":"allow"}
+{"id":"ok-saved-line.12","section":"ok <6-hex id>: a line a script saved for the person to approve; Claude never runs it","command":"okay 7f3a2c","verdict":"allow"}

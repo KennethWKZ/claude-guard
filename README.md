@@ -207,6 +207,10 @@ A hook prints nothing to stderr on a panic, since its message could quote the co
    leading `unsetopt multios;`. `2>/dev/null |`, a group's own pipe and strings bash or sh run (`bash -c '…'`) are
    allowed; it reads the command and its `$(…)` bodies. Runs last, after rule 7. Decision:
    [docs/adr/0003](docs/adr/0003-zsh-multios-discard-before-a-pipe.md).
+10. `ok <6-hex id>` (Rust only): heeler-kit's `ok` runs a line a script saved for the person to approve, and the
+    guard can't see what that line runs. Blocked as the verb (also `~/.local/bin/ok`, any case of the id), after a
+    wrapper and in `bash -c`; `ok`, `ok --save …` and `ok --help` pass. The person's `! ok <id>` never reaches the
+    hook. Decision: [docs/adr/0004](docs/adr/0004-ok-saved-lines-are-for-the-person.md).
 
 A newline outside quotes and heredoc bodies ends a command, as `;` does (`cd x⏎sudo ls` is caught; the Python guard
 read a newline as a space), and backslash-newline continues the line. The rules hold inside loops, `if` blocks and

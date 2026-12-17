@@ -1718,6 +1718,15 @@ fn known_difference(
     {
         return Some("zsh-modifier-rule");
     }
+    // The `ok <id>` rule is Rust only (docs/adr/0004-ok-saved-lines-are-for-the-person.md); like rust-anything, a
+    // later rule's block or block-pip in Python is the same decision with another reason.
+    if (reference.code == 0 || (reference.code == 2 && reference.stdout.is_empty()))
+        && rust.code == 0
+        && rule(&rust.stdout).starts_with("Running a saved")
+        && (reference.stdout.is_empty() || reference.stdout.contains("\"deny\""))
+    {
+        return Some("ok-saved-line-rule");
+    }
     // The zsh MULTIOS rule is Rust only (docs/adr/0003-zsh-multios-discard-before-a-pipe.md) and runs after the
     // zsh modifier rule, so the reference allowed it.
     if reference.stdout.is_empty()
