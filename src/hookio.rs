@@ -3,6 +3,22 @@
 
 use serde_json::Value;
 use std::io::Read;
+use std::sync::OnceLock;
+
+static PROJECT_DIR: OnceLock<String> = OnceLock::new();
+
+/// `repo --project-dir DIR` wins over `CLAUDE_PROJECT_DIR`, so a probe from a shell needs no environment set up.
+pub fn set_project_dir(dir: String) {
+    let _ = PROJECT_DIR.set(dir);
+}
+
+/// The project the repo hooks guard: `--project-dir`, else `CLAUDE_PROJECT_DIR`, else empty.
+pub fn project_dir() -> String {
+    PROJECT_DIR
+        .get()
+        .cloned()
+        .unwrap_or_else(|| std::env::var("CLAUDE_PROJECT_DIR").unwrap_or_default())
+}
 
 /// All of stdin. A read error gives what was read so far (the caller treats bad JSON as "no input").
 pub fn read_stdin() -> Vec<u8> {

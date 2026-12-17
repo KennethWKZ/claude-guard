@@ -200,7 +200,7 @@ pub fn run(input: &[u8], project: &str, rules: &[Rule]) -> Result<Option<String>
 
 /// The hook: read stdin, print the deny (no newline, as `json.dump` wrote it); always exit 0.
 pub fn main(crash_log: Option<&str>) -> i32 {
-    let project = std::env::var("CLAUDE_PROJECT_DIR").unwrap_or_default();
+    let project = crate::hookio::project_dir();
     let warn = |why: String| {
         let msg = format!(
             "claude-guard repo pre-edit: no usable config ({why}); this repo's generated-file guard is off for this call."
@@ -212,7 +212,7 @@ pub fn main(crash_log: Option<&str>) -> i32 {
         0
     };
     if project.is_empty() {
-        return warn("CLAUDE_PROJECT_DIR is not set".into());
+        return warn("CLAUDE_PROJECT_DIR is not set and no --project-dir was given".into());
     }
     let (error_log, rules) = match load_config(&project) {
         Ok(c) => c,

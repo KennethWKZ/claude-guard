@@ -430,6 +430,11 @@ the command runs, found where it runs (after a `cd`, with `~` and `$VAR` expande
 `guard_module` out and every Python query blocks, so the repo's own query command is the only way in. Ported from a
 Python hook and checked against it with a differential test until the switch; that hook is retired and the test with it.
 
+Every `repo` subcommand finds the repo through `CLAUDE_PROJECT_DIR`, which Claude Code sets. To probe one from a shell,
+pass `--project-dir <repo>` instead: `jq -c … | claude-guard repo pre-bash --project-dir ~/code/app`. Without either,
+the hook prints a `systemMessage` saying so and allows the call (exit 0), so a probe that sets neither sees every
+command allowed.
+
 The shared-tree rules (`src/repo_tree.rs`, shell parsing in `src/shell_words.rs`) are for a repo where several
 sessions share one working tree, index and branch. They block git that stages or commits outside the repo's queue,
 rewrites history, moves the branch or HEAD, throws away uncommitted work, prunes unreachable objects at once (also

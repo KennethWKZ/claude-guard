@@ -272,3 +272,26 @@ fn a_missing_or_bad_config_allows_with_a_warning() {
     assert!(o.stdout.contains("CLAUDE_PROJECT_DIR is not set"));
     let _ = fs::remove_dir_all(&d);
 }
+
+#[test]
+fn project_dir_flag_gives_the_same_verdict_as_the_environment() {
+    let d = world("project-dir");
+    for f in ["site/a.html", "src/main.rs"] {
+        let input =
+            json!({"tool_name": "Edit", "tool_input": {"file_path": format!("{d}/{f}")}, "cwd": d})
+                .to_string();
+        let flag = run_in(
+            &[BIN, "repo", "pre-edit", "--project-dir", &d],
+            &input,
+            &[("CLAUDE_PROJECT_DIR", "")],
+            Some(&d),
+        );
+        assert_eq!(flag.stdout, hook(&d, &input).stdout, "{f}");
+        assert!(
+            !flag.stdout.contains("no usable config"),
+            "{f}: {}",
+            flag.stdout
+        );
+    }
+    let _ = fs::remove_dir_all(&d);
+}

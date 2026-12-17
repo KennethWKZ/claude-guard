@@ -24,6 +24,8 @@
 //!                         PostToolUse Read|Bash: tells a session a file it read was changed by someone else since
 //!   claude-guard repo post-read --shadow --reference F [--records DIR] [--log F]
 //!                         shadow mode against the repo's Python hook, each side with its own records under DIR
+//!   claude-guard repo <subcommand> ... --project-dir DIR
+//!                         any repo subcommand guards DIR instead of $CLAUDE_PROJECT_DIR (for probes from a shell)
 //!   claude-guard dns-nxdomain [--port N] [--log F]
 //!                         launchd daemon: NXDOMAIN for every DNS query on 127.0.0.1:10053 (was dns-nxdomain.py)
 //!   claude-guard dns list|install|agent|check|status|remove|diagnose|help
@@ -99,7 +101,7 @@ fn home() -> String {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: claude-guard bash [--crash-log F] | read | husky | worktree create|remove [--settings F ...] [--no-deps] [--log F] | worktree new <name> [--head] | worktree rm <name|path> | worktree list | worktree ports | worktree run -- <command> | prompt [--strict] [--terms F] [--log F] | web pre|post [--policy F] [--log F] [--guard F] [--terms F] | web --list-hosts | session-name | repo pre-bash [--crash-log F] | repo pre-bash --shadow --reference F [--reference F ...] [--log F] | repo pre-edit [--crash-log F] | repo edit-lock pre|post [--crash-log F] [--shadow [--log F]] | repo post-read [--crash-log F] | repo post-read --shadow --reference F [--records DIR] [--log F] | dns-nxdomain [--port N] [--log F] | dns list|install|agent|check|status|remove|diagnose|help | <hook> --shadow [pre|post] [--reference F] [--pip-reference F] [--terms F] [--policy F] [--log F] | --version"
+        "usage: claude-guard bash [--crash-log F] | read | husky | worktree create|remove [--settings F ...] [--no-deps] [--log F] | worktree new <name> [--head] | worktree rm <name|path> | worktree list | worktree ports | worktree run -- <command> | prompt [--strict] [--terms F] [--log F] | web pre|post [--policy F] [--log F] [--guard F] [--terms F] | web --list-hosts | session-name | repo pre-bash [--crash-log F] | repo pre-bash --shadow --reference F [--reference F ...] [--log F] | repo pre-edit [--crash-log F] | repo edit-lock pre|post [--crash-log F] [--shadow [--log F]] | repo post-read [--crash-log F] | repo post-read --shadow --reference F [--records DIR] [--log F] | repo <subcommand> ... --project-dir DIR | dns-nxdomain [--port N] [--log F] | dns list|install|agent|check|status|remove|diagnose|help | <hook> --shadow [pre|post] [--reference F] [--pip-reference F] [--terms F] [--policy F] [--log F] | --version"
     );
     std::process::exit(64);
 }
@@ -124,7 +126,16 @@ fn main() {
     {
         quiet_panic::quiet_everywhere();
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|c| c == "repo")
+        && let Some(i) = args.iter().position(|a| a == "--project-dir")
+    {
+        let Some(dir) = args.get(i + 1).filter(|d| !d.is_empty()).cloned() else {
+            usage()
+        };
+        args.drain(i..=i + 1);
+        hookio::set_project_dir(dir);
+    }
     let Some(cmd) = args.first().map(String::as_str) else {
         usage()
     };

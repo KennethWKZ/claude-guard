@@ -763,7 +763,10 @@ fn check_logs(
         },
         _ => String::new(),
     };
-    let env = |k: &str| std::env::var(k).ok();
+    let env = |k: &str| match k {
+        "CLAUDE_PROJECT_DIR" => Some(hookio::project_dir()).filter(|p| !p.is_empty()),
+        _ => std::env::var(k).ok(),
+    };
     let cwd = match data.get("cwd") {
         Some(Value::String(s)) if !s.is_empty() => Here::Dir(s.clone()),
         Some(c) if py_truthy(c) => Here::NotAString,
@@ -777,14 +780,14 @@ fn check_logs(
 
 /// The verdict for one hook input. Nothing is written here (`emit` logs the crashes), so shadow mode can call it.
 pub fn decide(input: &[u8], crash_log: Option<&str>) -> Decision {
-    let project = std::env::var("CLAUDE_PROJECT_DIR").unwrap_or_default();
+    let project = crate::hookio::project_dir();
     let no_config = |why: String| Decision {
         verdict: Verdict::NoConfig(why),
         crashes: Vec::new(),
         log: None,
     };
     if project.is_empty() {
-        return no_config("CLAUDE_PROJECT_DIR is not set".into());
+        return no_config("CLAUDE_PROJECT_DIR is not set and no --project-dir was given".into());
     }
     let cfg = match Config::load(&project) {
         Ok(c) => c,

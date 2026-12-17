@@ -806,7 +806,7 @@ fn resync(py: &str, rs: &str) {
 }
 
 fn compare_post_read(opts: &Options, input: &[u8]) {
-    let project = std::env::var("CLAUDE_PROJECT_DIR").unwrap_or_default();
+    let project = crate::hookio::project_dir();
     if project.is_empty() {
         return;
     }

@@ -366,6 +366,75 @@ fn crashes_allow_and_log_one_line() {
 }
 
 #[test]
+fn project_dir_flag_stands_in_for_the_environment() {
+    let d = world("repo-project-dir");
+    let input = |command: &str| {
+        json!({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": d}).to_string()
+    };
+    let with_flag = |command: &str, env_dir: &str| {
+        run_in(
+            &[BIN, "repo", "pre-bash", "--project-dir", &d],
+            &input(command),
+            &[
+                ("CLAUDE_PROJECT_DIR", env_dir),
+                ("HOME", &format!("{d}/home")),
+            ],
+            Some(&d),
+        )
+    };
+    let other = format!("{d}/other");
+    for env_dir in ["", other.as_str()] {
+        let o = with_flag("aws logs start-query --query-string x", env_dir);
+        assert_eq!(o.code, 2, "flag with env {env_dir:?}: {}", o.stdout);
+        assert!(
+            o.stderr.contains("raw query: use the wrapper"),
+            "{}",
+            o.stderr
+        );
+        let o = with_flag("python3 $CLAUDE_PROJECT_DIR/x.py", env_dir);
+        assert_eq!(o.code, 2, "$CLAUDE_PROJECT_DIR expands to the flag's dir");
+        assert_eq!(with_flag("pnpm logs:query", env_dir).code, 0);
+    }
+    let o = run_in(
+        &[
+            BIN,
+            "repo",
+            "pre-bash",
+            "--crash-log",
+            &format!("{d}/other/c.log"),
+            "--project-dir",
+            &d,
+        ],
+        &input("aws logs start-query"),
+        &[("CLAUDE_PROJECT_DIR", "")],
+        Some(&d),
+    );
+    assert_eq!(
+        o.code, 2,
+        "the flag combines with --crash-log in either order"
+    );
+    let o = run_in(
+        &[BIN, "repo", "pre-bash"],
+        &input("aws logs start-query"),
+        &[("CLAUDE_PROJECT_DIR", "")],
+        Some(&d),
+    );
+    assert_eq!(o.code, 0);
+    assert!(
+        o.stdout.contains("no --project-dir was given"),
+        "{}",
+        o.stdout
+    );
+    for bad in [vec!["--project-dir"], vec!["--project-dir", ""]] {
+        let mut args = vec![BIN, "repo", "pre-bash"];
+        args.extend(bad.iter());
+        let o = run_in(&args, &input("ls"), &[("CLAUDE_PROJECT_DIR", "")], Some(&d));
+        assert_eq!(o.code, 64, "{bad:?} is a usage error");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn missing_or_bad_config_allows_with_a_warning() {
     let d = fresh_dir("repo-noconfig");
     let input =

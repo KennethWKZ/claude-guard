@@ -1321,7 +1321,7 @@ fn empty_record(
 
 /// The hook: read stdin, print the notice; always exit 0.
 pub fn main(crash_log: Option<&str>) -> i32 {
-    let project = std::env::var("CLAUDE_PROJECT_DIR").unwrap_or_default();
+    let project = crate::hookio::project_dir();
     let warn = |why: String| {
         let msg = format!(
             "claude-guard repo post-read: no usable config ({why}); this repo's stale-read notice is off for this call."
@@ -1333,7 +1333,7 @@ pub fn main(crash_log: Option<&str>) -> i32 {
         0
     };
     if project.is_empty() {
-        return warn("CLAUDE_PROJECT_DIR is not set".into());
+        return warn("CLAUDE_PROJECT_DIR is not set and no --project-dir was given".into());
     }
     let (error_log, cfg) = match load_config(&project) {
         Ok(c) => c,

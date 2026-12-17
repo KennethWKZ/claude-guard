@@ -658,7 +658,7 @@ pub fn shadow(cfg: &LockConfig, mode: &str, input: &[u8], repo: &str) -> String 
 // ------------------------------------------------------------------------------------------------ the hook
 
 pub fn main(mode: &str, crash_log: Option<&str>, shadow_log: Option<&str>) -> i32 {
-    let project = std::env::var("CLAUDE_PROJECT_DIR").unwrap_or_default();
+    let project = crate::hookio::project_dir();
     let warn = |why: String| {
         if shadow_log.is_some() {
             return 0;
@@ -673,7 +673,7 @@ pub fn main(mode: &str, crash_log: Option<&str>, shadow_log: Option<&str>) -> i3
         0
     };
     if project.is_empty() {
-        return warn("CLAUDE_PROJECT_DIR is not set".into());
+        return warn("CLAUDE_PROJECT_DIR is not set and no --project-dir was given".into());
     }
     let repo = match pyfs::realpath(&project) {
         Ok(r) => r,
