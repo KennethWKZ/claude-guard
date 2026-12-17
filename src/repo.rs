@@ -115,7 +115,8 @@ pub struct Config {
 /// `pre_bash.logs_insights`.
 #[derive(Debug, Clone)]
 pub struct LogsConfig {
-    pub guard_module: String,
+    /// The module a Python script names to show it prices its queries; None: no Python may start a query.
+    pub guard_module: Option<String>,
     pub raw_cli_reason: String,
     pub script_reason: String,
     pub inline_reason: String,
@@ -149,7 +150,10 @@ impl Config {
         let logs = match v.get(li[0]).and_then(|p| p.get(li[1])) {
             None => None,
             Some(_) => Some(LogsConfig {
-                guard_module: at("guard_module")?,
+                guard_module: match field(&v, &[li[0], li[1], "guard_module"]) {
+                    Err(e) if e.ends_with("is missing") => None,
+                    r => Some(r?.to_string()),
+                },
                 raw_cli_reason: at("raw_cli_reason")?,
                 script_reason: at("script_reason")?,
                 inline_reason: at("inline_reason")?,
@@ -560,9 +564,9 @@ fn search(rx: &Regex, text: &str) -> bool {
     rx.is_match(&PyText::new(text, false).t)
 }
 
-fn unguarded(text: &str, guard: &str) -> bool {
+fn unguarded(text: &str, guard: Option<&str>) -> bool {
     let calls = search(&QUERY_CALL, text) || (search(&SHELL_CMD, text) && search(&SHELL_RUN, text));
-    calls && !text.contains(guard)
+    calls && guard.is_none_or(|g| !text.contains(g))
 }
 
 // ------------------------------------------------------------------ scripts a command runs
@@ -680,11 +684,14 @@ fn reason(
             Some(t) => t.clone(),
             None => pyfs::read_text(&full, MAX_READ)?,
         };
-        if unguarded(&text, &cfg.guard_module) {
+        if unguarded(&text, cfg.guard_module.as_deref()) {
             return Ok(Some(cfg.script_reason.replace("{path}", &path)));
         }
     }
-    if code.iter().any(|c| unguarded(c, &cfg.guard_module)) {
+    if code
+        .iter()
+        .any(|c| unguarded(c, cfg.guard_module.as_deref()))
+    {
         return Ok(Some(cfg.inline_reason.clone()));
     }
     Ok(None)

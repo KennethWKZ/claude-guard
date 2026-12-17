@@ -422,7 +422,7 @@ fn missing_or_bad_config_allows_with_a_warning() {
     );
     assert!(
         o.stdout
-            .contains("pre_bash.logs_insights.guard_module is missing"),
+            .contains("pre_bash.logs_insights.raw_cli_reason is missing"),
         "a section that is there must be complete: {}",
         o.stdout
     );
@@ -496,5 +496,45 @@ fn logs_insights_review_probes() {
         );
         assert_eq!(o.stdout, "", "{command}");
     }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Without `guard_module`, no Python may start a query, not even one that names a module: the repo sends
+/// every query through its own command. An empty name is a config error, never a pass.
+#[test]
+fn without_a_guard_module_every_python_query_blocks() {
+    let d = world("repo-no-module");
+    let cfg = format!("{d}/.claude/repo-guard.json");
+    std::fs::write(
+        &cfg,
+        CONFIG.replace("      \"guard_module\": \"cost_guard\",\n", ""),
+    )
+    .unwrap();
+    for (command, blocks) in [
+        ("python3 sub/new.py", true),
+        ("python3 sub/old.py", true),
+        ("python3 shell.py", true),
+        (
+            "python3 -c \"import cost_guard, boto3; boto3.client('logs').start_query()\"",
+            true,
+        ),
+        ("python3 -c 'print(1)'", false),
+        ("aws logs tail /g --follow", false),
+    ] {
+        let o = bash(&d, command);
+        assert_eq!(
+            o.code,
+            if blocks { 2 } else { 0 },
+            "{command}\n{}",
+            o.stderr
+        );
+    }
+    std::fs::write(&cfg, CONFIG.replace("\"cost_guard\"", "\"\"")).unwrap();
+    let o = bash(&d, "python3 sub/new.py");
+    assert!(
+        o.stdout.contains("guard_module is not a non-empty string"),
+        "{}",
+        o.stdout
+    );
     let _ = std::fs::remove_dir_all(&d);
 }

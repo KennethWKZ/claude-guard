@@ -426,7 +426,8 @@ Register it in one repo's `.claude/settings.json` (PreToolUse, matcher `Bash`), 
 `.claude/repo-guard.json`, so the code stays generic and the repo keeps its own rules and wording. The Logs Insights
 rule blocks a raw `aws ... logs ... start-query` the command runs itself (also through `bash -c`, a heredoc fed to a
 shell, `$(...)` and backticks), and Python that starts a query without naming the repo's `guard_module`: a `.py` file
-the command runs, found where it runs (after a `cd`, with `~` and `$VAR` expanded), or inline Python. Ported from a
+the command runs, found where it runs (after a `cd`, with `~` and `$VAR` expanded), or inline Python. Leave
+`guard_module` out and every Python query blocks, so the repo's own query command is the only way in. Ported from a
 Python hook and checked against it with a differential test until the switch; that hook is retired and the test with it.
 
 The shared-tree rules (`src/repo_tree.rs`, shell parsing in `src/shell_words.rs`) are for a repo where several
