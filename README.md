@@ -443,6 +443,11 @@ doesn't change.
 It sends only while Claude Code's own log export is on: `CLAUDE_CODE_ENABLE_TELEMETRY=1`, `otlp` in
 `OTEL_LOGS_EXPORTER`, and `OTEL_SDK_DISABLED` not `true`.
 
+Claude Code doesn't pass `OTEL_*` variables to hooks. So an `OTEL_*` setting that isn't in the hook's environment is
+read from the `env` blocks of Claude Code's own settings files: `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json`, then
+IT's managed `/Library/Application Support/ClaudeCode/managed-settings.json` and `managed-settings.d/*.json` (in name
+order), a later file winning. A project's `.claude/settings.json` is never read for them.
+
 | Variable | What it does |
 | --- | --- |
 | `CLAUDE_GUARD_OTEL_REPO` | `1` turns it on; anything else, or unset, sends nothing and starts nothing |
@@ -468,9 +473,10 @@ digits and `-`, one of the two triggers, and `owner/name`, `other` or `none`), w
 Privacy: the event holds the repository name, the session id and the trigger, never a prompt, file, branch or path.
 Set `CLAUDE_GUARD_OTEL_REPO_OWNERS` to your organisations; every other repository, personal ones included, is sent as
 `other`. Like Claude
-Code's own telemetry settings, these variables can come from a repository's `.claude/settings.json` `env` once you
-trust that folder, which could point the event, and the helper's headers, at another endpoint, or run another helper;
-review a repository's settings before trusting it.
+Code's own telemetry settings, the `CLAUDE_GUARD_OTEL_*` variables can come from a repository's
+`.claude/settings.json` `env` once you trust that folder (a managed value wins over it), which could run another
+helper; review a repository's settings before trusting it. The endpoint can't come from there: `OTEL_*` settings are
+read only from your own and the managed settings files.
 
 ### `claude-guard repo pre-bash`
 

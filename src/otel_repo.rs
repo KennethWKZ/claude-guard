@@ -11,6 +11,10 @@
 //! Claude Code's own log export is on (`CLAUDE_CODE_ENABLE_TELEMETRY=1`, `otlp` in `OTEL_LOGS_EXPORTER`, the SDK not
 //! disabled), and only over https or to a loopback http endpoint, since the request carries auth headers.
 //!
+//! Claude Code doesn't pass `OTEL_*` variables to hooks, so an `OTEL_*` setting missing from the environment is read
+//! from the `env` blocks of Claude Code's user settings and IT's managed settings (managed wins), never from a
+//! project's own settings.
+//!
 //! The hook only reads a few files, then starts `claude-guard otel-repo-send` in its own session and returns: it
 //! never waits on the network, and what it prints doesn't change. The sender posts OTLP/HTTP JSON through
 //! `/usr/bin/curl` (its URL, headers and body fed on stdin, so none of them shows in the process list), at most 5 s,
@@ -18,6 +22,7 @@
 //! end up holding a header value), exit 0.
 
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -36,12 +41,85 @@ const PAYLOAD_MAX: u64 = 64 * 1024;
 /// Files the hook reads (git config, `.git` files, its own state): anything else, a FIFO included, is skipped.
 const FILE_MAX: u64 = 64 * 1024;
 const STATE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+const SETTINGS_MAX: u64 = 1024 * 1024;
+/// IT's managed Claude Code settings on macOS: `managed-settings.json`, then the `managed-settings.d` drop-ins.
+const MANAGED_DIR: &str = "/Library/Application Support/ClaudeCode";
 
 /// Environment lookup, so tests can hand in their own.
 type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 fn real_env(key: &str) -> Option<String> {
     std::env::var(key).ok()
+}
+
+/// The process environment, then, for `OTEL_*` keys only, Claude Code's user and managed settings: the keys Claude
+/// Code leaves out of a hook's environment. Every other key comes from the environment alone, where Claude Code has
+/// already applied the managed value.
+fn hook_env() -> impl Fn(&str) -> Option<String> {
+    let config = nonempty(real_env("CLAUDE_CONFIG_DIR"))
+        .map(PathBuf::from)
+        .or_else(|| nonempty(real_env("HOME")).map(|h| PathBuf::from(h).join(".claude")));
+    let settings = settings_env(config.as_deref(), &managed_dir());
+    move |k: &str| {
+        nonempty(real_env(k)).or_else(|| {
+            k.starts_with("OTEL_")
+                .then(|| settings.get(k).cloned())
+                .flatten()
+        })
+    }
+}
+
+/// Release builds always read the fixed path: a variable a repository's settings could set must never choose where
+/// the endpoint, and so the auth headers, go. Debug builds (the tests) can point it at a test folder.
+fn managed_dir() -> PathBuf {
+    #[cfg(debug_assertions)]
+    if let Some(d) = nonempty(real_env("CLAUDE_GUARD_TEST_MANAGED_DIR")) {
+        return PathBuf::from(d);
+    }
+    PathBuf::from(MANAGED_DIR)
+}
+
+/// The string values of the `env` blocks of `<config>/settings.json`, then `<managed>/managed-settings.json`, then
+/// `<managed>/managed-settings.d/*.json` in name order; a later file wins. Unreadable or oversized files are skipped.
+fn settings_env(config: Option<&Path>, managed: &Path) -> HashMap<String, String> {
+    let mut files: Vec<PathBuf> = config
+        .map(|c| c.join("settings.json"))
+        .into_iter()
+        .collect();
+    files.push(managed.join("managed-settings.json"));
+    let mut dropins: Vec<PathBuf> = std::fs::read_dir(managed.join("managed-settings.d"))
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "json"))
+                .collect()
+        })
+        .unwrap_or_default();
+    dropins.sort();
+    files.extend(dropins);
+    let mut env = HashMap::new();
+    for f in files {
+        let Ok(m) = std::fs::metadata(&f) else {
+            continue;
+        };
+        if !m.is_file() || m.len() > SETTINGS_MAX {
+            continue;
+        }
+        let Some(v) = std::fs::read(&f)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        else {
+            continue;
+        };
+        if let Some(obj) = v.get("env").and_then(Value::as_object) {
+            for (k, val) in obj {
+                if let Some(s) = val.as_str() {
+                    env.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+    }
+    env
 }
 
 /// An unset or blank variable counts as unset, as the OpenTelemetry SDKs read theirs.
@@ -103,7 +181,8 @@ pub fn hook(input: &[u8]) {
         return;
     }
     let session = field("session_id");
-    if !valid_session(&session) || !telemetry_on(&real_env) || logs_endpoint(&real_env).is_none() {
+    let env = hook_env();
+    if !valid_session(&session) || !telemetry_on(&env) || logs_endpoint(&env).is_none() {
         return;
     }
     // Taken before anything else, so the event carries the time of the prompt, not of the send.
@@ -115,9 +194,9 @@ pub fn hook(input: &[u8]) {
             Err(_) => return,
         },
     };
-    let owners = parse_owners(real_env("CLAUDE_GUARD_OTEL_REPO_OWNERS").as_deref());
+    let owners = parse_owners(env("CLAUDE_GUARD_OTEL_REPO_OWNERS").as_deref());
     let repo = repo_label(&cwd, owners.as_deref());
-    if !should_send(&trigger, &session, &repo, state_dir(&real_env).as_deref()) {
+    if !should_send(&trigger, &session, &repo, state_dir(&env).as_deref()) {
         return;
     }
     let payload = json!({
@@ -395,7 +474,7 @@ fn valid_repo(r: &str) -> bool {
 pub fn send_main() -> i32 {
     let mut payload = Vec::new();
     let _ = std::io::stdin().take(PAYLOAD_MAX).read_to_end(&mut payload);
-    let _ = crate::quiet_panic::guarded(|| send(&payload, &real_env));
+    let _ = crate::quiet_panic::guarded(|| send(&payload, &hook_env()));
     0
 }
 
@@ -1146,6 +1225,47 @@ mod tests {
                 ("claude_guard.trigger".into(), "SessionStart".into()),
             ]
         );
+    }
+
+    #[test]
+    fn reads_otel_settings_from_user_then_managed_files() {
+        let d = fresh("settings");
+        let (config, managed) = (d.join("cfg"), d.join("managed"));
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(managed.join("managed-settings.d")).unwrap();
+        std::fs::write(
+            config.join("settings.json"),
+            r#"{"env":{"OTEL_A":"user","OTEL_B":"user","OTEL_N":1},"x":1}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            managed.join("managed-settings.json"),
+            r#"{"env":{"OTEL_B":"base","OTEL_C":"base"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            managed.join("managed-settings.d/20-a.json"),
+            r#"{"env":{"OTEL_C":"20"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            managed.join("managed-settings.d/30-b.json"),
+            r#"{"env":{"OTEL_C":"30"}}"#,
+        )
+        .unwrap();
+        std::fs::write(managed.join("managed-settings.d/40-c.json"), "{ broken").unwrap();
+        std::fs::write(
+            managed.join("managed-settings.d/50-d.txt"),
+            r#"{"env":{"OTEL_C":"txt"}}"#,
+        )
+        .unwrap();
+        let env = settings_env(Some(&config), &managed);
+        assert_eq!(env.get("OTEL_A").map(String::as_str), Some("user"));
+        assert_eq!(env.get("OTEL_B").map(String::as_str), Some("base"));
+        assert_eq!(env.get("OTEL_C").map(String::as_str), Some("30"));
+        assert_eq!(env.get("OTEL_N"), None, "string values only");
+        assert!(settings_env(None, &d.join("nothing")).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

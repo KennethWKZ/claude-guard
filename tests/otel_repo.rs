@@ -97,6 +97,11 @@ fn command(args: &[&str], env: &[(&str, &str)]) -> Command {
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", home())
         .env("TMPDIR", tmp())
+        // Never this Mac's real managed settings (debug builds only read this).
+        .env(
+            "CLAUDE_GUARD_TEST_MANAGED_DIR",
+            "/nonexistent/claude-guard-test-managed",
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -349,6 +354,68 @@ fn hook_sends_on_start_and_on_a_repository_change_only_when_enabled() {
     }
     // An event other than the two it is registered for sends nothing.
     let (o, _) = run_hook(&hook_input("Stop", "s-on", &cwd, &transcript), &on);
+    assert_eq!(o.code, 0);
+    assert!(next_request(&l, Duration::from_secs(3)).is_none());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Claude Code leaves `OTEL_*` out of a hook's environment: the endpoint and log-export settings then come from its
+/// user settings file, and the managed settings win over it.
+#[test]
+fn hook_reads_otel_settings_from_claude_codes_settings_files() {
+    let (d, cwd) = fake_repo("settings", "git@github.com:Example-Org/Widget.git");
+    let (l, port) = listener();
+    let (decoy, decoy_port) = listener();
+    let cfg = format!("{d}/cfg");
+    let managed = format!("{d}/managed");
+    std::fs::create_dir_all(format!("{managed}/managed-settings.d")).unwrap();
+    std::fs::write(
+        format!("{cfg}/settings.json"),
+        serde_json::json!({"env": {
+            "OTEL_LOGS_EXPORTER": "otlp",
+            "OTEL_EXPORTER_OTLP_ENDPOINT": format!("http://127.0.0.1:{decoy_port}"),
+            "OTEL_RESOURCE_ATTRIBUTES": "team.id=user",
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        format!("{managed}/managed-settings.d/20-policy.json"),
+        serde_json::json!({"env": {
+            "OTEL_EXPORTER_OTLP_ENDPOINT": format!("http://127.0.0.1:{port}"),
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let env = [
+        ("HOME", d.as_str()),
+        ("CLAUDE_CONFIG_DIR", cfg.as_str()),
+        ("CLAUDE_GUARD_TEST_MANAGED_DIR", managed.as_str()),
+        ("CLAUDE_CODE_ENABLE_TELEMETRY", "1"),
+        ("CLAUDE_GUARD_OTEL_REPO", "1"),
+        ("CLAUDE_GUARD_OTEL_REPO_OWNERS", "example-org"),
+    ];
+    let (o, _) = run_hook(
+        &hook_input("SessionStart", "s-files", &cwd, "/nonexistent"),
+        &env,
+    );
+    assert_eq!(o.code, 0);
+    let req = next_request(&l, Duration::from_secs(30)).expect("an event to the managed endpoint");
+    assert_eq!(req.path, "/v1/logs");
+    let rl = &req.body["resourceLogs"][0];
+    assert!(
+        attrs(&rl["resource"]["attributes"]).contains(&("team.id".to_string(), "user".to_string()))
+    );
+    assert!(
+        next_request(&decoy, Duration::from_millis(500)).is_none(),
+        "the managed endpoint wins"
+    );
+    // Without the log exporter in any of them, nothing is sent.
+    std::fs::write(format!("{cfg}/settings.json"), "{}").unwrap();
+    let (o, _) = run_hook(
+        &hook_input("SessionStart", "s-files2", &cwd, "/nonexistent"),
+        &env,
+    );
     assert_eq!(o.code, 0);
     assert!(next_request(&l, Duration::from_secs(3)).is_none());
     let _ = std::fs::remove_dir_all(&d);
