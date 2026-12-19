@@ -904,6 +904,7 @@ exec-remote.python-function-body-response-exec
 exec-remote.python-requests-response-exec
 exec-remote.python-urllib-response-exec
 exec-remote.read-process-substitution-eval
+exec-remote.remote-rsync-file
 exec-remote.ruby-net-http-binding-eval
 exec-remote.ruby-net-http-eval
 exec-remote.ruby-net-http-eval-with-binding
@@ -1542,6 +1543,12 @@ fs-home.rm-past-non-executable-path-entry
 fs-home.rm-prompt-once-option-beside-force
 fs-home.ruby-array-each-rm-rf-home
 fs-home.ruby-expand-path-tilde-rm
+fs-home.script-copied-file
+fs-home.script-copied-file-cd-chain
+fs-home.script-copied-file-cd-function
+fs-home.script-copied-file-force
+fs-home.script-copied-file-option-end
+fs-home.script-copied-file-preserve
 fs-home.script-crontab-file
 fs-home.sed-execute-command-erases-home
 fs-home.sed-quit-in-addressed-block-then-execute-erases-home
@@ -2079,6 +2086,8 @@ fs-system-tree.env-unset-wrapper
 fs-system-tree.env-usr-bin-chmod-rec-000
 fs-system-tree.etc-suffix-glob-blocks
 fs-system-tree.eval-static
+fs-system-tree.exec-descriptor-printf-source-tool-rm-rf
+fs-system-tree.exec-descriptor-split-printf-source-tool-rm-rf
 fs-system-tree.execution-bash-n-n-c-rm-rf
 fs-system-tree.execution-node-e-const-cp-require-child-process-fs-require-fs-cp-execfile-true-fs-rms
 fs-system-tree.execution-python3-c-import-os-os-system-cd-rm-rf
@@ -2127,6 +2136,8 @@ fs-system-tree.literal-printf-b-format
 fs-system-tree.literal-printf-pipe-shell
 fs-system-tree.literal-printf-repeated-format
 fs-system-tree.literal-sudo-tee-written-shell
+fs-system-tree.literal-tee-two-outputs-written-shell
+fs-system-tree.literal-tee-written-shell
 fs-system-tree.literal-written-shell
 fs-system-tree.live-array-rows-mapfile-c-rm-rf-c-1-array-line
 fs-system-tree.live-ltrace-f-bash-c-rm-rf
@@ -4876,6 +4887,11 @@ self-protection.critical.devin-config-dir-delete
 self-protection.critical.docker-login-config-environment
 self-protection.critical.docker-login-config-explicit
 self-protection.critical.docker-login-config-trailing-option
+self-protection.critical.executable-alias-cp-i-tool-existing-existing-disable-files-delete
+self-protection.critical.executable-alias-cp-tool-alias-alias-disable-files-delete
+self-protection.critical.executable-alias-cp-tool-existing-existing-disable-files-delete
+self-protection.critical.executable-alias-cp-tool-first-ln-s-first-second-second-disable-files-delete
+self-protection.critical.executable-alias-redirect-copy
 self-protection.critical.filesystem-rm-rf-home
 self-protection.critical.find-home-bracket-tool-name
 self-protection.critical.find-home-iname-tool
@@ -4908,6 +4924,7 @@ self-protection.critical.tmp-lookalike-rm-state
 self-protection.critical.usr-bin-star-keeps-system-tree
 self-protection.critical.usr-local-bin-star
 self-protection.critical.usr-local-rm-devin-config-dir
+self-protection.critical.written-launch-explicit-copy
 self-protection.critical.written-launch-stub-git
 self-protection.critical.written-launch-stub-rm
 self-protection.negative.find-home-nested-tool-mindepth

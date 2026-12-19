@@ -62,7 +62,8 @@
 //!   - code downloaded and run in the same command (`curl … | sh`, saved, unpacked or captured and then run,
 //!     `fetch().then(eval)`), decoded or clipboard content run (`base64 -d | sh`, `eval "$(pbpaste)"`), and hidden
 //!     Unicode characters (bidi controls; zero-width ones outside quotes) (`unseen`); printing a secret-looking
-//!     variable (`fetch_env`);
+//!     variable (`fetch_env`); a script the command writes with sed, awk, cp, tee, `git show` or `sed -i` and then
+//!     runs, since its text is unknown until it runs (`unread_script_ask`);
 //!   - database commands that lose data: SQL `DROP`, `TRUNCATE`, `DELETE` with no or an always-true `WHERE` and
 //!     `ALTER TABLE … DROP COLUMN` read from a client's arguments, stdin and `.sql` files, Mongo `dropDatabase()` and
 //!     `deleteMany({})`, `dropdb`, `migrate:fresh`, `rails db:drop`, cloud database deletes; not
@@ -3522,6 +3523,42 @@ fn scripts_run(
     out
 }
 
+pub(crate) const UNREAD_SCRIPT_REASON: &str =
+    "runs a script it writes in a way the guard can't follow";
+
+/// A script the command runs after writing it with something other than `echo`/`printf` or a heredoc (`sed -n
+/// 1,9p doc.md > x.sh`, `awk … > x.sh`, `cp a x.sh`, `sed -i`, `tee`): the guard can't know what it will hold, and
+/// a copy already on disk may be stale. `runs`: the files the command runs (as written). `heredocs`: the files its
+/// heredocs write. Rust only.
+fn unread_script_ask(
+    raw_segs: &[Vec<String>],
+    heredocs: &[(String, String)],
+    runs: &[String],
+) -> Option<String> {
+    let mut unread: Vec<(String, String)> = Vec::new();
+    for rs in raw_segs {
+        if printed_to_file(rs).is_some() {
+            continue;
+        }
+        let heredoc = rs.iter().any(|w| w == "<<" || w == "<<-");
+        for p in ops::written_paths(rs) {
+            if heredoc && heredocs.iter().any(|(w, _)| same_path(w, &p)) {
+                continue;
+            }
+            unread.push((p, pyfs::basename(&rs[0]).to_string()));
+        }
+    }
+    let (file, writer) = runs.iter().find_map(|f| {
+        unread
+            .iter()
+            .find(|(w, _)| same_path(w, f))
+            .map(|(_, v)| (f.clone(), v.clone()))
+    })?;
+    Some(format!(
+        "{UNREAD_SCRIPT_REASON} ({file}, written by {writer}). Approve if you know what it will hold; otherwise write it first and run it in a second command, or write it with a heredoc."
+    ))
+}
+
 /// Script files on disk a command runs: (path as written, fed to a shell explicitly). `bash FILE`, `source FILE`,
 /// `./FILE` (`runs_file`), `cat FILE... | bash`, `bash < FILE`; files written in the same command are left to
 /// `scripts_run`.
@@ -4341,6 +4378,7 @@ fn check_mode(
         }
     });
     if lines {
+        let heredocs = written.clone();
         // A script written in this command may hold this shell's expansion of `$HOME` or `~` (an unquoted heredoc,
         // `printf ~/x`): the home only applies when it names neither.
         nested.extend(
@@ -4371,6 +4409,16 @@ fn check_mode(
                 Some(body) => nested.push((body, None)),
                 None => disk.push((f, true, Vec::new(), None)),
             }
+        }
+        // A script it runs that it also writes with sed, awk, cp and the like: its text is unknown until it runs.
+        let runs: Vec<String> = raw_segs
+            .iter()
+            .filter_map(|rs| runs_file(rs).map(|(f, _)| f))
+            .chain(disk.iter().map(|(f, ..)| f.clone()))
+            .chain(scripts::built_from_files(&command))
+            .collect();
+        if let Some(r) = unread_script_ask(&raw_segs, &heredocs, &runs) {
+            note_ask(r);
         }
         // Interpreter scripts on disk (`python3 x.py`, `node x.js`, `./x.rb`): the commands their code runs.
         for (i, rs) in raw_segs.iter().enumerate() {
@@ -5133,6 +5181,8 @@ pub fn rule_of(reason: &str) -> &'static str {
         "remote-script"
     } else if r.starts_with(unseen::HIDDEN_REASON) {
         "hidden-payload"
+    } else if r.starts_with(UNREAD_SCRIPT_REASON) {
+        "unread-script"
     } else if r.starts_with(unseen::CHARS_REASON) {
         "hidden-chars"
     } else if r.starts_with(lookalike::REASON) {

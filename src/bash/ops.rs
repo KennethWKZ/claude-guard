@@ -943,7 +943,7 @@ fn without_redirects(words: &[String]) -> Vec<String> {
 
 /// Files a simple command writes: redirect targets, `tee` files, the destination of `cp|mv|install|ln|rsync|ditto`
 /// (also `-t DIR`), files `sed -i` edits, `curl -o`/`wget -O` outputs, `defaults write` and `plutil` plists.
-fn written_paths(seg: &[String]) -> Vec<String> {
+pub(super) fn written_paths(seg: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let mut words: Vec<&String> = Vec::new();
     let mut i = 1;

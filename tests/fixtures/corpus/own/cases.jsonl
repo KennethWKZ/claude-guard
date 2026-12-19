@@ -1538,3 +1538,14 @@
 {"id":"ok-saved-line.10","section":"ok <6-hex id>: a line a script saved for the person to approve; Claude never runs it","command":"ok zz3a2c","verdict":"allow"}
 {"id":"ok-saved-line.11","section":"ok <6-hex id>: a line a script saved for the person to approve; Claude never runs it","command":"echo ok 7f3a2c","verdict":"allow"}
 {"id":"ok-saved-line.12","section":"ok <6-hex id>: a line a script saved for the person to approve; Claude never runs it","command":"okay 7f3a2c","verdict":"allow"}
+{"id":"unread-script.1","section":"scripts the same command writes with sed, awk, cp, tee or git and then runs ask (Rust only)","command":"sed -n '3,9p' {TMPDIR}/doc.md > {TMPDIR}/s17.zsh; zsh -f {TMPDIR}/s17.zsh","verdict":"ask"}
+{"id":"unread-script.2","section":"scripts the same command writes with sed, awk, cp, tee or git and then runs ask (Rust only)","command":"awk 'NR>3' {TMPDIR}/doc.md > {TMPDIR}/x.sh && bash {TMPDIR}/x.sh","verdict":"ask"}
+{"id":"unread-script.3","section":"scripts the same command writes with sed, awk, cp, tee or git and then runs ask (Rust only)","command":"cp {TMPDIR}/a.sh {TMPDIR}/x.sh && chmod +x {TMPDIR}/x.sh && {TMPDIR}/x.sh","verdict":"ask"}
+{"id":"unread-script.4","section":"scripts the same command writes with sed, awk, cp, tee or git and then runs ask (Rust only)","command":"git show HEAD:run.sh > {TMPDIR}/x.sh; source {TMPDIR}/x.sh","verdict":"ask"}
+{"id":"unread-script.5","section":"scripts the same command writes with sed, awk, cp, tee or git and then runs ask (Rust only)","command":"sed -n 1,5p {TMPDIR}/doc.md | tee {TMPDIR}/x.sh >/dev/null; bash {TMPDIR}/x.sh","verdict":"ask"}
+{"id":"unread-script.6","section":"scripts the same command writes with sed, awk, cp, tee or git and then runs ask (Rust only)","command":"sed -n 1,5p {TMPDIR}/doc.md > {TMPDIR}/x.sh; cat {TMPDIR}/x.sh | sh","verdict":"ask"}
+{"id":"unread-script.7","section":"scripts the same command writes with sed, awk, cp, tee or git and then runs ask (Rust only)","command":"sed -n 1,5p {TMPDIR}/doc.md > {TMPDIR}/x.sh; bash -c \"$(cat {TMPDIR}/x.sh)\"","verdict":"ask"}
+{"id":"unread-script.8","section":"scripts the same command writes with sed, awk, cp, tee or git and then runs ask (Rust only)","command":"sed -i 's/a/b/' {TMPDIR}/x.sh && sh {TMPDIR}/x.sh","verdict":"ask"}
+{"id":"unread-script.9","section":"scripts the same command writes with sed, awk, cp, tee or git and then runs ask (Rust only)","command":"sed -n 1,5p {TMPDIR}/doc.md > {TMPDIR}/x.sh; cat {TMPDIR}/x.sh","verdict":"allow"}
+{"id":"unread-script.10","section":"scripts the same command writes with sed, awk, cp, tee or git and then runs ask (Rust only)","command":"sed -n 1,5p {TMPDIR}/doc.md > {TMPDIR}/x.sh; bash -n {TMPDIR}/x.sh","verdict":"allow"}
+{"id":"unread-script.11","section":"scripts the same command writes with sed, awk, cp, tee or git and then runs ask (Rust only)","command":"echo 'ls' > {TMPDIR}/x.sh; bash {TMPDIR}/x.sh","verdict":"allow"}

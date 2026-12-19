@@ -2145,6 +2145,58 @@ fn scripts_written_and_run_every_rule() {
     );
 }
 
+/// A script the command writes with something other than `echo`/`printf` or a heredoc (sed, awk, cp, tee, git show,
+/// `sed -i`) and then runs asks: its text is unknown until it runs, whether or not a copy is already on disk.
+#[test]
+fn scripts_written_by_unread_writers_ask() {
+    let dir = format!("{}/cg-unread-{}", tmpdir(), std::process::id());
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(format!("{dir}/stale.sh"), "ls -la\n").unwrap();
+    let cases: &[(&str, &str)] = &[
+        ("sed -n '3,9p' doc.md > x.sh; zsh -f x.sh", "ask"),
+        ("awk 'NR>3' doc.md > x.sh && bash ./x.sh", "ask"),
+        ("cp scripts/a.sh x.sh && chmod +x x.sh && ./x.sh", "ask"),
+        ("git show HEAD:run.sh > x.sh; source x.sh", "ask"),
+        ("sed -n 1,5p doc.md | tee x.sh >/dev/null; bash x.sh", "ask"),
+        ("sed -n 1,5p doc.md > x.sh; cat x.sh | bash", "ask"),
+        ("sed -n 1,5p doc.md > x.sh; bash < x.sh", "ask"),
+        ("sed -n 1,5p doc.md > x.sh; bash -c \"$(cat x.sh)\"", "ask"),
+        ("sed -i 's/a/b/' stale.sh && bash stale.sh", "ask"),
+        // A harmless copy already on disk doesn't stand in for what sed writes over it.
+        ("sed -n 1,5p doc.md > stale.sh; bash stale.sh", "ask"),
+        ("timeout 9 bash x.sh; sed -n 1p doc.md > x.sh", "ask"),
+        // Text the guard can read, or a file it writes but doesn't run.
+        ("echo 'ls' > x.sh; bash x.sh", ""),
+        ("cat > x.sh <<'EOF'\nls\nEOF\nbash x.sh", ""),
+        ("tee x.sh <<EOF >/dev/null\nls\nEOF\nbash x.sh", ""),
+        ("sed -n 1,5p doc.md > out.txt; bash stale.sh", ""),
+        ("sed -n 1,5p doc.md > x.sh; cat x.sh", ""),
+        ("sed -n 1,5p doc.md > x.sh; bash -n x.sh", ""),
+    ];
+    let mut fails = Vec::new();
+    for (cmd, want) in cases {
+        let input =
+            serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": dir})
+                .to_string();
+        let o = run(&["bash"], &input);
+        let ok = match *want {
+            "" => o.stdout.trim().is_empty(),
+            _ => o.stdout.contains("\"ask\"") && o.stdout.contains("the guard can't follow"),
+        };
+        if !ok {
+            fails.push(format!("cmd={cmd:?} want={want:?} got={}", o.stdout.trim()));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        fails.is_empty(),
+        "{} failed:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+}
+
 #[test]
 fn script_files_on_disk_every_rule() {
     let dir = format!(
