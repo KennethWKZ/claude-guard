@@ -2145,6 +2145,82 @@ fn scripts_written_and_run_every_rule() {
     );
 }
 
+/// A script on disk that `cd`s to its own folder (`"${0:A:h}"`, `"$(dirname "$0")"`, `"${0%/*}"`,
+/// `"$(dirname -- "${BASH_SOURCE[0]}")"`) and then sends a relative `file://` to SSM: the file is read from the
+/// script's folder, so a readable payload is checked (allowed or blocked) instead of asking.
+#[test]
+fn ssm_file_relative_to_the_scripts_own_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = format!("{}/cg-owndir-{}", tmpdir(), std::process::id());
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(format!("{dir}/ops/deploy")).unwrap();
+    std::fs::write(
+        format!("{dir}/ops/ok.json"),
+        r#"{"commands":["ls -la /srv"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        format!("{dir}/ops/bad.json"),
+        r#"{"commands":["rm -rf /"]}"#,
+    )
+    .unwrap();
+    let send = |p: &str| {
+        format!(
+            "aws ssm send-command --instance-ids i-1 --document-name AWS-RunShellScript --parameters file://../{p}"
+        )
+    };
+    let cds = [
+        "cd \"${0:A:h}\"",
+        "cd \"$(dirname \"$0\")\"",
+        "cd \"${0%/*}\" || exit 1",
+        "cd -- \"$(dirname -- \"${BASH_SOURCE[0]}\")\"",
+    ];
+    let mut fails = Vec::new();
+    for (i, cd) in cds.iter().enumerate() {
+        for (payload, want) in [("ok.json", ""), ("bad.json", "deny")] {
+            let script = format!("{dir}/ops/deploy/run{i}.sh");
+            std::fs::write(
+                &script,
+                format!("#!/bin/zsh\nset -e\n{cd}\n{}\n", send(payload)),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let cmd = format!("ops/deploy/run{i}.sh");
+            let input = serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": dir}).to_string();
+            let o = run(&["bash"], &input);
+            let ok = match want {
+                "" => o.stdout.trim().is_empty(),
+                w => o.stdout.contains(&format!("\"{w}\"")),
+            };
+            if !ok {
+                fails.push(format!(
+                    "{cd} + {payload}: want {want:?} got {}",
+                    o.stdout.trim()
+                ));
+            }
+        }
+    }
+    // Without a cd to its folder, the relative file is the session folder's: not there, so it asks as before.
+    std::fs::write(
+        format!("{dir}/ops/deploy/nocd.sh"),
+        format!("#!/bin/sh\n{}\n", send("ok.json")),
+    )
+    .unwrap();
+    let input = serde_json::json!({"tool_name": "Bash", "tool_input": {"command": "sh ops/deploy/nocd.sh"}, "cwd": dir})
+        .to_string();
+    let o = run(&["bash"], &input);
+    if !o.stdout.contains("\"ask\"") {
+        fails.push(format!("no cd: want ask, got {}", o.stdout.trim()));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        fails.is_empty(),
+        "{} failed:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+}
+
 /// A script the command writes with something other than `echo`/`printf` or a heredoc (sed, awk, cp, tee, git show,
 /// `sed -i`) and then runs asks: its text is unknown until it runs, whether or not a copy is already on disk.
 #[test]

@@ -5044,6 +5044,8 @@ fn check_mode(
                 if !scripts::enter(&canon) {
                     continue; // already being checked
                 }
+                // `cd "$(dirname "$0")"` and the like: relative paths after it are the script's folder's.
+                let text = scripts::own_dir_cds(&text, &canon);
                 let mut r = Ok(None);
                 for t in filters::outputs(&chain, &text) {
                     let key = (

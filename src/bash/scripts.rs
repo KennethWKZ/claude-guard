@@ -158,6 +158,40 @@ fn in_allowed_root(canon: &Path, cwd: Option<&str>) -> bool {
     roots.iter().any(|r| canon.starts_with(r))
 }
 
+/// `cd` or `pushd` to the script's own folder, as scripts spell it: `"${0:A:h}"`, `"${0:h}"`, `"${0%/*}"`,
+/// `"$(dirname "$0")"` (also `--`, `${0}` and `${BASH_SOURCE[0]}`), quoted or not.
+static OWN_DIR_CD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    super::re(concat!(
+        r#"(?m)(^|[\s;&|({])(cd|pushd)\s+(?:--\s+)?"#,
+        r#"(?:"?\$\{0:(?:A:)?h\}"?|"?\$\{0%/\*\}"?"#,
+        r#"|"?\$\(\s*dirname\s+(?:--\s+)?"?\$(?:0|\{0\}|\{BASH_SOURCE\[0\]\}|BASH_SOURCE)"?\s*\)"?)"#,
+        r#"([\s;&|)]|$)"#,
+    ))
+});
+
+/// The script's text with its `cd` to its own folder written as that folder (`cd "${0:A:h}"` in `/r/x/run.sh`
+/// becomes `cd '/r/x'`), so relative paths after it are read where the script runs them. `canon`: the script's
+/// absolute path; a folder holding `'` is left alone. Rust only.
+pub(super) fn own_dir_cds(text: &str, canon: &Path) -> String {
+    let Some(dir) = canon
+        .is_absolute()
+        .then(|| canon.parent())
+        .flatten()
+        .and_then(|d| d.to_str())
+        .filter(|d| !d.contains('\''))
+    else {
+        return text.to_string();
+    };
+    if !text.contains("$0") && !text.contains("${0") && !text.contains("BASH_SOURCE") {
+        return text.to_string();
+    }
+    OWN_DIR_CD
+        .replace_all(text, |c: &regex::Captures| {
+            format!("{}{} '{dir}'{}", &c[1], &c[2], &c[3])
+        })
+        .into_owned()
+}
+
 /// The reason to block a script too big to check.
 pub(super) fn too_big_reason(file: &str) -> String {
     format!(
@@ -194,6 +228,45 @@ pub(super) fn built_from_files(command: &str) -> Vec<String> {
         .collect();
     out.dedup();
     out
+}
+
+#[cfg(test)]
+mod own_dir_tests {
+    use super::own_dir_cds;
+    use std::path::Path;
+
+    #[test]
+    fn own_folder_cds_become_the_folder() {
+        let p = Path::new("/r/ops/run.sh");
+        for cd in [
+            "cd \"${0:A:h}\"",
+            "cd ${0:h}",
+            "cd \"${0%/*}\"",
+            "cd \"$(dirname \"$0\")\"",
+            "cd -- \"$(dirname -- \"${BASH_SOURCE[0]}\")\"",
+            "pushd \"$(dirname \"${0}\")\"",
+        ] {
+            let out = own_dir_cds(&format!("set -e\n{cd} && ls ../x\n"), p);
+            assert!(out.contains(" '/r/ops' && ls ../x"), "{cd}: {out}");
+        }
+        assert!(own_dir_cds("cd \"$(dirname \"$0\")\" || exit 1", p).starts_with("cd '/r/ops' ||"));
+        // Other folders, relative paths and folders with a quote are left alone.
+        for t in [
+            "cd \"$HOME\"",
+            "cd \"$(dirname \"$1\")\"",
+            "echo \"${0:A:h}\"",
+        ] {
+            assert_eq!(own_dir_cds(t, p), t);
+        }
+        assert_eq!(
+            own_dir_cds("cd \"${0:A:h}\"", Path::new("run.sh")),
+            "cd \"${0:A:h}\""
+        );
+        assert_eq!(
+            own_dir_cds("cd \"${0:A:h}\"", Path::new("/r/it's/run.sh")),
+            "cd \"${0:A:h}\""
+        );
+    }
 }
 
 #[cfg(test)]
