@@ -360,20 +360,30 @@ fn hook_sends_on_start_and_on_a_repository_change_only_when_enabled() {
 }
 
 /// Claude Code leaves `OTEL_*` out of a hook's environment: the endpoint and log-export settings then come from its
-/// user settings file, and the managed settings win over it.
+/// user settings file, and the managed settings win over it. Only debug builds can point the managed settings at a
+/// test folder, so a release build (CI) checks the user file alone, and skips on a Mac with a real managed policy
+/// rather than send a test event to it. The merge order itself is covered by the unit test.
 #[test]
 fn hook_reads_otel_settings_from_claude_codes_settings_files() {
+    let managed_testable = cfg!(debug_assertions);
+    if !managed_testable && std::path::Path::new("/Library/Application Support/ClaudeCode").exists()
+    {
+        eprintln!("skipped: release build on a Mac with a managed Claude Code policy");
+        return;
+    }
     let (d, cwd) = fake_repo("settings", "git@github.com:Example-Org/Widget.git");
     let (l, port) = listener();
     let (decoy, decoy_port) = listener();
     let cfg = format!("{d}/cfg");
     let managed = format!("{d}/managed");
     std::fs::create_dir_all(format!("{managed}/managed-settings.d")).unwrap();
+    // With a testable managed folder the user file names the decoy and the managed file the real listener.
+    let user_port = if managed_testable { decoy_port } else { port };
     std::fs::write(
         format!("{cfg}/settings.json"),
         serde_json::json!({"env": {
             "OTEL_LOGS_EXPORTER": "otlp",
-            "OTEL_EXPORTER_OTLP_ENDPOINT": format!("http://127.0.0.1:{decoy_port}"),
+            "OTEL_EXPORTER_OTLP_ENDPOINT": format!("http://127.0.0.1:{user_port}"),
             "OTEL_RESOURCE_ATTRIBUTES": "team.id=user",
         }})
         .to_string(),
@@ -400,16 +410,18 @@ fn hook_reads_otel_settings_from_claude_codes_settings_files() {
         &env,
     );
     assert_eq!(o.code, 0);
-    let req = next_request(&l, Duration::from_secs(30)).expect("an event to the managed endpoint");
+    let req = next_request(&l, Duration::from_secs(30)).expect("an event from the settings files");
     assert_eq!(req.path, "/v1/logs");
     let rl = &req.body["resourceLogs"][0];
     assert!(
         attrs(&rl["resource"]["attributes"]).contains(&("team.id".to_string(), "user".to_string()))
     );
-    assert!(
-        next_request(&decoy, Duration::from_millis(500)).is_none(),
-        "the managed endpoint wins"
-    );
+    if managed_testable {
+        assert!(
+            next_request(&decoy, Duration::from_millis(500)).is_none(),
+            "the managed endpoint wins"
+        );
+    }
     // Without the log exporter in any of them, nothing is sent.
     std::fs::write(format!("{cfg}/settings.json"), "{}").unwrap();
     let (o, _) = run_hook(
