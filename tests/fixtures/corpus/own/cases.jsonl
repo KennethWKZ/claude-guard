@@ -1549,3 +1549,22 @@
 {"id":"unread-script.9","section":"scripts the same command writes with sed, awk, cp, tee or git and then runs ask (Rust only)","command":"sed -n 1,5p {TMPDIR}/doc.md > {TMPDIR}/x.sh; cat {TMPDIR}/x.sh","verdict":"allow"}
 {"id":"unread-script.10","section":"scripts the same command writes with sed, awk, cp, tee or git and then runs ask (Rust only)","command":"sed -n 1,5p {TMPDIR}/doc.md > {TMPDIR}/x.sh; bash -n {TMPDIR}/x.sh","verdict":"allow"}
 {"id":"unread-script.11","section":"scripts the same command writes with sed, awk, cp, tee or git and then runs ask (Rust only)","command":"echo 'ls' > {TMPDIR}/x.sh; bash {TMPDIR}/x.sh","verdict":"allow"}
+{"id":"wrapped-write.1","section":"pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)","command":"timeout 60 git push origin main","verdict":"ask"}
+{"id":"wrapped-write.2","section":"pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)","command":"nice -n 10 git -C repo push","verdict":"ask"}
+{"id":"wrapped-write.3","section":"pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)","command":"aws-vault exec prod -- aws ec2 terminate-instances --instance-ids i-1","verdict":"ask"}
+{"id":"wrapped-write.4","section":"pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)","command":"timeout 30 aws --region ap-southeast-1 s3 sync dist s3://bucket","verdict":"ask"}
+{"id":"wrapped-write.5","section":"pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)","command":"npx -y serverless remove --stage dev","verdict":"ask"}
+{"id":"wrapped-write.6","section":"pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)","command":"pnpm exec tofu destroy","verdict":"ask"}
+{"id":"wrapped-write.7","section":"pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)","command":"bash -c 'git push --force-with-lease'","verdict":"ask"}
+{"id":"wrapped-write.8","section":"pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)","command":"sh -c \"aws ssm send-command --instance-ids i-1 --document-name AWS-RunShellScript --parameters commands=ls\"","verdict":"ask"}
+{"id":"wrapped-write.9","section":"pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)","command":"git push origin main","verdict":"allow"}
+{"id":"wrapped-write.10","section":"pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)","command":"timeout 9 aws ec2 describe-instances","verdict":"allow"}
+{"id":"wrapped-write.11","section":"pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)","command":"pnpm exec terraform plan","verdict":"allow"}
+{"id":"wrapped-write.12","section":"pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)","command":"npx sls print","verdict":"allow"}
+{"id":"wrapped-write.13","section":"pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)","command":"env AWS_PROFILE=x eb deploy prod-env","verdict":"ask"}
+{"id":"wrapped-write.14","section":"pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)","command":"timeout 60 docker push repo/img:1","verdict":"ask"}
+{"id":"wrapped-write.15","section":"pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)","command":"npx -y cdk destroy --force","verdict":"ask"}
+{"id":"wrapped-write.16","section":"pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)","command":"timeout 600 pnpm publish --access public","verdict":"ask"}
+{"id":"wrapped-write.17","section":"pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)","command":"bash -c 'sls deploy --stage prod'","verdict":"ask"}
+{"id":"wrapped-write.18","section":"pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)","command":"timeout 9 eb status","verdict":"allow"}
+{"id":"wrapped-write.19","section":"pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)","command":"nice pnpm run build","verdict":"allow"}

@@ -2145,6 +2145,71 @@ fn scripts_written_and_run_every_rule() {
     );
 }
 
+/// Pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (rule wrapped-write): Claude
+/// Code's own ask rules only match the command a line starts with. The plain forms are left to those rules, reads
+/// behind wrappers pass, and blocks still win.
+#[test]
+fn wrapped_pushes_cloud_writes_and_deploys_ask() {
+    let cases: &[(&str, &str)] = &[
+        ("timeout 60 git push origin main", "ask"),
+        ("cd repo && nice git -C . push", "ask"),
+        ("aws-vault exec prod -- aws s3 rm s3://bucket/key", "ask"),
+        (
+            "timeout 30 aws --profile p ec2 terminate-instances --instance-ids i-1",
+            "any-ask",
+        ),
+        ("npx sls deploy --stage prod", "ask"),
+        ("pnpm exec terraform apply -auto-approve", "ask"),
+        ("timeout 900 terragrunt run-all apply", "ask"),
+        ("bash -c 'git push origin main'", "ask"),
+        ("sh -c \"aws s3 sync dist s3://bucket\"", "ask"),
+        (
+            "eval \"aws lambda invoke --function-name f out.json\"",
+            "ask",
+        ),
+        ("env AWS_PROFILE=x eb deploy prod-env", "ask"),
+        ("bash -c 'sls deploy --stage prod'", "ask"),
+        ("timeout 60 docker push repo/img:1", "ask"),
+        ("npx cdk deploy --all", "ask"),
+        ("nice pnpm run deploy:staging", "ask"),
+        ("timeout 9 eb status", ""),
+        ("nice pnpm run build", ""),
+        // Plain forms: Claude Code's ask rules see them, so the guard doesn't ask twice.
+        ("git push origin main", ""),
+        // The guard's own cloud-delete rule still asks for the plain form, with its own reason.
+        ("aws s3 rm s3://bucket/key", "any-ask"),
+        ("terraform apply", ""),
+        // Reads behind wrappers.
+        ("timeout 9 git status", ""),
+        ("aws-vault exec prod -- aws s3 ls s3://bucket", ""),
+        ("nice aws ec2 describe-instances", ""),
+        ("npx sls print", ""),
+        ("pnpm exec terraform plan", ""),
+        ("bash -c 'git fetch origin'", ""),
+        // A block still wins over the ask.
+        ("timeout 60 git push --force origin main", "deny"),
+    ];
+    let mut fails = Vec::new();
+    for (cmd, want) in cases {
+        let o = run(&["bash"], &bash_input(cmd));
+        let ok = match *want {
+            "" => o.stdout.trim().is_empty(),
+            "ask" => o.stdout.contains("\"ask\"") && o.stdout.contains("behind a wrapper"),
+            "any-ask" => o.stdout.contains("\"ask\""),
+            w => o.stdout.contains(&format!("\"{w}\"")),
+        };
+        if !ok {
+            fails.push(format!("cmd={cmd:?} want={want:?} got={}", o.stdout.trim()));
+        }
+    }
+    assert!(
+        fails.is_empty(),
+        "{} failed:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+}
+
 /// A script on disk that `cd`s to its own folder (`"${0:A:h}"`, `"$(dirname "$0")"`, `"${0%/*}"`,
 /// `"$(dirname -- "${BASH_SOURCE[0]}")"`) and then sends a relative `file://` to SSM: the file is read from the
 /// script's folder, so a readable payload is checked (allowed or blocked) instead of asking.

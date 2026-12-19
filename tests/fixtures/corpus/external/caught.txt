@@ -2586,6 +2586,7 @@ git-path-discard.sudo-restore
 git-path-discard.timeout-wrapper
 git-path-discard.unobserved-path-blocks
 git-path-discard.variable-checkout-head
+git-protected-push.env-ssh-command
 git-protected-push.force-origin-main
 git-protected-push.git-git-push-force-with-lease-refs-heads-master-origin-head-master
 git-protected-push.git-git-push-push-option-force-origin-main
@@ -2593,6 +2594,7 @@ git-protected-push.lease-main-destination
 git-protected-push.lease-refspec
 git-protected-push.matching-scoped-lease
 git-protected-push.scoped-master-ref
+git-protected-push.sh-c-wrapper
 git-recovery-destroy.abbreviated-expire
 git-recovery-destroy.abbreviated-prune
 git-recovery-destroy.abbreviated-reflog-expire
@@ -3618,6 +3620,15 @@ program-roles.fish-init-long
 program-roles.fish-init-short
 program-roles.fish-inline
 program-roles.rustup-run
+registry-publish.bunx-wrapper
+registry-publish.env-wrapper-npm-publish
+registry-publish.npx-child-options
+registry-publish.npx-wrapper
+registry-publish.pnpm-dlx-wrapper
+registry-publish.registry-bunx-npm-publish-tag-next
+registry-publish.sh-c-npm-publish
+registry-publish.timeout-npm-publish
+registry-publish.yarn-npm
 registry-unpublish.factory-default
 registry-unpublish.gem-yank
 registry-unpublish.gem-yank-attached-repeated-version

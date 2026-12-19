@@ -63,7 +63,8 @@
 //!     `fetch().then(eval)`), decoded or clipboard content run (`base64 -d | sh`, `eval "$(pbpaste)"`), and hidden
 //!     Unicode characters (bidi controls; zero-width ones outside quotes) (`unseen`); printing a secret-looking
 //!     variable (`fetch_env`); a script the command writes with sed, awk, cp, tee, `git show` or `sed -i` and then
-//!     runs, since its text is unknown until it runs (`unread_script_ask`);
+//!     runs, since its text is unknown until it runs (`unread_script_ask`); a push, cloud write or deploy behind a
+//!     wrapper or in a string it runs, which Claude Code's own ask rules miss (`wrapped_writes`);
 //!   - database commands that lose data: SQL `DROP`, `TRUNCATE`, `DELETE` with no or an always-true `WHERE` and
 //!     `ALTER TABLE … DROP COLUMN` read from a client's arguments, stdin and `.sql` files, Mongo `dropDatabase()` and
 //!     `deleteMany({})`, `dropdb`, `migrate:fresh`, `rails db:drop`, cloud database deletes; not
@@ -141,6 +142,7 @@ mod shellvals;
 mod ssm;
 mod unseen;
 mod values;
+mod wrapped_writes;
 mod wrappers;
 mod zsh_modifier;
 
@@ -4420,6 +4422,12 @@ fn check_mode(
         if let Some(r) = unread_script_ask(&raw_segs, &heredocs, &runs) {
             note_ask(r);
         }
+        // A push, cloud write or deploy behind a wrapper or in a string it runs: Claude Code's ask rules miss those.
+        if !ssm::server_mode() {
+            if let Some(r) = raw_segs.iter().find_map(|rs| wrapped_writes::ask(rs)) {
+                note_ask(r);
+            }
+        }
         // Interpreter scripts on disk (`python3 x.py`, `node x.js`, `./x.rb`): the commands their code runs.
         for (i, rs) in raw_segs.iter().enumerate() {
             let h = home_of(raw_homes.get(i).cloned().flatten());
@@ -5185,6 +5193,8 @@ pub fn rule_of(reason: &str) -> &'static str {
         "hidden-payload"
     } else if r.starts_with(UNREAD_SCRIPT_REASON) {
         "unread-script"
+    } else if r.starts_with(wrapped_writes::REASON) {
+        "wrapped-write"
     } else if r.starts_with(unseen::CHARS_REASON) {
         "hidden-chars"
     } else if r.starts_with(lookalike::REASON) {
