@@ -493,7 +493,9 @@ fn sender_uses_the_logs_endpoint_and_skips_the_send_when_the_helper_fails() {
     let generic = format!("http://127.0.0.1:{}", closed_port());
     let helper = format!("{d}/helper.sh");
     write_exe(&helper, "#!/bin/sh\necho 'not json'\nexit 3\n");
+    // HOME is the test folder: a successful send writes the sender's record under it.
     let env = [
+        ("HOME", d.as_str()),
         ("OTEL_EXPORTER_OTLP_ENDPOINT", generic.as_str()),
         ("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", logs.as_str()),
     ];
@@ -505,6 +507,15 @@ fn sender_uses_the_logs_endpoint_and_skips_the_send_when_the_helper_fails() {
     assert_eq!(req.path, "/custom/logs");
     let rec = &req.body["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0];
     assert_eq!(rec["timeUnixNano"], "1");
+    let record = format!("{d}/.local/state/claude-guard/otel-repo/s");
+    let t = Instant::now();
+    while std::fs::read_to_string(&record).ok().as_deref() != Some("none") {
+        assert!(
+            t.elapsed() < Duration::from_secs(15),
+            "no record under the test HOME"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     // A failing helper (no auth, so no request), nothing listening, a gRPC protocol, bad payloads: quiet, exit 0.
     for (payload, extra) in [
