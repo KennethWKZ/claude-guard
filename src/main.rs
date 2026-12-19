@@ -13,9 +13,7 @@
 //!                         UserPromptSubmit guard (was guard-prompt.py; --strict for GraphMind's prompt hook)
 //!   claude-guard web pre|post [--policy F] [--log F] [--guard F] [--terms F]
 //!                         PreToolUse/PostToolUse web guard (was web-guard.sh + web-guard.py)
-//!   claude-guard session-name   UserPromptSubmit/SessionStart naming hook (was session-name-from-title.sh); with
-//!                         CLAUDE_GUARD_OTEL_REPO=1 it also starts `otel-repo-send` (internal, detached), which sends
-//!                         the session's repository to the OpenTelemetry logs endpoint
+//!   claude-guard session-name   UserPromptSubmit/SessionStart naming hook (was session-name-from-title.sh)
 //!   claude-guard repo pre-bash [--crash-log F]
 //!                         PreToolUse Bash guards a repo configures in .claude/repo-guard.json (was a repo's Python hooks)
 //!   claude-guard repo pre-bash --shadow --reference F [--reference F ...] [--log F]
@@ -49,7 +47,6 @@ mod husky;
 mod jqlite;
 mod keyfiles;
 mod logfile;
-mod otel_repo;
 mod prompt;
 mod pwd;
 mod pyfs;
@@ -109,9 +106,8 @@ fn usage() -> ! {
     std::process::exit(64);
 }
 
-/// Subcommands Claude Code runs as hooks, and the detached sender one of them starts: their panics print nothing
-/// (`quiet_panic::quiet_everywhere`).
-const HOOKS: [&str; 9] = [
+/// Subcommands Claude Code runs as hooks: their panics print nothing (`quiet_panic::quiet_everywhere`).
+const HOOKS: [&str; 8] = [
     "bash",
     "read",
     "husky",
@@ -120,7 +116,6 @@ const HOOKS: [&str; 9] = [
     "session-name",
     "repo",
     "worktree",
-    otel_repo::SEND_SUBCOMMAND,
 ];
 
 fn main() {
@@ -309,9 +304,6 @@ fn main() {
         print!("{}", web::list_hosts());
         return;
     }
-    if cmd == otel_repo::SEND_SUBCOMMAND && args.len() == 1 {
-        std::process::exit(otel_repo::send_main());
-    }
     if !["bash", "read", "husky", "prompt", "web", "session-name"].contains(&cmd) {
         usage();
     }
@@ -367,12 +359,7 @@ fn main() {
     if cmd == "session-name" && rest.is_empty() {
         let input = hookio::read_stdin();
         let line = session_name::decide(&input, &session_name::registry_dir());
-        let code = session_name::emit(&line);
-        if otel_repo::enabled() {
-            // After the hook's own line is out, so the repo event can't change or hold it up.
-            let _ = quiet_panic::guarded(|| otel_repo::hook(&input));
-        }
-        std::process::exit(code);
+        std::process::exit(session_name::emit(&line));
     }
     if cmd == "web" {
         let opts = web::Options::parse(rest);

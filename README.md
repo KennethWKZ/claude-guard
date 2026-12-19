@@ -28,7 +28,7 @@ Claude Code's sandbox and permission rules, not instead of them. See [What it do
 | `claude-guard prompt` | UserPromptSubmit | Blocks prompts holding secrets or Malaysian IC numbers; warns on names from your list | allows with a warning (fail open) |
 | `claude-guard web pre` / `post` | PreToolUse / PostToolUse on fetch tools | `pre` denies canary, callback and cloud-metadata URLs and URLs carrying data; `post` flags hidden instructions in what came back | allows with a warning (fail open) |
 | `claude-guard husky` | PostToolUse `Bash\|EnterWorktree`, SessionStart | Copies husky's `.husky/_` (and GraphMind's git hooks) into new git worktrees | nothing more copied, logged; never blocks |
-| `claude-guard session-name` | UserPromptSubmit, SessionStart | Names an unnamed session from Claude's own title for it; optionally tags Claude Code's OpenTelemetry export with the session's repository (see below) | prints nothing |
+| `claude-guard session-name` | UserPromptSubmit, SessionStart | Names an unnamed session from Claude's own title for it | prints nothing |
 | `claude-guard repo pre-bash` | PreToolUse `Bash`, in one repo | Guards a repo configures in its own `.claude/repo-guard.json`: the Logs Insights cost guard (raw `aws logs start-query`, and Python that starts queries without the repo's guard module) and, for repos where sessions share one working tree, the shared-tree guard (git outside the commit queue, history and branch moves, discards, shell and interpreter writes to locked folders, the write ledger) | allows, logs one line (blocks once the repo opts in) |
 | `claude-guard repo pre-edit` | PreToolUse `Edit\|MultiEdit\|Write\|NotebookEdit`, in one repo | Refuses Claude's edits to files the repo's scripts own (generated files, a script-written ledger), matched case-insensitively against the configured patterns | allows, logs one line |
 | `claude-guard repo edit-lock pre\|post` | PreToolUse and PostToolUse `Edit\|MultiEdit\|Write`, in one repo | Makes Claude's edits to the repo's locked folders take the same per-file lock its scripts take (as a short lease), then records the write in the repo's write ledger and the session's post-read record | allows, logs one line |
@@ -429,54 +429,6 @@ such container: nothing happens on removal.
 A session that still has its default `<folder>-<hex>` name gets one made from Claude's latest title for the
 conversation (lowercase words joined by hyphens, at most 4 words and 29 characters). A session already named is left
 alone. If another live session holds the same name, this one gets a suffix.
-
-#### Repository tag for OpenTelemetry (optional)
-
-Claude Code's [OpenTelemetry export](https://docs.anthropic.com/en/docs/claude-code/monitoring-usage) doesn't say
-which git repository a session works in. With `CLAUDE_GUARD_OTEL_REPO=1` in the environment Claude Code passes to
-hooks (for example the `env` block of `~/.claude/settings.json`), `session-name` also sends a `repo_context` log
-event to the same OTLP endpoint: on every SessionStart, and on UserPromptSubmit when the repository differs from the
-last one the collector took for that session (the sender records it in `~/.local/state/claude-guard/otel-repo/` after
-a 2xx answer, so a failed send is retried on the next prompt; records older than a week are dropped). Join Claude Code's own events to it by `session.id`. What the hook prints
-doesn't change.
-
-It sends only while Claude Code's own log export is on: `CLAUDE_CODE_ENABLE_TELEMETRY=1`, `otlp` in
-`OTEL_LOGS_EXPORTER`, and `OTEL_SDK_DISABLED` not `true`.
-
-Claude Code doesn't pass `OTEL_*` variables to hooks. So an `OTEL_*` setting that isn't in the hook's environment is
-read from the `env` blocks of Claude Code's own settings files: `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json`, then
-IT's managed `/Library/Application Support/ClaudeCode/managed-settings.json` and `managed-settings.d/*.json` (in name
-order), a later file winning. A project's `.claude/settings.json` is never read for them.
-
-| Variable | What it does |
-| --- | --- |
-| `CLAUDE_GUARD_OTEL_REPO` | `1` turns it on; anything else, or unset, sends nothing and starts nothing |
-| `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` | Full URL to post to; else `OTEL_EXPORTER_OTLP_ENDPOINT` + `/v1/logs`. Neither set: nothing is sent. https, or http only to `localhost`, `127.0.0.1` or `[::1]` (the request carries auth headers); when `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL` (or `OTEL_EXPORTER_OTLP_PROTOCOL`) is `grpc`, nothing is sent |
-| `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_LOGS_HEADERS` | Request headers in the OpenTelemetry format (`key=value,key2=value2`, values percent-decoded); the logs ones win |
-| `CLAUDE_GUARD_OTEL_HEADERS_HELPER` | Absolute path (`~/` allowed) to a program that prints a JSON object of string headers, as Claude Code's `otelHeadersHelper` does; run on every send, 20 s at most (the sender is detached, so this holds nothing up), its headers win. If it fails, times out or prints no JSON object, nothing is sent |
-| `OTEL_RESOURCE_ATTRIBUTES` | Added to the event's resource (`key=value,...`, values percent-decoded); `service.name` is always `claude-code` |
-| `CLAUDE_GUARD_OTEL_REPO_OWNERS` | Comma list of owners (any case) to name; a repository of any other owner is reported as `other`. Unset or blank: every repository is `other`; `*` names every owner |
-
-The event is an OTLP/HTTP JSON log record: scope `claude-guard`, severity INFO, an empty body, `timeUnixNano` the
-moment the hook ran, and the attributes `event.name` = `repo_context`, `session.id`, `vcs.repository.name` and
-`claude_guard.trigger` (`SessionStart`, or `UserPromptSubmit` when the repository changed). `vcs.repository.name` is the `owner/name` of the
-`origin` remote of the repository holding the session's folder (lowercase, from https, `ssh://`, `git@host:` and ssh-alias URLs, linked worktrees and submodules
-included; for `group/sub/name` the owner is `group`), `other` for an owner outside `CLAUDE_GUARD_OTEL_REPO_OWNERS` or
-an `origin` that isn't a hosted repository, and `none` outside a repository or without an `origin`.
-
-The hook reads a few small files (regular files of at most 64 KB; anything else is skipped) and starts `claude-guard otel-repo-send` in its own session, then returns; it never waits
-on the network. The sender posts through `/usr/bin/curl` with a 5 s limit and no retries, feeding it the URL, headers
-and body on stdin so none of them shows in the process list. It prints nothing and logs nothing, whatever fails, so a
-header value can't end up in a log. The sender sends only what the hook could have built (a session id of letters,
-digits and `-`, one of the two triggers, and `owner/name`, `other` or `none`), whoever runs it.
-
-Privacy: the event holds the repository name, the session id and the trigger, never a prompt, file, branch or path.
-Set `CLAUDE_GUARD_OTEL_REPO_OWNERS` to your organisations; every other repository, personal ones included, is sent as
-`other`. Like Claude
-Code's own telemetry settings, the `CLAUDE_GUARD_OTEL_*` variables can come from a repository's
-`.claude/settings.json` `env` once you trust that folder (a managed value wins over it), which could run another
-helper; review a repository's settings before trusting it. The endpoint can't come from there: `OTEL_*` settings are
-read only from your own and the managed settings files.
 
 ### `claude-guard repo pre-bash`
 
