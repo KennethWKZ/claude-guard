@@ -6223,3 +6223,96 @@ fn env_block_reason_says_plain_rm_works() {
         );
     }
 }
+
+/// A wait loop in the main session's foreground is denied; in the background, in a subagent, as a lock wait or a
+/// `while read` loop it passes.
+#[test]
+fn foreground_wait_loops_are_denied() {
+    let input = |cmd: &str, background: Option<bool>, agent: Option<&str>| {
+        let mut v = serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}});
+        if let Some(b) = background {
+            v["tool_input"]["run_in_background"] = serde_json::json!(b);
+        }
+        if let Some(a) = agent {
+            v["agent_id"] = serde_json::json!(a);
+        }
+        v.to_string()
+    };
+    let decision = |o: &Out| {
+        serde_json::from_str::<serde_json::Value>(&o.stdout).map_or_else(
+            |_| "allow".to_string(),
+            |v| {
+                v["hookSpecificOutput"]["permissionDecision"]
+                    .as_str()
+                    .unwrap_or("allow")
+                    .to_string()
+            },
+        )
+    };
+    let wait = "until grep -q '^exit' /tmp/run.log; do sleep 30; done; tail -1 /tmp/run.log";
+    let cases: &[(&str, Option<bool>, Option<&str>, &str)] = &[
+        (wait, None, None, "deny"),
+        (wait, Some(false), None, "deny"),
+        (wait, Some(true), None, "allow"),
+        (wait, None, Some("a0b5c18b966c168bf"), "allow"),
+        (wait, None, Some(""), "deny"),
+        (
+            "while true; do curl -fs localhost:3000 && break; sleep 2; done",
+            None,
+            None,
+            "deny",
+        ),
+        (
+            "bash <<'EOF'\nuntil [ -f x ]; do sleep 1; done\nEOF",
+            None,
+            None,
+            "deny",
+        ),
+        (
+            "L=/tmp/e2e.lock; until mkdir \"$L\" 2>/dev/null; do sleep 20; done; rmdir \"$L\"",
+            None,
+            None,
+            "allow",
+        ),
+        (
+            "while read -r f; do sleep 1; echo \"$f\"; done < list.txt",
+            None,
+            None,
+            "allow",
+        ),
+        ("for i in 1 2 3; do sleep 1; done", None, None, "allow"),
+        ("sleep 5; echo done", None, None, "allow"),
+        (
+            "cat > w.sh <<'EOF'\nuntil [ -f x ]; do sleep 1; done\nEOF",
+            None,
+            None,
+            "allow",
+        ),
+        (
+            "git commit -m \"while waiting, sleep\"",
+            None,
+            None,
+            "allow",
+        ),
+        // A block still wins: its reason is the one shown.
+        ("until sudo true; do sleep 1; done", None, None, "deny"),
+    ];
+    let mut fails = Vec::new();
+    for (cmd, bg, agent, want) in cases {
+        let o = run(&["bash"], &input(cmd, *bg, *agent));
+        if decision(&o) != *want {
+            fails.push(format!(
+                "want {want} :: {cmd:?} bg={bg:?} agent={agent:?} -> {}",
+                o.stdout
+            ));
+        }
+    }
+    let o = run(&["bash"], &input(wait, None, None));
+    assert!(o.stdout.contains("run_in_background: true"), "{}", o.stdout);
+    assert!(
+        fails.is_empty(),
+        "{} failed:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+}

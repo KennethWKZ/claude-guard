@@ -1755,6 +1755,16 @@ fn known_difference(
             return Some("wrapped-write-rule");
         }
     }
+    // The foreground wait-loop block is Rust only (added after the port), so the reference allowed the command.
+    if (reference.code == 0 || (reference.code == 2 && reference.stdout.is_empty()))
+        && reference.stdout.is_empty()
+        && rust.code == 0
+        && rust
+            .stdout
+            .contains("a wait loop (until/while with sleep) runs in the foreground")
+    {
+        return Some("foreground-wait-rule");
+    }
     // Strings run as commands (`bash -c`, eval, here-strings, `source <(echo ...)`, `echo ... | bash`) are checked
     // with every rule in Rust (pip included); Python read each as one word. Rust checks them only after the rest
     // of the command passed, so the difference is always Python letting through (allow, or block-pip's exit 2)

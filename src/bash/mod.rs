@@ -142,6 +142,7 @@ mod shellvals;
 mod ssm;
 mod unseen;
 mod values;
+mod waiter;
 mod wrapped_writes;
 mod wrappers;
 mod zsh_modifier;
@@ -5212,6 +5213,8 @@ pub fn rule_of(reason: &str) -> &'static str {
         "unread-script"
     } else if r.starts_with(wrapped_writes::REASON) {
         "wrapped-write"
+    } else if r.starts_with(waiter::REASON) {
+        "foreground-wait"
     } else if r.starts_with(unseen::CHARS_REASON) {
         "hidden-chars"
     } else if r.starts_with(lookalike::REASON) {
@@ -5429,6 +5432,20 @@ pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
                 return Verdict::Deny {
                     reason: format!("guard-bash: {}", crash_reason(crash_log, &e)),
                     crash: true,
+                };
+            }
+        }
+    }
+    // A wait loop in the main session's foreground: once past the 10-minute limit it runs on in the background and
+    // gets duplicated. Subagents are left alone.
+    let subagent = matches!(obj.get("agent_id"), Some(Value::String(id)) if !id.is_empty());
+    let background = matches!(ti.get("run_in_background"), Some(Value::Bool(true)));
+    if !subagent && !background {
+        if let Value::String(c) = &command {
+            if let Ok(Some(reason)) = quiet_panic::guarded(|| waiter::reason(c)) {
+                return Verdict::Deny {
+                    reason: format!("guard-bash: {reason}"),
+                    crash: false,
                 };
             }
         }

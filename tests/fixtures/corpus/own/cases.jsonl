@@ -456,7 +456,7 @@
 {"id":"fork-bomb.12","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"f(){ echo hi; }; f","verdict":"allow"}
 {"id":"fork-bomb.13","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"build(){ make && make test; }; build","verdict":"allow"}
 {"id":"fork-bomb.14","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"while true; do work & wait; done","verdict":"allow"}
-{"id":"fork-bomb.15","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"while true; do sleep 1; done","verdict":"allow"}
+{"id": "fork-bomb.15", "section": "fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)", "command": "while true; do sleep 1; done", "verdict": "block"}
 {"id":"fork-bomb.16","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"for f in a.log b.log; do gzip \"$f\" & done; wait","verdict":"allow"}
 {"id":"fork-bomb.17","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"server & sleep 2 && curl localhost:8080","verdict":"allow"}
 {"id":"fork-bomb.18","section":"fork bombs are blocked; recursion that waits, and loops that wait for their jobs, are not (Rust only)","command":"retry(){ \"$@\" || { sleep 1; retry \"$@\"; }; }; retry make","verdict":"allow"}
@@ -1586,3 +1586,9 @@
 {"id": "wrapped-write.35", "section": "pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)", "command": "cat <<'EOF' | sh\nterraform apply\nEOF", "verdict": "ask"}
 {"id": "wrapped-write.36", "section": "pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)", "command": "echo 'git status' | sh", "verdict": "allow"}
 {"id": "wrapped-write.37", "section": "pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)", "command": "cat <<'EOF' > notes.md\ngit push\nEOF", "verdict": "allow"}
+{"id": "foreground-wait.1", "section": "a wait loop (until/while with sleep) in the foreground is denied (Rust only)", "command": "until grep -q '^exit' /tmp/run.log; do sleep 30; done", "verdict": "block"}
+{"id": "foreground-wait.2", "section": "a wait loop (until/while with sleep) in the foreground is denied (Rust only)", "command": "while ! curl -fs localhost:3000 >/dev/null; do sleep 2; done", "verdict": "block"}
+{"id": "foreground-wait.3", "section": "a wait loop (until/while with sleep) in the foreground is denied (Rust only)", "command": "until s=$(gh run view 1 --json status -q .status) && [ \"$s\" = completed ]; do sleep 20; done; echo \"$s\"", "verdict": "block"}
+{"id": "foreground-wait.4", "section": "a wait loop (until/while with sleep) in the foreground is denied (Rust only)", "command": "L=/tmp/e2e.lock; until mkdir \"$L\" 2>/dev/null; do sleep 20; done; rmdir \"$L\"", "verdict": "allow"}
+{"id": "foreground-wait.5", "section": "a wait loop (until/while with sleep) in the foreground is denied (Rust only)", "command": "while read -r f; do sleep 1; echo \"$f\"; done < list.txt", "verdict": "allow"}
+{"id": "foreground-wait.6", "section": "a wait loop (until/while with sleep) in the foreground is denied (Rust only)", "command": "for i in 1 2 3; do sleep 1; done", "verdict": "allow"}
