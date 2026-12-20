@@ -6390,6 +6390,15 @@ fn git_push_by_target() {
         ("git push origin --follow-tags", "ask"),
         ("git push --all", "ask"),
         ("git push origin $BR", "ask"),
+        ("git push origin ${H}:refs/heads/feature-x", "allow"),
+        ("git push origin \"${H}\":feature/x", "allow"),
+        ("git push origin \"$H\":refs/heads/hotfix/y", "allow"),
+        ("git push origin ${H}:refs/heads/master", "ask"),
+        ("git push origin ${H}:develop", "ask"),
+        ("git push origin ${H}:refs/tags/v9", "ask"),
+        ("git push origin feature/x:${B}", "ask"),
+        ("git push origin ${H}:", "ask"),
+        ("git push origin ${H}", "ask"),
         ("git checkout master && git push", "ask"),
         ("git push origin --delete master", "deny"),
         ("git push origin :develop", "deny"),
@@ -6402,6 +6411,14 @@ fn git_push_by_target() {
         if decision(&o) != *want {
             fails.push(format!("want {want} :: {cmd:?} -> {}", o.stdout));
         }
+    }
+    // A readable destination is judged as a deploy push, not as an unknown target.
+    let o = run(&["bash"], &input("git push origin ${H}:refs/heads/master"));
+    if !o.stdout.contains("pushes to a deploy branch") {
+        fails.push(format!(
+            "deploy reason for ${{H}}:refs/heads/master -> {}",
+            o.stdout
+        ));
     }
     git(&repo, &["checkout", "-q", "master"]);
     for (cmd, want) in [("git push", "ask"), ("git push origin HEAD", "ask")] {
@@ -6611,6 +6628,66 @@ fn rtk_runs_the_command_after_it() {
         o.code,
         o.stdout
     );
+    assert!(
+        fails.is_empty(),
+        "{} failed:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+}
+
+/// A `)` that closes `<(…)` or `>(…)` doesn't end the command: the words after it are still its arguments
+/// (`comm -23 <(sort b) live.txt` reads `live.txt`, it doesn't run it), and they are still checked.
+#[test]
+fn process_substitution_close_keeps_the_command() {
+    let cases: &[(&str, &str)] = &[
+        ("sort a > live.txt; comm -23 <(sort b) live.txt", "allow"),
+        (
+            "sort a > live.txt; wc -l < live.txt; comm -23 <(sort ips.txt) live.txt",
+            "allow",
+        ),
+        ("sort a > f; diff <(sort b | uniq) f", "allow"),
+        ("sort a > f; diff <(sort b) <(sort c) f", "allow"),
+        ("sort a > f; tee >(wc -l) < f > g", "allow"),
+        ("diff <(sort a) .env", "deny"),
+        ("diff <(sort a | uniq) .env", "deny"),
+        ("comm <(sort a) f; sudo ls", "deny"),
+        ("diff <(sort a) f && sudo ls", "deny"),
+        (
+            "printf 'git push origin master' > s.sh; comm <(sort a) s.sh; bash s.sh",
+            "any-ask",
+        ),
+    ];
+    let mut fails = Vec::new();
+    for (cmd, want) in cases {
+        let o = run(&["bash"], &bash_input(cmd));
+        let got = serde_json::from_str::<serde_json::Value>(&o.stdout).map_or_else(
+            |_| {
+                if o.code == 2 {
+                    "deny".to_string()
+                } else {
+                    "allow".to_string()
+                }
+            },
+            |v| {
+                v["hookSpecificOutput"]["permissionDecision"]
+                    .as_str()
+                    .unwrap_or("allow")
+                    .to_string()
+            },
+        );
+        let ok = if *want == "any-ask" {
+            got != "allow"
+        } else {
+            got == *want
+        };
+        if !ok {
+            fails.push(format!(
+                "want {want} got {got} :: {cmd:?} -> {} {}",
+                o.stdout, o.stderr
+            ));
+        }
+    }
     assert!(
         fails.is_empty(),
         "{} failed:\n{}",

@@ -649,10 +649,13 @@ pub(super) fn push_target(seg: &[String], dirs: &[String], switches: bool) -> Op
         if spec == "tag" {
             return ask(format!("tag {}", operands.get(k + 1).unwrap_or(&"")));
         }
-        if spec.contains(['$', '`', '*', '?', '[']) {
+        let unreadable = |s: &str| s.contains(['$', '`', '*', '?', '[']);
+        let (src, dst) = spec.split_once(':').unwrap_or((spec, spec));
+        // `${H}:refs/heads/master`: the destination alone says where it lands.
+        if unreadable(dst) || dst.is_empty() && unreadable(src) {
             return unknown(&format!("refspec {spec}"));
         }
-        let (src, dst) = spec.split_once(':').unwrap_or((spec, spec));
+        let src_read = !unreadable(src);
         if switches && (src == "HEAD" || dst == "HEAD") {
             return unknown("HEAD after a checkout or switch in the same command");
         }
@@ -684,7 +687,7 @@ pub(super) fn push_target(seg: &[String], dirs: &[String], switches: bool) -> Op
                     .is_none()
             })
         };
-        if !src.is_empty() && !src.starts_with("refs/") && !delete && is_tag(src) {
+        if src_read && !src.is_empty() && !src.starts_with("refs/") && !delete && is_tag(src) {
             return ask(format!("tag {src}"));
         }
         let gone = delete || (src.is_empty() && spec.contains(':'));

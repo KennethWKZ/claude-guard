@@ -1218,9 +1218,29 @@ fn split_simple(tokens: &[String], drop_wrappers: bool) -> Vec<Simple> {
     // Where each open `{` or `(` group's simple commands start, and the groups that just closed.
     let mut open: Vec<usize> = Vec::new();
     let mut closed: Vec<usize> = Vec::new();
+    // Each open `(` separator: `None` for a group, or for a `<(…)`/`>(…)` whose inner command a separator split,
+    // the outer command's words up to that `<(` (`comm <(sort a | uniq) f`: `comm <(`).
+    let mut parens: Vec<Option<Vec<String>>> = Vec::new();
+    // The outer command's words put back after such a `)`; dropped unless more words follow.
+    let mut resumed: Option<usize> = None;
     for t in tokens.iter().chain(std::iter::once(&";".to_string())) {
-        // "\n": an unquoted newline (`shlex::split_lines`) ends a command as `;` does.
-        if (contains(SEPARATORS, t) || t == "\n") && !test_word(&cur, t) {
+        let is_sep = (contains(SEPARATORS, t) || t == "\n") && !test_word(&cur, t);
+        // `comm -23 <(sort b) f`: the `)` closes the substitution and `f` is still an argument of `comm`.
+        if is_sep && t == ")" && open_proc_sub(&cur).is_some() {
+            cur.push(t.clone());
+            resumed = None;
+            continue;
+        }
+        if is_sep && resumed == Some(cur.len()) {
+            cur.clear();
+        }
+        resumed = None;
+        if is_sep && t != ")" {
+            if let Some(at) = open_proc_sub(&cur) {
+                parens.push(Some(cur[..=at].to_vec()));
+            }
+        }
+        if is_sep {
             for w in cur.iter().take_while(|w| contains(KEYWORDS, w)) {
                 match w.as_str() {
                     "{" => open.push(out.len()),
@@ -1267,8 +1287,18 @@ fn split_simple(tokens: &[String], drop_wrappers: bool) -> Vec<Simple> {
             }
             cur.clear();
             match t.as_str() {
-                "(" => open.push(out.len()),
-                ")" => closed.extend(open.pop()),
+                "(" => {
+                    open.push(out.len());
+                    parens.push(None);
+                }
+                ")" => match parens.pop() {
+                    Some(Some(mut outer)) => {
+                        outer.push(t.clone());
+                        resumed = Some(outer.len());
+                        cur = outer;
+                    }
+                    _ => closed.extend(open.pop()),
+                },
                 _ => {}
             }
         } else {
@@ -1276,6 +1306,21 @@ fn split_simple(tokens: &[String], drop_wrappers: bool) -> Vec<Simple> {
         }
     }
     out
+}
+
+/// Index of the last `<(` or `>(` in `words` that no `)` after it closes yet.
+fn open_proc_sub(words: &[String]) -> Option<usize> {
+    let mut opens: Vec<usize> = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        match w.as_str() {
+            "<(" | ">(" => opens.push(i),
+            ")" => {
+                opens.pop();
+            }
+            _ => {}
+        }
+    }
+    opens.pop()
 }
 
 /// The folder `words` moves to when it is exactly `cd DIR` (or `cd -- DIR`, after keywords such as `then`) ended by

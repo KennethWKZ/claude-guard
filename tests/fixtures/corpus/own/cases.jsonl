@@ -1619,3 +1619,10 @@
 {"id": "rtk-wrapper.7", "section": "rtk runs the command after it: every rule sees through it (Rust only)", "command": "rtk git push origin feature/x", "verdict": "allow"}
 {"id": "rtk-wrapper.8", "section": "rtk runs the command after it: every rule sees through it (Rust only)", "command": "rtk git status", "verdict": "allow"}
 {"id": "rtk-wrapper.9", "section": "rtk runs the command after it: every rule sees through it (Rust only)", "command": "rtk gain", "verdict": "allow"}
+{"id": "git-push-target.11", "section": "git push by target: deploy branches and tags ask, deleting protected branches blocks, other branches pass (Rust only)", "command": "git push origin ${H}:refs/heads/feature-x", "verdict": "allow"}
+{"id": "git-push-target.12", "section": "git push by target: deploy branches and tags ask, deleting protected branches blocks, other branches pass (Rust only)", "command": "git push origin ${H}:refs/heads/master", "verdict": "ask"}
+{"id": "git-push-target.13", "section": "git push by target: deploy branches and tags ask, deleting protected branches blocks, other branches pass (Rust only)", "command": "git push origin feature-x:${B}", "verdict": "ask"}
+{"id": "proc-sub-close.1", "section": "A ) closing <(…) or >(…) keeps the command: the words after it are its arguments (Rust only)", "command": "sort a > live.txt; comm -23 <(sort ips.txt) live.txt", "verdict": "allow"}
+{"id": "proc-sub-close.2", "section": "A ) closing <(…) or >(…) keeps the command: the words after it are its arguments (Rust only)", "command": "sort a > f; diff <(sort b | uniq) f", "verdict": "allow"}
+{"id": "proc-sub-close.3", "section": "A ) closing <(…) or >(…) keeps the command: the words after it are its arguments (Rust only)", "command": "diff <(sort a) .env", "verdict": "block"}
+{"id": "proc-sub-close.4", "section": "A ) closing <(…) or >(…) keeps the command: the words after it are its arguments (Rust only)", "command": "comm <(sort a) f; sudo ls", "verdict": "block"}

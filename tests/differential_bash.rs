@@ -1736,6 +1736,11 @@ fn known_difference(
     {
         return Some("zsh-multios-rule");
     }
+    // A `)` closing `<(…)`/`>(…)` keeps the command in Rust only: Python read the words after it as a new command,
+    // so it missed `diff <(sort a) .env` or named other files; Rust is as strict or stricter there.
+    if !rust.stdout.is_empty() && proc_sub_then_words(input) {
+        return Some("proc-sub-close-rule");
+    }
     // The unread-script and wrapped-write asks are Rust only (added after the port); like rust-anything, Python
     // allowed the command or only reached block-pip.
     if (reference.code == 0 || (reference.code == 2 && reference.stdout.is_empty()))
@@ -1856,4 +1861,26 @@ fn known_difference(
         }
     }
     None
+}
+
+/// True if the input's command closes a `<(…)` or `>(…)` and a word follows on the same command (`comm <(sort b) f`).
+fn proc_sub_then_words(input: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(input) else {
+        return false;
+    };
+    let cmd = v["tool_input"]["command"].as_str().unwrap_or("");
+    let mut rest = cmd;
+    while let Some(at) = rest.find(['<', '>']) {
+        rest = &rest[at + 1..];
+        if !rest.starts_with('(') {
+            continue;
+        }
+        if let Some(close) = rest.find(')') {
+            let after = rest[close + 1..].trim_start_matches([' ', '\t']);
+            if after.chars().next().is_some_and(|c| !";&|)\n".contains(c)) {
+                return true;
+            }
+        }
+    }
+    false
 }
