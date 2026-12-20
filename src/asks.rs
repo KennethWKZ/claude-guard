@@ -16,7 +16,6 @@ const MANAGED_DIR: &str = "/Library/Application Support/ClaudeCode/managed-setti
 const LIST_CHARS: usize = 160;
 const TOP: usize = 15;
 
-static SPLIT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&&|\|\||[;|\n()`]|\$\(").unwrap());
 /// Words before the command a policy rule names: `VAR=value` assignments, `time`, `nice -n N`, `timeout N`.
 static LEAD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)|time|nice(?: -n ?-?[0-9]+)?|timeout [0-9.]+[smh]?)\s+)+"#).unwrap()
@@ -114,13 +113,41 @@ fn policy_rules(files: &[String]) -> Vec<(String, Regex)> {
     out
 }
 
+/// The simple commands in `command` as Claude Code splits them for rule matching: quoting honoured, split at
+/// operators, commands inside `$(…)`, backticks and process substitutions included, leading assignments and
+/// `time`/`nice`/`timeout` wrappers dropped.
+fn simple_commands(command: &str, depth: usize, out: &mut Vec<String>) {
+    use crate::shell_words;
+    if depth > 8 {
+        return;
+    }
+    for inner in shell_words::substitutions(command, "$`<>") {
+        simple_commands(&inner, depth + 1, out);
+    }
+    let mut cur: Vec<String> = Vec::new();
+    let mut flush = |cur: &mut Vec<String>| {
+        if !cur.is_empty() {
+            let joined = cur.join(" ");
+            let lead = LEAD_RE.replace(&joined, "").into_owned();
+            if !lead.is_empty() {
+                out.push(lead);
+            }
+            cur.clear();
+        }
+    };
+    for w in shell_words::words(command) {
+        if shell_words::is_operator(&w) || w == "\n" {
+            flush(&mut cur);
+        } else {
+            cur.push(w);
+        }
+    }
+    flush(&mut cur);
+}
+
 fn matched_rules(command: &str, rules: &[(String, Regex)]) -> Vec<String> {
-    let parts: Vec<String> = SPLIT_RE
-        .split(command)
-        .map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "))
-        .map(|p| LEAD_RE.replace(&p, "").into_owned())
-        .filter(|p| !p.is_empty())
-        .collect();
+    let mut parts = Vec::new();
+    simple_commands(command, 0, &mut parts);
     rules
         .iter()
         .filter(|(_, rx)| parts.iter().any(|p| rx.is_match(p)))
@@ -242,7 +269,9 @@ fn prompts(o: &Options, cutoff: &str, rules: &[(String, Regex)]) -> Vec<Prompt> 
                 Vec::new()
             };
             if cause == "intune policy" && matched.is_empty() && tool == "Bash" {
-                matched.push("(no single rule matched: compound or substituted command)".into());
+                matched.push(
+                    "(no rule in today's policy matches: the policy may have changed since)".into(),
+                );
             }
             out.push(Prompt {
                 time,
