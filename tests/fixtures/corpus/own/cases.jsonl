@@ -1626,3 +1626,6 @@
 {"id": "proc-sub-close.2", "section": "A ) closing <(…) or >(…) keeps the command: the words after it are its arguments (Rust only)", "command": "sort a > f; diff <(sort b | uniq) f", "verdict": "allow"}
 {"id": "proc-sub-close.3", "section": "A ) closing <(…) or >(…) keeps the command: the words after it are its arguments (Rust only)", "command": "diff <(sort a) .env", "verdict": "block"}
 {"id": "proc-sub-close.4", "section": "A ) closing <(…) or >(…) keeps the command: the words after it are its arguments (Rust only)", "command": "comm <(sort a) f; sudo ls", "verdict": "block"}
+{"id": "git-push-target.14", "section": "git push by target: deploy branches and tags ask, deleting protected branches blocks, other branches pass (Rust only)", "command": "git push origin $(git rev-parse HEAD):refs/heads/feature-x", "verdict": "allow"}
+{"id": "git-push-target.15", "section": "git push by target: deploy branches and tags ask, deleting protected branches blocks, other branches pass (Rust only)", "command": "git push origin $(git rev-parse HEAD):refs/heads/master", "verdict": "ask"}
+{"id": "git-push-target.16", "section": "git push by target: deploy branches and tags ask, deleting protected branches blocks, other branches pass (Rust only)", "command": "git push origin $(sudo -n true):refs/heads/feature-x", "verdict": "block"}

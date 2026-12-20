@@ -1129,7 +1129,7 @@ const OPERATORS: &[&str] = &[
 /// pass) read `);` as one word, so the command after it was an argument. A case arm's end (`;;`) reads as `;`.
 /// Newline pass only.
 fn lex_lines(text: &str) -> Result<Vec<String>, shlex::LexError> {
-    let tokens = shlex::split_lines(text)?;
+    let tokens = shlex::split_lines(&quote_refspec_substs(text))?;
     let mut out = Vec::with_capacity(tokens.len());
     for t in tokens {
         if t.len() < 2
@@ -1157,6 +1157,57 @@ fn lex_lines(text: &str) -> Result<Vec<String>, shlex::LexError> {
         }
     }
     Ok(out)
+}
+
+/// `$(git rev-parse HEAD):refs/heads/x` → `"$(git rev-parse HEAD)":refs/heads/x`: an unquoted substitution right
+/// before a `:` stays in its word, as bash reads it, so a refspec is one word (the lexer splits an unquoted `$(` at
+/// its parentheses). Only a simple body (no quotes, parentheses, backticks or operators); `substitutions` still
+/// reads the body from the raw command. Rust only.
+fn quote_refspec_substs(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("$(") || !text.contains("):") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len() + 8);
+    let (mut single, mut double) = (false, false);
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if single {
+            single = c != '\'';
+        } else if c == '\\' {
+            out.push(c);
+            if let Some(&n) = chars.get(i + 1) {
+                out.push(n);
+            }
+            i += 2;
+            continue;
+        } else if c == '"' {
+            double = !double;
+        } else if c == '\'' && !double {
+            single = true;
+        } else if !double && c == '$' && chars.get(i + 1) == Some(&'(') {
+            let close = chars[i + 2..]
+                .iter()
+                .position(|&x| x == ')')
+                .map(|p| i + 2 + p);
+            if let Some(close) = close.filter(|&e| {
+                chars.get(e + 1) == Some(&':')
+                    && !chars[i + 2..e]
+                        .iter()
+                        .any(|x| "\"'`$()\\;&|<>\n".contains(*x))
+            }) {
+                out.push('"');
+                out.extend(&chars[i..=close]);
+                out.push('"');
+                i = close + 1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// True if separator token `t` is a word of the test command being collected in `cur`: inside `[[ ... ]]`,
@@ -4324,7 +4375,7 @@ fn check_mode(
     let lexed = if lines {
         lex_lines(&command)
     } else {
-        shlex::split_python(&command)
+        shlex::split_python(&quote_refspec_substs(&command))
     };
     let Ok(raw) = lexed else {
         return Ok(None);

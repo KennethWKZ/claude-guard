@@ -6397,6 +6397,28 @@ fn git_push_by_target() {
         ("git push origin ${H}:develop", "ask"),
         ("git push origin ${H}:refs/tags/v9", "ask"),
         ("git push origin feature/x:${B}", "ask"),
+        (
+            "git push origin $(git rev-parse HEAD):refs/heads/feature-x",
+            "allow",
+        ),
+        (
+            "git push -u origin $(git rev-parse --abbrev-ref HEAD):hotfix/y",
+            "allow",
+        ),
+        (
+            "git push origin $(git rev-parse HEAD):refs/heads/master",
+            "ask",
+        ),
+        ("git push origin $(git rev-parse HEAD):develop", "ask"),
+        ("git push origin $(git rev-parse HEAD):refs/tags/v9", "ask"),
+        (
+            "git push origin $(git rev-parse HEAD):$(git branch --show-current)",
+            "ask",
+        ),
+        (
+            "git push origin $(sudo -n true):refs/heads/feature-x",
+            "deny",
+        ),
         ("git push origin ${H}:", "ask"),
         ("git push origin ${H}", "ask"),
         ("git checkout master && git push", "ask"),
