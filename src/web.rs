@@ -979,6 +979,7 @@ pub fn decide(input: &[u8], opts: &Options) -> Outcome {
 }
 
 /// Append the log entries as web-guard.py's log() did: folder 0700, file 0600, one line each; never fails.
+/// Kept 30 days, rotated at 5 MB (`logfile::retain`).
 fn write_log(path: &str, entries: &[String]) {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -994,6 +995,9 @@ fn write_log(path: &str, entries: &[String]) {
             .is_err()
     {
         return;
+    }
+    if !entries.is_empty() {
+        crate::logfile::retain(path);
     }
     for e in entries {
         if let Ok(mut f) = std::fs::OpenOptions::new()

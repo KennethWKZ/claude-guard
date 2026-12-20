@@ -39,6 +39,7 @@
 //! Overrides are arguments, never environment variables: a repo's settings `env` reaches hooks and could
 //! switch a check off.
 
+mod asks;
 mod bash;
 mod dns;
 mod dns_blocklist;
@@ -53,6 +54,7 @@ mod pyfs;
 mod pyre;
 mod quiet_panic;
 mod read;
+mod redact;
 mod repo;
 mod repo_edit;
 mod repo_lock;
@@ -72,10 +74,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// UTC time as `YYYY-MM-DDTHH:MM:SSZ` (no date crate).
 pub fn now_utc() -> String {
-    let secs = SystemTime::now()
+    utc_at(now_secs())
+}
+
+pub fn now_secs() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+/// `secs` since the epoch as UTC `YYYY-MM-DDTHH:MM:SSZ`.
+pub fn utc_at(secs: i64) -> String {
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // Howard Hinnant's civil_from_days.
     let z = days + 719_468;
@@ -95,13 +105,13 @@ pub fn now_utc() -> String {
     )
 }
 
-fn home() -> String {
+pub fn home() -> String {
     std::env::var("HOME").unwrap_or_else(|_| "/".into())
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: claude-guard bash [--crash-log F] | read | husky | worktree create|remove [--settings F ...] [--no-deps] [--log F] | worktree new <name> [--head] | worktree rm <name|path> | worktree list | worktree ports | worktree run -- <command> | prompt [--strict] [--terms F] [--log F] | web pre|post [--policy F] [--log F] [--guard F] [--terms F] | web --list-hosts | session-name | repo pre-bash [--crash-log F] | repo pre-bash --shadow --reference F [--reference F ...] [--log F] | repo pre-edit [--crash-log F] | repo edit-lock pre|post [--crash-log F] [--shadow [--log F]] | repo post-read [--crash-log F] | repo post-read --shadow --reference F [--records DIR] [--log F] | repo <subcommand> ... --project-dir DIR | dns-nxdomain [--port N] [--log F] | dns list|install|agent|check|status|remove|diagnose|help | <hook> --shadow [pre|post] [--reference F] [--pip-reference F] [--terms F] [--policy F] [--log F] | --version"
+        "usage: claude-guard bash [--crash-log F] [--log F | --no-log] | asks [--days N] [--list] [--log F] [--projects DIR] [--policy F] | read | husky | worktree create|remove [--settings F ...] [--no-deps] [--log F] | worktree new <name> [--head] | worktree rm <name|path> | worktree list | worktree ports | worktree run -- <command> | prompt [--strict] [--terms F] [--log F] | web pre|post [--policy F] [--log F] [--guard F] [--terms F] | web --list-hosts | session-name | repo pre-bash [--crash-log F] | repo pre-bash --shadow --reference F [--reference F ...] [--log F] | repo pre-edit [--crash-log F] | repo edit-lock pre|post [--crash-log F] [--shadow [--log F]] | repo post-read [--crash-log F] | repo post-read --shadow --reference F [--records DIR] [--log F] | repo <subcommand> ... --project-dir DIR | dns-nxdomain [--port N] [--log F] | dns list|install|agent|check|status|remove|diagnose|help | <hook> --shadow [pre|post] [--reference F] [--pip-reference F] [--terms F] [--policy F] [--log F] | --version"
     );
     std::process::exit(64);
 }
@@ -304,6 +314,9 @@ fn main() {
         print!("{}", web::list_hosts());
         return;
     }
+    if cmd == "asks" {
+        std::process::exit(asks::main(&args[1..]));
+    }
     if !["bash", "read", "husky", "prompt", "web", "session-name"].contains(&cmd) {
         usage();
     }
@@ -372,16 +385,35 @@ fn main() {
         let input = hookio::read_stdin();
         std::process::exit(prompt::emit(&prompt::decide(&input, &opts)));
     }
-    // `bash --crash-log <file>`: where a crash is logged (tests; the default is under ~/.local/state).
+    // `bash [--crash-log F] [--log F | --no-log]`: where crashes and asks/blocks are logged. The hook as installed
+    // (no flags) always logs to ~/.local/state/claude-guard/bash.log; a `--crash-log` without `--log` (the test
+    // suites) logs no decisions, so corpus commands never land in a file.
     let mut crash_log = bash::default_crash_log();
-    match rest {
-        [] => {}
-        [flag, path] if cmd == "bash" && flag == "--crash-log" => crash_log = path.clone(),
-        _ => usage(),
+    let mut log: Option<Option<String>> = None;
+    let mut it = rest.iter();
+    while let Some(flag) = it.next() {
+        match flag.as_str() {
+            "--crash-log" if cmd == "bash" => {
+                crash_log = it.next().cloned().unwrap_or_else(|| usage())
+            }
+            "--log" if cmd == "bash" => {
+                log = Some(Some(it.next().cloned().unwrap_or_else(|| usage())))
+            }
+            "--no-log" if cmd == "bash" => log = Some(None),
+            _ => usage(),
+        }
     }
     let input = hookio::read_stdin();
     let code = match cmd {
-        "bash" => bash::emit(&bash::decide(&input, &crash_log)),
+        "bash" => {
+            let v = bash::decide(&input, &crash_log);
+            let default =
+                (crash_log == bash::default_crash_log()).then(|| bash::default_log(&crash_log));
+            if let Some(path) = log.unwrap_or(default) {
+                bash::log_verdict(&path, &input, &v);
+            }
+            bash::emit(&v)
+        }
         "read" => read::emit(&read::decide(&input)),
         _ => husky::emit(&husky::decide(&input, false)),
     };

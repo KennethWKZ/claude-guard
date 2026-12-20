@@ -5626,6 +5626,67 @@ pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
     Verdict::Allow
 }
 
+/// The decision log next to the crash log: ~/.local/state/claude-guard/bash.log.
+pub fn default_log(crash_log: &str) -> String {
+    let dir = std::path::Path::new(crash_log)
+        .parent()
+        .map_or_else(|| ".".into(), |p| p.to_string_lossy().into_owned());
+    format!("{dir}/bash.log")
+}
+
+/// One line in the decision log for an ask or a block; nothing for an allow. An ask keeps the command
+/// (`redact::command`); a block keeps only its SHA-256, since blocked commands are the ones malware scanners
+/// quarantine a file for.
+pub fn log_verdict(path: &str, input: &[u8], v: &Verdict) {
+    let (verdict, reason) = match v {
+        Verdict::Allow | Verdict::Warn(_) => return,
+        Verdict::Ask { reason } => ("ask", Some(reason.as_str())),
+        Verdict::Deny { reason, .. } if reason.ends_with(SUBAGENT_ASK) => {
+            ("subagent-ask", Some(reason.as_str()))
+        }
+        Verdict::Deny { crash: true, .. } => ("crash", None),
+        Verdict::Deny { .. } | Verdict::Pip => ("block", None),
+    };
+    let payload = hookio::parse(input).unwrap_or(Value::Null);
+    let field = |k: &str| {
+        payload
+            .get(k)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let command = payload
+        .get("tool_input")
+        .and_then(|t| t.get("command"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut line = serde_json::Map::new();
+    line.insert("time".into(), crate::prompt::local_time().into());
+    line.insert("session_id".into(), field("session_id").into());
+    line.insert("cwd".into(), field("cwd").into());
+    let agent = field("agent_id");
+    if !agent.is_empty() {
+        line.insert("agent_id".into(), agent.into());
+    }
+    line.insert("verdict".into(), verdict.into());
+    line.insert("rule".into(), v.rule().into());
+    match reason {
+        Some(r) => {
+            let r = r.strip_prefix("claude-guard bash: ").unwrap_or(r);
+            let r = r.strip_suffix(SUBAGENT_ASK).unwrap_or(r).trim_end();
+            line.insert("reason".into(), crate::redact::command(r).into());
+            line.insert("command".into(), crate::redact::command(command).into());
+        }
+        None => {
+            line.insert(
+                "command_sha256".into(),
+                crate::repo_read::sha256_hex(command.as_bytes()).into(),
+            );
+        }
+    }
+    crate::logfile::append_retained(path, &Value::Object(line).to_string());
+}
+
 /// Print the verdict the way the hooks did; returns the exit code.
 pub fn emit(v: &Verdict) -> i32 {
     match v {

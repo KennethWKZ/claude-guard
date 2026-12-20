@@ -78,14 +78,13 @@ fn warn(opts: &Options, w: &str) {
 }
 
 fn log(opts: &Options, line: &str) {
-    crate::logfile::append(
+    crate::logfile::append_retained(
         &opts.log,
         &format!(
             "{} claude-guard {} {line}\n",
             crate::now_utc(),
             env!("CARGO_PKG_VERSION")
         ),
-        crate::logfile::CRASH_CAP,
     );
 }
 

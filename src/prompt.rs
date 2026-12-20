@@ -357,6 +357,26 @@ pub(crate) fn builtin_secret(prompt: &str) -> Option<(&'static str, &'static str
     None
 }
 
+/// `text` with every built-in secret pattern and every `password=<value>` style value replaced by `[secret]`.
+/// Masks more than `builtin_secret` blocks (no boundary or placeholder checks): it is for logs.
+pub(crate) fn mask_secrets(text: &str) -> String {
+    let mut out = text.to_string();
+    for rule in SECRET_RULES.iter() {
+        out = rule.rx.replace_all(&out, "[secret]").into_owned();
+    }
+    let mut masked = String::with_capacity(out.len());
+    let mut last = 0;
+    for c in ASSIGN_RE.captures_iter(&out) {
+        if let Some(v) = c.name("dq").or(c.name("sq")).or(c.name("bare")) {
+            masked.push_str(&out[last..v.start()]);
+            masked.push_str("[secret]");
+            last = v.end();
+        }
+    }
+    masked.push_str(&out[last..]);
+    masked
+}
+
 fn needs_gitleaks(prompt: &str) -> bool {
     TOKENISH_RE.find_iter(prompt).any(|m| {
         let s = m.as_str();
@@ -691,6 +711,7 @@ fn log_allow_name(path: &str, data: &serde_json::Map<String, Value>, marker: boo
     {
         return;
     }
+    crate::logfile::retain(path);
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .append(true)
         .create(true)

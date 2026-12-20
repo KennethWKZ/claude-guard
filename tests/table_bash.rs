@@ -6717,3 +6717,66 @@ fn process_substitution_close_keeps_the_command() {
         fails.join("\n")
     );
 }
+
+#[test]
+fn decision_log_keeps_asks_masked_and_blocks_hashed() {
+    let dir = format!(
+        "{}/claude-guard-table-bash-log-{}",
+        tmpdir(),
+        std::process::id()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let log = format!("{dir}/bash.log");
+    let crash = crash_log();
+    let args = ["bash", "--crash-log", crash.as_str(), "--log", log.as_str()];
+    let ask = "aws ssm send-command --instance-ids i-0abc12345678 --document-name AWS-RunShellScript --parameters commands=[\"$CMD\",\"second step\"]";
+    let o = run_raw(&args, &bash_input(ask));
+    assert!(o.stdout.contains("\"ask\""), "{}", o.stdout);
+    let o = run_raw(&args, &bash_input("sudo ls /root"));
+    assert!(o.stdout.contains("deny"), "{}", o.stdout);
+    run_raw(&args, &bash_input("ls -la"));
+    let text = std::fs::read_to_string(&log).unwrap();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert_eq!(lines[0]["verdict"], "ask");
+    let cmd = lines[0]["command"].as_str().unwrap();
+    assert!(
+        cmd.contains("first line: $CMD]") && cmd.contains("i-0abc12345678"),
+        "{cmd}"
+    );
+    assert!(!cmd.contains("second step"), "{cmd}");
+    assert_eq!(lines[1]["verdict"], "block");
+    assert_eq!(lines[1]["rule"], "sudo");
+    assert!(
+        !text.contains("/root") && lines[1]["command_sha256"].as_str().unwrap().len() == 64,
+        "{text}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&log).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crash_log_flag_alone_logs_no_decisions() {
+    let dir = format!(
+        "{}/claude-guard-table-bash-nolog-{}",
+        tmpdir(),
+        std::process::id()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let crash = format!("{dir}/bash-crash.log");
+    run_raw(
+        &["bash", "--crash-log", crash.as_str()],
+        &bash_input("sudo ls"),
+    );
+    assert!(std::fs::metadata(format!("{dir}/bash.log")).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}

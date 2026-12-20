@@ -1,0 +1,152 @@
+//! What a log may keep of a command: Malaysian IC numbers, built-in secret patterns and long key-like tokens
+//! masked, an `aws ssm send-command` payload cut to its first line, the whole cut to `MAX_CHARS`.
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+pub const MAX_CHARS: usize = 300;
+const FIRST_LINE_CHARS: usize = 120;
+/// Where the first command of a list ends: the next element or the list's end.
+const ELEMENT_ENDS: [&str; 5] = ["\",\"", "\", \"", "\"]", "']", "','"];
+
+/// Any 12-digit IC shape, with or without dashes, not inside a longer run of digits or letters. Wider than the
+/// prompt rule (no date or place-of-birth check): a log can lose a number, it must not keep an IC.
+static IC_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(^|[^0-9A-Za-z-])([0-9]{6}-?[0-9]{2}-?[0-9]{4})($|[^0-9A-Za-z-])").unwrap()
+});
+/// Key-like tokens no named pattern knows: 32+ characters mixing letters and digits.
+static TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9+/=_-]{32,}").unwrap());
+static SSM_SEND_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bssm\s+send-command\b").unwrap());
+static PARAMS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"--(?:parameters|cli-input-json)(?:\s+|=)").unwrap());
+/// Where the first command starts in `commands=[…]`, `commands="…"` or `{"commands":[…]}`.
+static COMMANDS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?:"commands"\s*:\s*\[?\s*"?|commands=\[?\s*["']?)"#).unwrap());
+static INSTANCE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bi-[0-9a-f]{8,17}\b").unwrap());
+
+pub fn mask_ic(text: &str) -> String {
+    // A replace pass skips a match that shares its edge character with the previous one: run until stable.
+    let mut out = text.to_string();
+    loop {
+        let next = IC_RE.replace_all(&out, "${1}[ic]${3}").into_owned();
+        if next == out {
+            return out;
+        }
+        out = next;
+    }
+}
+
+fn mask_tokens(text: &str) -> String {
+    TOKEN_RE
+        .replace_all(text, |c: &regex::Captures| {
+            let t = &c[0];
+            let mixed =
+                t.bytes().any(|b| b.is_ascii_alphabetic()) && t.bytes().any(|b| b.is_ascii_digit());
+            if mixed {
+                "[token]".to_string()
+            } else {
+                t.to_string()
+            }
+        })
+        .into_owned()
+}
+
+/// `aws ssm send-command … --parameters <payload>`: the command up to the payload, then the instance ids and the
+/// payload's first line. None when the command sends nothing through SSM.
+fn ssm_summary(command: &str) -> Option<String> {
+    let send = SSM_SEND_RE.find(command)?;
+    let head_end = PARAMS_RE
+        .find_at(command, send.end())
+        .map_or(command.len(), |m| m.start());
+    let rest = &command[head_end..];
+    let first = COMMANDS_RE
+        .find(rest)
+        .map(|m| &rest[m.end()..])
+        .or_else(|| PARAMS_RE.find(rest).map(|m| &rest[m.end()..]))
+        .unwrap_or("");
+    let end = ["\n", "\r", "\\n"]
+        .iter()
+        .chain(ELEMENT_ENDS.iter())
+        .filter_map(|e| first.find(e))
+        .min()
+        .unwrap_or(first.len());
+    let first: String = first[..end].chars().take(FIRST_LINE_CHARS).collect();
+    let ids: Vec<&str> = INSTANCE_RE.find_iter(command).map(|m| m.as_str()).collect();
+    Some(format!(
+        "{} [ssm payload, first line: {}] [instances: {}]",
+        command[..head_end].trim_end(),
+        first.trim(),
+        ids.join(",")
+    ))
+}
+
+fn cut(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &flat[..i]),
+        None => flat,
+    }
+}
+
+/// The text a log keeps for `command`.
+pub fn command(command: &str) -> String {
+    let base = ssm_summary(command).unwrap_or_else(|| command.to_string());
+    cut(
+        &mask_tokens(&crate::prompt::mask_secrets(&mask_ic(&base))),
+        MAX_CHARS,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masks_ic_numbers_with_and_without_dashes() {
+        let a = ["9001", "01-14-", "5678"].concat();
+        let b = ["850", "2021", "45678"].concat();
+        let out = mask_ic(&format!("select * from users where ic='{a}' or ic={b};"));
+        assert_eq!(out, "select * from users where ic='[ic]' or ic=[ic];");
+        assert_eq!(mask_ic("order 12345678901234"), "order 12345678901234");
+        assert_eq!(mask_ic("i-0735b325746400f52"), "i-0735b325746400f52");
+    }
+
+    #[test]
+    fn ssm_payload_keeps_only_its_first_line() {
+        let cmd = r#"cid=$(aws ssm send-command --region ap-southeast-1 --instance-ids i-0735b325746400f52 --document-name AWS-RunShellScript --parameters 'commands=["cd /srv/app","php artisan tinker --execute=\"secret stuff\""]' --query Command.CommandId --output text)"#;
+        let out = command(cmd);
+        assert!(
+            out.contains(
+                "--document-name AWS-RunShellScript [ssm payload, first line: cd /srv/app"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("[instances: i-0735b325746400f52]"), "{out}");
+        assert!(!out.contains("tinker"), "{out}");
+    }
+
+    #[test]
+    fn multiline_payload_cut_at_first_newline() {
+        let cmd = "aws ssm send-command --instance-ids i-0abc12345678 --parameters commands=\"uptime\nmysql -e 'select 1'\"";
+        let out = command(cmd);
+        assert!(out.contains("first line: uptime]"), "{out}");
+        assert!(!out.contains("mysql"), "{out}");
+    }
+
+    #[test]
+    fn long_tokens_and_secret_assignments_are_masked_and_text_is_cut() {
+        let tok = ["ab12cd34ef56", "gh78ij90kl12", "mn34op56qr78"].concat();
+        let pw = ["kx", "9q", "zw4", "tm"].concat();
+        let out = command(&format!(
+            "curl -H 'X: {tok}' --data password={pw} https://x"
+        ));
+        assert!(!out.contains(&pw), "{out}");
+        assert!(!out.contains(&tok) && out.contains("[token]"), "{out}");
+        assert!(out.contains("password=[secret]"), "{out}");
+        let long = "echo ".to_string() + &"a ".repeat(400);
+        assert_eq!(command(&long).chars().count(), MAX_CHARS + 1);
+    }
+}

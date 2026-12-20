@@ -115,14 +115,21 @@ use them. To check it works, ask Claude Code to run `grep -r x .`: the Bash guar
 | `<repo>/.claude/repo-guard.json` | `repo pre-bash`, `repo pre-edit`, `repo edit-lock`, `repo post-read` | That repo's rules and wording (version 1): `error_log`; under `pre_bash.logs_insights` the `guard_module` name and the `raw_cli_reason`, `script_reason` (`{path}`), `inline_reason` and `block_message` (`{why}`) texts; for the shared-tree guard `repo_label`, `locked_dirs`, `output_dirs` and the `pre_bash.git` (`block_message` with `{op}` `{message}` `{advice}`, per-operation `messages` and `advice`, defaults, `saved_prune_message`), `shell_writes`, `interpreter_writes` and `write_ledger` (`dir`, `override_env`) sections. Each rule set is on when its section is there. For `repo post-read`, `post_read`: `tracked_dirs`, `untracked_dirs`, `generated`, `record_dir`, `layer_suffixes`, `entity_command` (`runner`, `command`, `schema_dir`, `folder_key`), `read_only_runner_commands` and the `messages` (`changed_elsewhere` and `during_command` with `{files}`, `stale`). For `repo pre-edit`, `pre_edit.rules`: an ordered list of `patterns` (Python regexes) and a `reason` (`{path}`). For `repo edit-lock`, `locked_dirs` and `edit_lock`: `lock_dir`, `skip_dirs`, `ledger_dir`, `tools`, `lease_seconds`, `wait_seconds`, optional `wait_env`, `empty_stale_seconds`, `guard_stale_seconds`, `blocked` (`{holder}` `{lock}`), `holder_lease`, `holder_pid` (`{pid}`) and `holder_unknown`; with a `post_read` section it also writes the session's record. Found through `CLAUDE_PROJECT_DIR`; missing or invalid, the hook allows and says so in a `systemMessage` |
 
 Logs go to `~/.local/state/claude-guard/` (owner-only files; `husky.log` and `bash-crash.log` rotate to `<log>.1` at
-1 MB):
+1 MB; `bash.log`, `web.log`, `allow-name.log` and `worktree.log` drop lines older than 30 days, checked once a day,
+and rotate at 5 MB):
 
 | Log | Holds |
 | --- | --- |
+| `bash.log` | one JSON line per Bash ask or block: time, session id, folder, verdict, rule. An ask also keeps the reason and the command, with Malaysian IC numbers, known secret patterns and long key-like tokens masked, an `aws ssm send-command` payload cut to its first line and the instance ids, at most 300 characters; a block keeps only the command's SHA-256. Always on; `bash --log F` moves it, `--no-log` turns it off |
 | `web.log` | scheme, host and path of URLs denied or warned about (never query strings or page text), and DNS responder hits |
 | `allow-name.log` | one line per prompt that went through with a watched name: time, session id, folder; never the name |
 | `husky.log` | errors while copying into worktrees |
 | `bash-crash.log` | when the Bash guard crashed: which rule set, and the error (a panic gives only its source line); never the command |
+
+`claude-guard asks [--days N] [--list]` reports the approval prompts answered in Claude Code over the last N days
+(default 30) by cause (claude-guard, the managed policy with its matching `Bash(…)` ask rules, project settings,
+Claude Code's own safety check), from the session transcripts under `~/.claude/projects`, plus the asks and blocks
+in `bash.log`. `--list` prints every prompt, its command masked as in `bash.log`.
 
 A hook prints nothing to stderr on a panic, since its message could quote the command or a file. A panic inside a hook's checks is caught and handled as that hook's error; one anywhere else (startup, reading stdin, printing the verdict) ends the hook with exit code 101.
 
