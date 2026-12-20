@@ -4956,6 +4956,23 @@ fn check_mode(
         if let Some(r) = git_rules::ask(seg, tee, dirs, env_repo, &command, saved, diffed) {
             note_ask(r);
         }
+        // A push to a deploy branch or a tag asks; deleting a protected branch blocks.
+        if !ssm::server_mode() {
+            let switches = segs_seps[..k].iter().any(|(s, _)| {
+                s.first().is_some_and(|v| pyfs::basename(v) == "git")
+                    && s.iter().any(|w| {
+                        matches!(
+                            w.as_str(),
+                            "checkout" | "switch" | "rebase" | "worktree" | "stash"
+                        )
+                    })
+            });
+            match git_rules::push_target(seg, if env_repo { &[] } else { dirs }, switches) {
+                Some(git_rules::PushRule::Block(r)) => return Ok(Some(r)),
+                Some(git_rules::PushRule::Ask(r)) => note_ask(r),
+                None => {}
+            }
+        }
         diff_saved = (sep == "&&")
             .then(|| git_rules::diff_saves(seg))
             .flatten()
@@ -5211,6 +5228,12 @@ pub fn rule_of(reason: &str) -> &'static str {
         "hidden-payload"
     } else if r.starts_with(UNREAD_SCRIPT_REASON) {
         "unread-script"
+    } else if r.starts_with(git_rules::PUSH_DELETE_REASON) {
+        "git-protected-delete"
+    } else if r.starts_with(git_rules::PUSH_DEPLOY_REASON) {
+        "git-deploy-push"
+    } else if r.starts_with(git_rules::PUSH_UNKNOWN_REASON) {
+        "git-push-unknown"
     } else if r.starts_with(wrapped_writes::REASON) {
         "wrapped-write"
     } else if r.starts_with(waiter::REASON) {

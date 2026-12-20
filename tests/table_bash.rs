@@ -398,7 +398,7 @@ fn zsh_modifier_rule() {
     let allow = [
         // Braced names, modifiers inside braces.
         "echo ${h}:r",
-        "git push origin ${h}:refs/heads/master",
+        "git fetch origin ${h}:refs/heads/master",
         "echo ${h:r} ${h:t} ${h:-default} ${h:+set}",
         "echo ${h}x:r",
         // Not a modifier after the colon.
@@ -2151,8 +2151,8 @@ fn scripts_written_and_run_every_rule() {
 #[test]
 fn wrapped_pushes_cloud_writes_and_deploys_ask() {
     let cases: &[(&str, &str)] = &[
-        ("timeout 60 git push origin main", "ask"),
-        ("cd repo && nice git -C . push", "ask"),
+        ("timeout 60 git push origin main", "any-ask"),
+        ("cd repo && nice git -C . push", "any-ask"),
         ("aws-vault exec prod -- aws s3 rm s3://bucket/key", "ask"),
         (
             "timeout 30 aws --profile p ec2 terminate-instances --instance-ids i-1",
@@ -2161,7 +2161,7 @@ fn wrapped_pushes_cloud_writes_and_deploys_ask() {
         ("npx sls deploy --stage prod", "ask"),
         ("pnpm exec terraform apply -auto-approve", "ask"),
         ("timeout 900 terragrunt run-all apply", "ask"),
-        ("bash -c 'git push origin main'", "ask"),
+        ("bash -c 'git push origin main'", "any-ask"),
         ("sh -c \"aws s3 sync dist s3://bucket\"", "ask"),
         (
             "eval \"aws lambda invoke --function-name f out.json\"",
@@ -2175,7 +2175,9 @@ fn wrapped_pushes_cloud_writes_and_deploys_ask() {
         ("timeout 9 eb status", ""),
         ("nice pnpm run build", ""),
         // Plain forms: Claude Code's ask rules see them, so the guard doesn't ask twice.
-        ("git push origin main", ""),
+        ("git push origin feature/x", ""),
+        // The guard's own deploy-branch push rule asks for the plain form, with its own reason.
+        ("git push origin main", "any-ask"),
         // The guard's own cloud-delete rule still asks for the plain form, with its own reason.
         ("aws s3 rm s3://bucket/key", "any-ask"),
         ("terraform apply", ""),
@@ -2196,7 +2198,7 @@ fn wrapped_pushes_cloud_writes_and_deploys_ask() {
         ("pnpm commit -m \"feat: deploys the api\"", ""),
         ("pnpm -C api observe \"release notes\"", ""),
         // Text a shell reads from a pipe or a heredoc.
-        ("echo 'git push origin main' | sh", "ask"),
+        ("echo 'git push origin main' | sh", "any-ask"),
         ("echo 'sls deploy' | sed 's/x/y/' | bash", "ask"),
         ("bash <<'EOF'\ngit push origin main\nEOF", "ask"),
         ("cat <<'EOF' | sh\nnpx cdk deploy --all\nEOF", "ask"),
@@ -6309,6 +6311,106 @@ fn foreground_wait_loops_are_denied() {
     }
     let o = run(&["bash"], &input(wait, None, None));
     assert!(o.stdout.contains("run_in_background: true"), "{}", o.stdout);
+    assert!(
+        fails.is_empty(),
+        "{} failed:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+}
+
+/// `git push` by target: other branches pass, master/main/develop, tags, `--all` and unreadable targets ask, and
+/// deleting master/main/develop/staging blocks. Bare pushes go where the repo's current branch pushes.
+#[test]
+fn git_push_by_target() {
+    use std::process::Command as Cmd;
+    let root = format!("{}/push-targets-{}", tmpdir(), std::process::id());
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let git = |dir: &str, args: &[&str]| {
+        let ok = Cmd::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "init.defaultBranch=master",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?} in {dir}");
+    };
+    git(&root, &["init", "-q", "--bare", "remote.git"]);
+    git(&root, &["init", "-q", "repo"]);
+    let repo = format!("{root}/repo");
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "a"]);
+    git(&repo, &["remote", "add", "origin", "../remote.git"]);
+    git(&repo, &["push", "-q", "-u", "origin", "master"]);
+    git(&repo, &["tag", "v1.2.3"]);
+    git(&repo, &["checkout", "-q", "-b", "feature/x"]);
+    git(&repo, &["push", "-q", "-u", "origin", "feature/x"]);
+    let input = |cmd: &str| {
+        serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": repo})
+            .to_string()
+    };
+    let decision = |o: &Out| {
+        serde_json::from_str::<serde_json::Value>(&o.stdout).map_or_else(
+            |_| "allow".to_string(),
+            |v| {
+                v["hookSpecificOutput"]["permissionDecision"]
+                    .as_str()
+                    .unwrap_or("allow")
+                    .to_string()
+            },
+        )
+    };
+    let cases: &[(&str, &str)] = &[
+        ("git push", "allow"),
+        ("git push origin", "allow"),
+        ("git push origin feature/x", "allow"),
+        ("git push -u origin hotfix/y", "allow"),
+        ("git push origin HEAD", "allow"),
+        ("git push origin staging", "allow"),
+        ("git push origin --delete feature/x", "allow"),
+        ("git push origin :old-branch", "allow"),
+        ("git switch -c fix/z && git push -u origin fix/z", "allow"),
+        ("git push origin master", "ask"),
+        ("git push origin HEAD:develop", "ask"),
+        ("git push origin feature/x:refs/heads/main", "ask"),
+        ("git push origin v1.2.3", "ask"),
+        ("git push origin tag v1.2.3", "ask"),
+        ("git push origin refs/tags/v2", "ask"),
+        ("git push --tags", "ask"),
+        ("git push origin --follow-tags", "ask"),
+        ("git push --all", "ask"),
+        ("git push origin $BR", "ask"),
+        ("git checkout master && git push", "ask"),
+        ("git push origin --delete master", "deny"),
+        ("git push origin :develop", "deny"),
+        ("git push -d origin staging", "deny"),
+        ("git push origin --delete refs/heads/main", "deny"),
+    ];
+    let mut fails = Vec::new();
+    for (cmd, want) in cases {
+        let o = run(&["bash"], &input(cmd));
+        if decision(&o) != *want {
+            fails.push(format!("want {want} :: {cmd:?} -> {}", o.stdout));
+        }
+    }
+    git(&repo, &["checkout", "-q", "master"]);
+    for (cmd, want) in [("git push", "ask"), ("git push origin HEAD", "ask")] {
+        let o = run(&["bash"], &input(cmd));
+        if decision(&o) != want {
+            fails.push(format!("on master: want {want} :: {cmd:?} -> {}", o.stdout));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
     assert!(
         fails.is_empty(),
         "{} failed:\n{}",

@@ -1765,6 +1765,21 @@ fn known_difference(
     {
         return Some("foreground-wait-rule");
     }
+    // The git push target rule is Rust only (added after the port): Python allowed pushes and deletes it asks for or
+    // blocks.
+    if (reference.code == 0 || (reference.code == 2 && reference.stdout.is_empty()))
+        && reference.stdout.is_empty()
+        && rust.code == 0
+        && [
+            "pushes to a deploy branch or a tag",
+            "pushes where the guard can't tell the target",
+            "deletes a protected branch on the remote",
+        ]
+        .iter()
+        .any(|r| rust.stdout.contains(r))
+    {
+        return Some("git-push-target-rule");
+    }
     // Strings run as commands (`bash -c`, eval, here-strings, `source <(echo ...)`, `echo ... | bash`) are checked
     // with every rule in Rust (pip included); Python read each as one word. Rust checks them only after the rest
     // of the command passed, so the difference is always Python letting through (allow, or block-pip's exit 2)

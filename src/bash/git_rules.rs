@@ -535,6 +535,180 @@ pub(super) fn push_block(seg: &[String]) -> Option<String> {
     }
 }
 
+/// Branches a push asks for: they run the deploy pipelines.
+const DEPLOY_BRANCHES: &[&str] = &["master", "main", "develop"];
+/// Branches whose remote delete is blocked.
+const PROTECTED_BRANCHES: &[&str] = &["master", "main", "develop", "staging"];
+
+pub(crate) const PUSH_DEPLOY_REASON: &str = "pushes to a deploy branch or a tag";
+pub(crate) const PUSH_UNKNOWN_REASON: &str = "pushes where the guard can't tell the target";
+pub(crate) const PUSH_DELETE_REASON: &str = "deletes a protected branch on the remote";
+
+/// What a push to a protected place needs.
+pub(super) enum PushRule {
+    Block(String),
+    Ask(String),
+}
+
+/// `git push` by target: a delete of master, main, develop or staging blocks; a push to master, main or develop, a
+/// tag push (`--tags`, `--follow-tags`, `refs/tags/…`, `tag NAME`, a name that is a local tag), `--all` and a target it
+/// can't tell ask; a push to any other branch, or a delete of one, passes. A bare `git push` goes where `@{push}`
+/// says (the current branch's push target). `dirs`: the folders the command runs in. `switches`: the command also
+/// checks out or switches branches, so the current branch when the push runs can't be read beforehand. Rust only.
+pub(super) fn push_target(seg: &[String], dirs: &[String], switches: bool) -> Option<PushRule> {
+    let call = parse(seg)?;
+    if call.sub != "push" {
+        return None;
+    }
+    let dirs = folders(&call, dirs);
+    let dir = dirs.first();
+    let ask = |what: String| {
+        Some(PushRule::Ask(format!(
+            "{PUSH_DEPLOY_REASON} ({what}): master, main and develop run deploy pipelines, and most repos deploy on any tag. Approve if you meant to."
+        )))
+    };
+    let unknown = |why: &str| {
+        Some(PushRule::Ask(format!(
+            "{PUSH_UNKNOWN_REASON} ({why}). Approve if it doesn't go to master, main, develop or a tag; naming the branch (git push origin <branch>) lets it through."
+        )))
+    };
+    let mut delete = false;
+    let mut operands: Vec<&str> = Vec::new();
+    let mut i = 0;
+    let mut opts_done = false;
+    while i < call.rest.len() {
+        let a = call.rest[i].as_str();
+        if opts_done || !a.starts_with('-') || a == "-" {
+            operands.push(a);
+        } else if a == "--" {
+            opts_done = true;
+        } else if a.starts_with("--") {
+            let name = a.split('=').next().unwrap_or(a);
+            if long_is(name, "--tags") || long_is(name, "--follow-tags") {
+                return ask(name.to_string());
+            }
+            if long_is(name, "--all") || long_is(name, "--branches") {
+                return ask(format!("git push {name}"));
+            }
+            if long_is(name, "--delete") {
+                delete = true;
+            }
+            if !a.contains('=')
+                && ["--repo", "--receive-pack", "--exec", "--push-option"]
+                    .iter()
+                    .any(|o| long_is(name, o))
+            {
+                i += 1;
+            }
+        } else {
+            let l = letters(a);
+            delete |= l.contains('d');
+            if l.ends_with('o') {
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    // The first operand is the remote; the rest are refspecs (`tag NAME` is `refs/tags/NAME`).
+    let mut targets: Vec<(String, bool)> = Vec::new();
+    let mut k = 1;
+    while k < operands.len() {
+        let spec = operands[k].trim_start_matches('+');
+        if spec == "tag" {
+            return ask(format!("tag {}", operands.get(k + 1).unwrap_or(&"")));
+        }
+        if spec.contains(['$', '`', '*', '?', '[']) {
+            return unknown(&format!("refspec {spec}"));
+        }
+        let (src, dst) = spec.split_once(':').unwrap_or((spec, spec));
+        if switches && (src == "HEAD" || dst == "HEAD") {
+            return unknown("HEAD after a checkout or switch in the same command");
+        }
+        let dst = if dst == "HEAD" || dst.is_empty() && !spec.contains(':') {
+            match dir.and_then(|d| git(d, &call.global, &["symbolic-ref", "--short", "-q", "HEAD"]))
+            {
+                Some(b) => b.trim().to_string(),
+                None => return unknown("HEAD isn't a branch it can read"),
+            }
+        } else {
+            dst.to_string()
+        };
+        if src.starts_with("refs/tags/") || dst.starts_with("refs/tags/") {
+            return ask(format!("tag {dst}"));
+        }
+        let is_tag = |n: &str| {
+            dir.is_some_and(|d| {
+                git(
+                    d,
+                    &call.global,
+                    &["show-ref", "--verify", "-q", &format!("refs/tags/{n}")],
+                )
+                .is_some()
+                    && git(
+                        d,
+                        &call.global,
+                        &["show-ref", "--verify", "-q", &format!("refs/heads/{n}")],
+                    )
+                    .is_none()
+            })
+        };
+        if !src.is_empty() && !src.starts_with("refs/") && !delete && is_tag(src) {
+            return ask(format!("tag {src}"));
+        }
+        let gone = delete || (src.is_empty() && spec.contains(':'));
+        targets.push((dst.trim_start_matches("refs/heads/").to_string(), gone));
+        k += 1;
+    }
+    if operands.len() <= 1 {
+        if delete {
+            return None;
+        }
+        // `git push` / `git push origin`: where the current branch pushes.
+        if switches {
+            return unknown("the current branch after a checkout or switch in the same command");
+        }
+        let Some(d) = dir else {
+            return unknown("no folder to read the current branch in");
+        };
+        let at = git(
+            d,
+            &call.global,
+            &[
+                "rev-parse",
+                "--abbrev-ref",
+                "--symbolic-full-name",
+                "@{push}",
+            ],
+        )
+        .map(|o| {
+            o.trim()
+                .split_once('/')
+                .map(|(_, b)| b.to_string())
+                .unwrap_or_default()
+        })
+        .filter(|b| !b.is_empty())
+        .or_else(|| {
+            git(d, &call.global, &["symbolic-ref", "--short", "-q", "HEAD"])
+                .map(|b| b.trim().to_string())
+        });
+        match at {
+            Some(b) => targets.push((b, false)),
+            None => return unknown("the current branch's push target isn't readable"),
+        }
+    }
+    for (branch, gone) in &targets {
+        if *gone && PROTECTED_BRANCHES.contains(&branch.as_str()) {
+            return Some(PushRule::Block(format!(
+                "{PUSH_DELETE_REASON} ({branch}): master, main, develop and staging hold what is deployed. Run it yourself if you mean it."
+            )));
+        }
+    }
+    targets
+        .iter()
+        .find(|(b, gone)| !gone && DEPLOY_BRANCHES.contains(&b.as_str()))
+        .and_then(|(b, _)| ask(format!("git push to {b}")))
+}
+
 /// What a discard overwrites: the working tree only (staged changes survive), or the index too.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Loses {
