@@ -172,6 +172,38 @@ pub(super) fn created_tree(seg: &[String]) -> Option<String> {
     }
 }
 
+/// The name a `claude-guard worktree new NAME` gives its worktree (made at `<main repo>/.claude/worktrees/NAME`).
+pub(super) fn guard_worktree_new(seg: &[String]) -> Option<String> {
+    if seg.first().map(|v| pyfs::basename(v)) != Some("claude-guard")
+        || seg.get(1).map(String::as_str) != Some("worktree")
+        || seg.get(2).map(String::as_str) != Some("new")
+    {
+        return None;
+    }
+    let mut i = 3;
+    while i < seg.len() {
+        let a = seg[i].as_str();
+        if matches!(a, "--settings" | "--log") {
+            i += 2;
+        } else if a.starts_with('-') {
+            i += 1;
+        } else {
+            return (!a.contains(['$', '`', '/', '*', '?'])).then(|| a.to_string());
+        }
+    }
+    None
+}
+
+/// The main checkout's root for a folder in a repository or one of its worktrees (the git common dir's parent).
+pub(super) fn main_root(dir: &str) -> Option<String> {
+    let common = git(
+        dir,
+        &[],
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    common.trim().strip_suffix("/.git").map(str::to_string)
+}
+
 /// Where `git worktree add` or `git worktree move` puts a worktree, as written; None for any other git call.
 pub(super) fn worktree_dest(seg: &[String]) -> Option<String> {
     let call = parse(seg)?;
