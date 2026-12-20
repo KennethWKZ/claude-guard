@@ -1479,6 +1479,31 @@ fn strip_redirs(seg: &[String]) -> Vec<String> {
     out
 }
 
+/// `seg` with the folders git's `-C`, `--git-dir` and `--work-tree` name filled in from the command's own values
+/// where they use a variable (`W=.claude/worktrees/x; git -C $W reset --hard`); unknown ones stay as written.
+fn git_dirs_resolved(seg: &[String], vals: &mut shellvals::Values) -> Vec<String> {
+    if seg.first().map(|v| pyfs::basename(v)) != Some("git") {
+        return seg.to_vec();
+    }
+    let mut out = seg.to_vec();
+    for i in 1..out.len() {
+        let prev = out[i - 1].as_str();
+        let a = out[i].clone();
+        if matches!(prev, "-C" | "--git-dir" | "--work-tree") && a.contains('$') {
+            if let Some(p) = vals.path(&a) {
+                out[i] = p;
+            }
+        } else if let Some((opt, v)) = a.split_once('=') {
+            if matches!(opt, "--git-dir" | "--work-tree") && v.contains('$') {
+                if let Some(p) = vals.path(v) {
+                    out[i] = format!("{opt}={p}");
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Simple commands as written: split at separators and newlines, leading keywords and assignments dropped, but
 /// wrappers (`env`, `nice`, `xargs`) kept with their options, unlike `segments_with_seps`.
 fn raw_segments(tokens: &[String]) -> Vec<Vec<String>> {
@@ -4937,6 +4962,14 @@ fn check_mode(
                 });
             }
         }
+        // `claude-guard worktree new NAME`: a fresh checkout, like `git worktree add`.
+        if let Some(name) = git_rules::guard_worktree_new(seg) {
+            for h in &here {
+                if let Some(root) = git_rules::main_root(h) {
+                    git_rules::note_created(format!("{root}/.claude/worktrees/{name}"));
+                }
+            }
+        }
         if let Some(dest) = git_rules::worktree_dest(seg) {
             let dest = vals.as_mut().and_then(|v| v.path(&dest)).unwrap_or(dest);
             match git_rules::worktree_place(seg, &home_path(&dest), dirs) {
@@ -4953,6 +4986,9 @@ fn check_mode(
             .as_ref()
             .filter(|(_, at)| !env_repo && *at == here)
             .map(|(s, _)| s);
+        // `W=…; git -C $W …`: the folders from the command's own assignments.
+        let resolved = vals.as_mut().map(|v| git_dirs_resolved(seg, v));
+        let seg = resolved.as_deref().unwrap_or(seg);
         if let Some(r) = git_rules::ask(seg, tee, dirs, env_repo, &command, saved, diffed) {
             note_ask(r);
         }

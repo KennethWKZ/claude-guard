@@ -1592,3 +1592,6 @@
 {"id": "foreground-wait.4", "section": "a wait loop (until/while with sleep) in the foreground is denied (Rust only)", "command": "L=/tmp/e2e.lock; until mkdir \"$L\" 2>/dev/null; do sleep 20; done; rmdir \"$L\"", "verdict": "allow"}
 {"id": "foreground-wait.5", "section": "a wait loop (until/while with sleep) in the foreground is denied (Rust only)", "command": "while read -r f; do sleep 1; echo \"$f\"; done < list.txt", "verdict": "allow"}
 {"id": "foreground-wait.6", "section": "a wait loop (until/while with sleep) in the foreground is denied (Rust only)", "command": "for i in 1 2 3; do sleep 1; done", "verdict": "allow"}
+{"id": "git-discard.39", "section": "git discards and deletes: with no hook cwd the working tree can't be checked, so they ask (Rust only)", "command": "W=.claude/worktrees/x; git -C $W reset --hard HEAD", "verdict": "ask"}
+{"id": "git-discard.40", "section": "git discards and deletes: with no hook cwd the working tree can't be checked, so they ask (Rust only)", "command": "claude-guard worktree new x; git -C .claude/worktrees/x reset --hard HEAD", "verdict": "ask"}
+{"id": "git-discard.41", "section": "git discards and deletes: with no hook cwd the working tree can't be checked, so they ask (Rust only)", "command": "git -C $UNSET reset --hard HEAD", "verdict": "ask"}

@@ -6316,3 +6316,105 @@ fn foreground_wait_loops_are_denied() {
         fails.join("\n")
     );
 }
+
+/// Discards through `git -C $W` read `$W` from the command's own assignments, and a worktree the same command makes
+/// with `claude-guard worktree new NAME` counts as fresh; the main checkout's uncommitted changes still ask.
+#[test]
+fn discards_in_named_and_fresh_worktrees() {
+    use std::process::Command as Cmd;
+    let root = format!("{}/discard-fresh-{}", neutral_dir(), std::process::id());
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let git = |dir: &str, args: &[&str]| {
+        let ok = Cmd::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "init.defaultBranch=master",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?} in {dir}");
+    };
+    git(&root, &["init", "-q", "main"]);
+    let repo = format!("{root}/main");
+    std::fs::write(format!("{repo}/f"), "x\n").unwrap();
+    git(&repo, &["add", "f"]);
+    git(&repo, &["commit", "-q", "-m", "f"]);
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            ".claude/worktrees/old",
+            "-b",
+            "old",
+        ],
+    );
+    std::fs::write(format!("{repo}/f"), "dirty\n").unwrap();
+    let input = |cmd: &str| {
+        serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": repo})
+            .to_string()
+    };
+    let cases: &[(&str, &str)] = &[
+        (
+            "W=.claude/worktrees/old; git -C $W reset -q --hard HEAD",
+            "allow",
+        ),
+        (
+            "W=.claude/worktrees/old && git -C \"$W\" checkout -- .",
+            "allow",
+        ),
+        (
+            "claude-guard worktree new fresh >/dev/null 2>&1; git -C .claude/worktrees/fresh reset -q --hard HEAD",
+            "allow",
+        ),
+        (
+            "claude-guard worktree new fresh2 --head; W=.claude/worktrees/fresh2; git -C $W reset -q --hard origin/x && git -C $W branch -m y",
+            "allow",
+        ),
+        ("git reset --hard HEAD", "ask"),
+        ("W=.; git -C $W reset --hard HEAD", "ask"),
+        (
+            "claude-guard worktree new fresh3; git reset --hard HEAD",
+            "ask",
+        ),
+        (
+            "claude-guard worktree new fresh4; git -C .claude/worktrees/other reset --hard HEAD",
+            "ask",
+        ),
+        ("git -C $W reset --hard HEAD", "ask"),
+    ];
+    let mut fails = Vec::new();
+    for (cmd, want) in cases {
+        let o = run(&["bash"], &input(cmd));
+        let got = serde_json::from_str::<serde_json::Value>(&o.stdout).map_or_else(
+            |_| "allow".to_string(),
+            |v| {
+                v["hookSpecificOutput"]["permissionDecision"]
+                    .as_str()
+                    .unwrap_or("allow")
+                    .to_string()
+            },
+        );
+        if got != *want {
+            fails.push(format!("want {want} :: {cmd:?} -> {}", o.stdout));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(
+        fails.is_empty(),
+        "{} failed:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+}
