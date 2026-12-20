@@ -6316,3 +6316,47 @@ fn foreground_wait_loops_are_denied() {
         fails.join("\n")
     );
 }
+
+/// `docker volume rm` with literal names asks only for a shared or data-looking volume; prune, `system prune
+/// --volumes` and `compose down -v` always ask.
+#[test]
+fn volume_deletes_ask_for_shared_or_data_volumes() {
+    let cases: &[(&str, &str)] = &[
+        ("docker volume rm lin-wa-nm", "allow"),
+        ("docker volume rm -f lin-wa-nm scratch-nm", "allow"),
+        ("podman volume rm node-cache", "allow"),
+        ("docker volume remove build-cache", "allow"),
+        ("docker volume rm local-mysql-data", "ask"),
+        ("docker volume rm local-aws_valkey", "ask"),
+        ("docker volume rm app-db", "ask"),
+        ("docker volume rm scratch Pgdata", "ask"),
+        ("docker volume rm $V", "ask"),
+        ("docker volume rm $(docker volume ls -q)", "ask"),
+        ("docker volume rm", "ask"),
+        ("docker volume prune -f", "ask"),
+        ("docker system prune --volumes -f", "ask"),
+        ("docker compose down -v", "ask"),
+    ];
+    let mut fails = Vec::new();
+    for (cmd, want) in cases {
+        let o = run(&["bash"], &bash_input(cmd));
+        let got = serde_json::from_str::<serde_json::Value>(&o.stdout).map_or_else(
+            |_| "allow".to_string(),
+            |v| {
+                v["hookSpecificOutput"]["permissionDecision"]
+                    .as_str()
+                    .unwrap_or("allow")
+                    .to_string()
+            },
+        );
+        if got != *want {
+            fails.push(format!("want {want} :: {cmd:?} -> {}", o.stdout));
+        }
+    }
+    assert!(
+        fails.is_empty(),
+        "{} failed:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+}

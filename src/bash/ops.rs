@@ -1111,6 +1111,41 @@ fn container_cmd(seg: &[String]) -> Option<(&str, &[String], &str, &[String])> {
     Some((v, &args[..k], sub.as_str(), &args[k + 1..]))
 }
 
+/// Words in a volume name that suggest it holds data (a database, a cache) or belongs to a shared stack.
+const DATA_VOLUME_WORDS: &[&str] = &[
+    "mysql",
+    "mariadb",
+    "postgres",
+    "pg",
+    "sql",
+    "valkey",
+    "redis",
+    "mongo",
+    "db",
+    "data",
+    "elastic",
+    "opensearch",
+];
+
+/// True if `volume rm`'s names (the words after `rm`) need the ask: none given, one it can't read (`$V`, `$(…)`, a
+/// glob), or one that looks shared or holds data (`local-mysql-data`, `local-aws_…`, `…-db`). A scratch volume a
+/// session made (`lin-wa-nm`) goes without one.
+fn volume_names_matter(rest: &[String]) -> bool {
+    let names: Vec<&String> = rest
+        .iter()
+        .skip_while(|a| !matches!(a.as_str(), "rm" | "remove"))
+        .skip(1)
+        .filter(|a| !a.starts_with('-'))
+        .collect();
+    names.is_empty()
+        || names.iter().any(|n| {
+            let n = n.to_ascii_lowercase();
+            n.chars().any(|c| "$`*?[{(".contains(c))
+                || n.starts_with("local-aws")
+                || DATA_VOLUME_WORDS.iter().any(|w| n.contains(w))
+        })
+}
+
 /// Container volume deletes.
 fn containers(seg: &[String]) -> Option<String> {
     let reason = |what: String| {
@@ -1133,6 +1168,7 @@ fn containers(seg: &[String]) -> Option<String> {
     };
     match sub {
         "volume" => match next() {
+            Some("rm" | "remove") if !volume_names_matter(rest) => None,
             Some(op @ ("rm" | "remove" | "prune")) => reason(format!("{tool} volume {op}")),
             _ => None,
         },
