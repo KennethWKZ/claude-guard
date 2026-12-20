@@ -587,8 +587,8 @@ the differential tests run everywhere, CI included (with fewer generated cases t
 `--reference` compares every hook with those copies: the build checkout's `tests/reference/`, or the
 folder in `CLAUDE_GUARD_REFERENCE_DIR` (a release binary needs one of the two, its build checkout isn't on your Mac).
 [docs/porting.md](docs/porting.md) has the details, including where Python's
-`json`, `re`, `shlex` and `urllib` behave differently from their Rust counterparts. Some messages still carry the
-original hooks' names (`guard-bash:`, `Blocked by guard-read-keys.py:`) so tools that matched them keep working.
+`json`, `re`, `shlex` and `urllib` behave differently from their Rust counterparts. Bash messages still start with the
+original hook's name (`guard-bash:`) so tools that matched it keep working; the Read guard's say `Blocked by claude-guard read:`.
 
 ## Security
 

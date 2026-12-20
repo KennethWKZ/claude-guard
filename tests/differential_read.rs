@@ -1,5 +1,6 @@
 //! Differential test: `claude-guard read` against guard-read-keys.py on generated paths, files and JSON edges.
-//! Exit code and stderr must match exactly, except a crash (both block; the texts differ).
+//! Exit code and stderr must match exactly (the block message's hook name aside), except a crash (both block; the
+//! texts differ).
 //! Env (test only): CLAUDE_GUARD_REF_READ, CLAUDE_GUARD_DIFF_CASES (default 4000), CLAUDE_GUARD_DIFF_SEED,
 //! CLAUDE_GUARD_DIFF_WORKERS (default 2; pass "$(test-workers)").
 
@@ -318,13 +319,16 @@ fn rust_matches_python() {
     for i in 0..inputs.len() {
         let (pc, pe) = (
             py[i]["code"].as_i64().unwrap() as i32,
-            py[i]["stderr"].as_str().unwrap_or(""),
+            py[i]["stderr"].as_str().unwrap_or("").replace(
+                "Blocked by guard-read-keys.py:",
+                "Blocked by claude-guard read:",
+            ),
         );
         let r = &rust[i];
         if r.code == 2 {
             blocked += 1;
         }
-        if r.code == pc && r.stderr == pe && r.stdout.is_empty() {
+        if r.code == pc && r.stderr == pe.as_str() && r.stdout.is_empty() {
             same += 1;
         } else if pc == 2
             && r.code == 2

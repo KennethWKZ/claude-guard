@@ -262,12 +262,12 @@ fn a_fake_home_changes_nothing() {
 }
 
 #[test]
-fn message_is_python_s() {
+fn message_names_claude_guard_read() {
     let o = run(&[BIN, "read"], &j("/tmp/a/Server.PEM", "/"));
     assert_eq!(o.code, 2);
     assert_eq!(
         o.stderr,
-        "Blocked by guard-read-keys.py: Server.PEM looks like a private key or certificate store. Don't read key or credential files; work from the path, and ask the user if the task needs the contents.\n"
+        "Blocked by claude-guard read: Server.PEM looks like a private key or certificate store. Don't read key or credential files; work from the path, and ask the user if the task needs the contents.\n"
     );
     assert_eq!(o.stdout, "");
     // A relative path with a non-string cwd: Python raised TypeError (crash, blocked).

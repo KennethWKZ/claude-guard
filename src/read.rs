@@ -6,7 +6,7 @@
 //! private key (PEM or OpenSSH, PGP, PuTTY). Nothing it reads is shown to Claude.
 //!
 //! Exit 0 allows the read, exit 2 blocks it with the message on stderr. Unreadable hook input allows; any other
-//! failure blocks. Messages are word for word guard-read-keys.py's.
+//! failure blocks. Messages are guard-read-keys.py's word for word, except that they name `claude-guard read`.
 
 use crate::hookio::{self, py_truthy};
 use crate::pyfs;
@@ -103,7 +103,7 @@ fn has_key_header(path: &str) -> bool {
 fn block(path: &str, why: &str, rule: &'static str) -> Verdict {
     Verdict::Block {
         message: format!(
-            "Blocked by guard-read-keys.py: {} {}. Don't read key or credential files; work from the path, and ask the user if the task needs the contents.",
+            "Blocked by claude-guard read: {} {}. Don't read key or credential files; work from the path, and ask the user if the task needs the contents.",
             pyfs::basename(path),
             why
         ),
