@@ -1095,7 +1095,7 @@ fn rule(stdout: &str) -> String {
     let r = v["hookSpecificOutput"]["permissionDecisionReason"]
         .as_str()
         .unwrap_or("");
-    let r = r.strip_prefix("guard-bash: ").unwrap_or(r);
+    let r = r.strip_prefix("claude-guard bash: ").unwrap_or(r);
     r.split([' ', '(']).take(3).collect::<Vec<_>>().join(" ")
 }
 
@@ -1285,7 +1285,12 @@ fn rust_matches_python_and_dash() {
     let mut blocked = 0;
     for i in 0..inputs.len() {
         let p_err = py[i]["error"].as_str();
-        let p_stdout = py[i]["stdout"].as_str().unwrap_or("").to_string();
+        // The Python guard's messages name `guard-bash`; claude-guard's name `claude-guard bash`.
+        let p_stdout = py[i]["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .replace("guard-bash: ", "claude-guard bash: ")
+            .replace("guard-bash crashed", "claude-guard bash crashed");
         let reference = if !p_stdout.is_empty() {
             Out {
                 stdout: p_stdout,
@@ -1440,7 +1445,8 @@ fn known_difference(
     input: &str,
 ) -> Option<&'static str> {
     // Both crashed and blocked; the texts name each guard's own crash log.
-    if reference.stdout.contains("guard-bash crashed") && rust.stdout.contains("guard-bash crashed")
+    if reference.stdout.contains("claude-guard bash crashed")
+        && rust.stdout.contains("claude-guard bash crashed")
     {
         return Some("both-crashed");
     }
@@ -1668,7 +1674,7 @@ fn known_difference(
     let cwd_text = serde_json::from_str::<Value>(input)
         .map(|v| v["cwd"].is_string() || v["cwd"].is_null())
         .unwrap_or(true);
-    if reference.stdout.contains("guard-bash crashed") && !cwd_text {
+    if reference.stdout.contains("claude-guard bash crashed") && !cwd_text {
         let cmd = input_command(input).replace('\\', "");
         if rx(r";;|;&|\bcase\b").is_match(&cmd) {
             return Some("case-pattern");

@@ -526,7 +526,11 @@ fn differential_web() {
     for i in 0..inputs.len() {
         let r = &rust[i];
         *counts.entry(rule_kind(&py[i])).or_default() += 1;
-        if r.code == 0 && r.stdout == py[i] && r.stderr.is_empty() {
+        // The Python hook's messages start `web-guard:`; claude-guard's start `claude-guard web:`.
+        let want = py[i]
+            .replace("web-guard: ", "claude-guard web: ")
+            .replace("web-guard.py failed (", "claude-guard web failed (");
+        if r.code == 0 && r.stdout == want && r.stderr.is_empty() {
             same += 1;
         } else {
             bad.push(format!(

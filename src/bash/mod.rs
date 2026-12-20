@@ -306,7 +306,8 @@ static TEMP_ITEM: LazyLock<Regex> =
 static PIP: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?m)(?:^|[;&|][ \t\x0B\x0C\r]*)(?:python3? -m )?pip3? install"));
 
-pub const NOT_TEXT: &str = "guard-bash: couldn't check this command (input not text); allowed.";
+pub const NOT_TEXT: &str =
+    "claude-guard bash: couldn't check this command (input not text); allowed.";
 pub const PIP_MESSAGE: &str = "Do not use pip. Use uv instead. Example: uv add <packages>";
 /// Appended when an ask comes from a subagent's call, which blocks instead.
 const SUBAGENT_ASK: &str = "A subagent can't get approval: don't run it another way; report the exact command to the main session, which runs it where the person sees the approval dialog.";
@@ -5323,7 +5324,10 @@ impl Verdict {
 
 /// Rule id from a guard-bash reason text (works for the Python guard's output too).
 pub fn rule_of(reason: &str) -> &'static str {
-    let r = reason.strip_prefix("guard-bash: ").unwrap_or(reason);
+    let r = reason
+        .strip_prefix("claude-guard bash: ")
+        .or_else(|| reason.strip_prefix("guard-bash: "))
+        .unwrap_or(reason);
     if r.starts_with("sudo is blocked") {
         "sudo"
     } else if r.starts_with(deletes::XARGS_REASON) {
@@ -5462,7 +5466,7 @@ pub fn rule_of(reason: &str) -> &'static str {
         "rust-anything"
     } else if r.starts_with("zsh reads ") {
         "zsh-modifier"
-    } else if r.starts_with("guard-bash crashed") {
+    } else if r.starts_with("claude-guard bash crashed") || r.starts_with("guard-bash crashed") {
         "crash"
     } else {
         "other"
@@ -5486,7 +5490,7 @@ fn log_crash(path: &str, rule: &str, error: &str) {
 
 fn crash_reason(path: &str, error: &str) -> String {
     format!(
-        "guard-bash crashed ({error}); command blocked. Details in {path}. Report it so the guard can be fixed."
+        "claude-guard bash crashed ({error}); command blocked. Details in {path}. Report it so the guard can be fixed."
     )
 }
 
@@ -5500,7 +5504,7 @@ pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
             let e = hookio::ParseError::too_deep_text(kind);
             log_crash(crash_log, "input", &e);
             return Verdict::Deny {
-                reason: format!("guard-bash: {}", crash_reason(crash_log, &e)),
+                reason: format!("claude-guard bash: {}", crash_reason(crash_log, &e)),
                 crash: true,
             };
         }
@@ -5536,14 +5540,14 @@ pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
     match result {
         Ok(Some(reason)) => {
             return Verdict::Deny {
-                reason: format!("guard-bash: {reason}"),
+                reason: format!("claude-guard bash: {reason}"),
                 crash: false,
             };
         }
         Err(Crash(e)) => {
             log_crash(crash_log, "bash-rules", &e);
             return Verdict::Deny {
-                reason: format!("guard-bash: {}", crash_reason(crash_log, &e)),
+                reason: format!("claude-guard bash: {}", crash_reason(crash_log, &e)),
                 crash: true,
             };
         }
@@ -5559,7 +5563,7 @@ pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
         match quiet_panic::guarded(|| zsh_modifier::reason(c, &cwd)) {
             Ok(Some(reason)) => {
                 return Verdict::Deny {
-                    reason: format!("guard-bash: {reason}"),
+                    reason: format!("claude-guard bash: {reason}"),
                     crash: false,
                 };
             }
@@ -5568,7 +5572,7 @@ pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
                 let e = format!("{} in the zsh modifier check", quiet_panic::panic_error());
                 log_crash(crash_log, "zsh-modifier", &e);
                 return Verdict::Deny {
-                    reason: format!("guard-bash: {}", crash_reason(crash_log, &e)),
+                    reason: format!("claude-guard bash: {}", crash_reason(crash_log, &e)),
                     crash: true,
                 };
             }
@@ -5576,7 +5580,7 @@ pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
         match quiet_panic::guarded(|| secrets::multios_discard_reason(c)) {
             Ok(Some(reason)) => {
                 return Verdict::Deny {
-                    reason: format!("guard-bash: {reason}"),
+                    reason: format!("claude-guard bash: {reason}"),
                     crash: false,
                 };
             }
@@ -5585,7 +5589,7 @@ pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
                 let e = format!("{} in the zsh MULTIOS check", quiet_panic::panic_error());
                 log_crash(crash_log, "zsh-multios", &e);
                 return Verdict::Deny {
-                    reason: format!("guard-bash: {}", crash_reason(crash_log, &e)),
+                    reason: format!("claude-guard bash: {}", crash_reason(crash_log, &e)),
                     crash: true,
                 };
             }
@@ -5599,7 +5603,7 @@ pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
         if let Value::String(c) = &command {
             if let Ok(Some(reason)) = quiet_panic::guarded(|| waiter::reason(c)) {
                 return Verdict::Deny {
-                    reason: format!("guard-bash: {reason}"),
+                    reason: format!("claude-guard bash: {reason}"),
                     crash: false,
                 };
             }
@@ -5611,12 +5615,12 @@ pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
         let subagent = matches!(obj.get("agent_id"), Some(Value::String(id)) if !id.is_empty());
         if subagent {
             return Verdict::Deny {
-                reason: format!("guard-bash: {reason} {SUBAGENT_ASK}"),
+                reason: format!("claude-guard bash: {reason} {SUBAGENT_ASK}"),
                 crash: false,
             };
         }
         return Verdict::Ask {
-            reason: format!("guard-bash: {reason}"),
+            reason: format!("claude-guard bash: {reason}"),
         };
     }
     Verdict::Allow

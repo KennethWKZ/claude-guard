@@ -242,7 +242,7 @@ fn rust_anything_rule() {
         let o = run(&["bash"], &bash_input(&c));
         let ok = o.code == 0
             && o.stdout.contains("\"permissionDecision\": \"deny\"")
-            && o.stdout.contains("guard-bash: rust-anything ")
+            && o.stdout.contains("claude-guard bash: rust-anything ")
             && o.stdout.contains("analyze, map, doctor and help");
         if !ok {
             fails.push(format!("want=deny :: {c:?} -> {}", o.stdout.trim()));
@@ -470,7 +470,7 @@ fn zsh_modifier_rule() {
         let o = run(&["bash"], &input(&c));
         let ok = o.code == 0
             && o.stdout.contains("\"permissionDecision\": \"deny\"")
-            && o.stdout.contains("guard-bash: zsh reads ")
+            && o.stdout.contains("claude-guard bash: zsh reads ")
             && o.stdout.contains("Brace the name");
         if !ok {
             fails.push(format!(
@@ -555,7 +555,7 @@ fn ok_saved_line_rule() {
         if !(o.code == 0
             && o.stdout.contains("\"permissionDecision\": \"deny\"")
             && o.stdout
-                .contains("guard-bash: Running a saved `ok` line is for the person")
+                .contains("claude-guard bash: Running a saved `ok` line is for the person")
             && o.stdout.contains("! ok "))
         {
             fails.push(format!(
@@ -620,7 +620,7 @@ fn zsh_multios_discard_rule() {
         let o = run(&["bash"], &bash_input(&c.replace('⏎', "\n")));
         if !(o.code == 0
             && o.stdout.contains("\"permissionDecision\": \"deny\"")
-            && o.stdout.contains("guard-bash: zsh writes stdout")
+            && o.stdout.contains("claude-guard bash: zsh writes stdout")
             && o.stdout.contains("unsetopt multios;"))
         {
             fails.push(format!(
@@ -3402,7 +3402,7 @@ fn input_edges() {
             (o.code, o.stdout.as_str()),
             (
                 0,
-                "{\"systemMessage\": \"guard-bash: couldn't check this command (input not text); allowed.\"}\n"
+                "{\"systemMessage\": \"claude-guard bash: couldn't check this command (input not text); allowed.\"}\n"
             ),
             "{v}"
         );
@@ -3454,7 +3454,7 @@ fn input_edges() {
     let o = run(&["bash"], &bash_input("sudo é"));
     assert_eq!(
         o.stdout,
-        "{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"deny\", \"permissionDecisionReason\": \"guard-bash: sudo is blocked: Claude never needs admin rights. Run it yourself if you must.\"}}\n"
+        "{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"deny\", \"permissionDecisionReason\": \"claude-guard bash: sudo is blocked: Claude never needs admin rights. Run it yourself if you must.\"}}\n"
     );
     // Deep brace nesting is a crash (blocked), never a stack overflow that would let the command run.
     // It stays blocked (anyone can pad a command this way) and writes one record to the crash log it names.

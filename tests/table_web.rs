@@ -753,7 +753,9 @@ fn web_guard_cases() {
 fn fails_open_and_edges() {
     let e = Env::new("open");
     let failed = |t: &str| {
-        format!("{{\"systemMessage\": \"web-guard.py failed ({t}); call allowed unchecked.\"}}\n")
+        format!(
+            "{{\"systemMessage\": \"claude-guard web failed ({t}); call allowed unchecked.\"}}\n"
+        )
     };
     let o = run(&[BIN, "web", "pre"], "not json");
     assert_eq!(

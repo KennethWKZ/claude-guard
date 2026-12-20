@@ -130,7 +130,7 @@ fn judge(case: &Case, log: &str) -> Option<String> {
     let why = v["hookSpecificOutput"]["permissionDecisionReason"]
         .as_str()
         .unwrap_or("unreadable verdict");
-    let why = why.strip_prefix("guard-bash: ").unwrap_or(why);
+    let why = why.strip_prefix("claude-guard bash: ").unwrap_or(why);
     let end = why.find(['(', '.', ':']).unwrap_or(why.len());
     let rule = why[..end].trim();
     // An approval request counts as caught: the command waits for the user.
