@@ -4236,6 +4236,15 @@ fn check_mode(
     let whole = command;
     let (command, shell_bodies, mut written) = split_heredocs(command, lines);
     context::add_written(&written);
+    // A push, cloud write or deploy in a heredoc a shell reads (`bash <<EOF`, `cat <<EOF | sh`).
+    if !ssm::server_mode() {
+        if let Some(r) = shell_bodies
+            .iter()
+            .find_map(|b| wrapped_writes::ask_text(b))
+        {
+            note_ask(r);
+        }
+    }
     for body in shell_bodies {
         if let Some(r) = check_mode(&body, cwd, depth + 1, lines, true)? {
             return Ok(Some(r));
@@ -4424,7 +4433,15 @@ fn check_mode(
         }
         // A push, cloud write or deploy behind a wrapper or in a string it runs: Claude Code's ask rules miss those.
         if !ssm::server_mode() {
-            if let Some(r) = raw_segs.iter().find_map(|rs| wrapped_writes::ask(rs)) {
+            if let Some(r) = raw_segs
+                .iter()
+                .find_map(|rs| wrapped_writes::ask(rs))
+                .or_else(|| {
+                    piped_scripts(&segs)
+                        .iter()
+                        .find_map(|l| wrapped_writes::ask_text(l))
+                })
+            {
                 note_ask(r);
             }
         }

@@ -420,6 +420,15 @@ pub(super) fn ask(raw: &[String]) -> Option<String> {
     None
 }
 
+/// The reason to ask for text a shell runs from its stdin (`echo 'git push' | sh`), checked like a `bash -c` string.
+pub(super) fn ask_text(text: &str) -> Option<String> {
+    let tokens = lex_lines(text).ok()?;
+    raw_segments(&tokens)
+        .into_iter()
+        .filter(|inner| !inner.is_empty())
+        .find_map(|inner| write_of(&inner).map(|w| reason(&w)).or_else(|| ask(&inner)))
+}
+
 fn reason(what: &str) -> String {
     format!(
         "{REASON} ({what}), where Claude Code's own ask rules can't see it. Approve if you meant to; otherwise run it without the wrapper."
@@ -484,6 +493,13 @@ mod tests {
         ] {
             assert!(ask(&words(c)).is_some(), "{c}");
         }
+    }
+
+    #[test]
+    fn text_a_shell_reads_from_stdin() {
+        assert!(super::ask_text("git push origin main").is_some());
+        assert!(super::ask_text("cd x && timeout 5 aws s3 rm s3://b/k").is_some());
+        assert!(super::ask_text("git status").is_none());
     }
 
     #[test]

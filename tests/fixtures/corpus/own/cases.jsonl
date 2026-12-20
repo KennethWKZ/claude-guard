@@ -1580,3 +1580,9 @@
 {"id": "wrapped-write.29", "section": "pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)", "command": "pnpm observe logs \"release notes\"", "verdict": "allow"}
 {"id": "wrapped-write.30", "section": "pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)", "command": "pnpm -C api commit -m \"deploys\"", "verdict": "allow"}
 {"id": "wrapped-write.31", "section": "pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)", "command": "pnpm --silent run deploy:prod", "verdict": "allow"}
+{"id": "wrapped-write.32", "section": "pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)", "command": "echo 'git push origin main' | sh", "verdict": "ask"}
+{"id": "wrapped-write.33", "section": "pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)", "command": "printf 'sls deploy --stage prod\\n' | bash", "verdict": "ask"}
+{"id": "wrapped-write.34", "section": "pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)", "command": "bash <<'EOF'\ngit push origin main\nEOF", "verdict": "ask"}
+{"id": "wrapped-write.35", "section": "pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)", "command": "cat <<'EOF' | sh\nterraform apply\nEOF", "verdict": "ask"}
+{"id": "wrapped-write.36", "section": "pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)", "command": "echo 'git status' | sh", "verdict": "allow"}
+{"id": "wrapped-write.37", "section": "pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)", "command": "cat <<'EOF' > notes.md\ngit push\nEOF", "verdict": "allow"}

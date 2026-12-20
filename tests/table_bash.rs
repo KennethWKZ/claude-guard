@@ -1203,7 +1203,7 @@ fn piped_scripts_every_rule() {
         "echo 'sudo ls' | bash script.sh",
         "echo 'sudo ls' | source ./env.sh",
         "echo 'sudo ls' > notes.txt",
-        "echo 'git push --force-with-lease' | sh",
+        "echo 'git commit --amend --no-edit' | sh",
         "echo 'rm -rf /tmp/claude-scratch' | bash",
         "printf '%s\\n' a b | sh -c 'xargs echo'",
         "echo | bash",
@@ -2195,6 +2195,14 @@ fn wrapped_pushes_cloud_writes_and_deploys_ask() {
         ("pnpm --silent run deploy", ""),
         ("pnpm commit -m \"feat: deploys the api\"", ""),
         ("pnpm -C api observe \"release notes\"", ""),
+        // Text a shell reads from a pipe or a heredoc.
+        ("echo 'git push origin main' | sh", "ask"),
+        ("echo 'sls deploy' | sed 's/x/y/' | bash", "ask"),
+        ("bash <<'EOF'\ngit push origin main\nEOF", "ask"),
+        ("cat <<'EOF' | sh\nnpx cdk deploy --all\nEOF", "ask"),
+        ("echo 'git status' | sh", ""),
+        ("echo 'git push' | cat", ""),
+        ("cat <<'EOF' > notes.md\ngit push\nEOF", ""),
         // A block still wins over the ask.
         ("timeout 60 git push --force origin main", "deny"),
     ];
