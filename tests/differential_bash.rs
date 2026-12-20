@@ -1736,6 +1736,25 @@ fn known_difference(
     {
         return Some("zsh-multios-rule");
     }
+    // The unread-script and wrapped-write asks are Rust only (added after the port); like rust-anything, Python
+    // allowed the command or only reached block-pip.
+    if (reference.code == 0 || (reference.code == 2 && reference.stdout.is_empty()))
+        && rust.code == 0
+        && reference.stdout.is_empty()
+    {
+        if rust
+            .stdout
+            .contains("runs a script it writes in a way the guard can't follow")
+        {
+            return Some("unread-script-rule");
+        }
+        if rust
+            .stdout
+            .contains("runs a push, cloud write or deploy behind a wrapper")
+        {
+            return Some("wrapped-write-rule");
+        }
+    }
     // Strings run as commands (`bash -c`, eval, here-strings, `source <(echo ...)`, `echo ... | bash`) are checked
     // with every rule in Rust (pip included); Python read each as one word. Rust checks them only after the rest
     // of the command passed, so the difference is always Python letting through (allow, or block-pip's exit 2)
