@@ -1568,3 +1568,15 @@
 {"id":"wrapped-write.17","section":"pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)","command":"bash -c 'sls deploy --stage prod'","verdict":"ask"}
 {"id":"wrapped-write.18","section":"pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)","command":"timeout 9 eb status","verdict":"allow"}
 {"id":"wrapped-write.19","section":"pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)","command":"nice pnpm run build","verdict":"allow"}
+{"id": "wrapped-write.20", "section": "pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)", "command": "pnpm -C services/api deploy:prod", "verdict": "ask"}
+{"id": "wrapped-write.21", "section": "pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)", "command": "pnpm --filter api run release", "verdict": "ask"}
+{"id": "wrapped-write.22", "section": "pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)", "command": "pnpm -r publish", "verdict": "ask"}
+{"id": "wrapped-write.23", "section": "pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)", "command": "npm --prefix api run sls-deploy", "verdict": "ask"}
+{"id": "wrapped-write.24", "section": "pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)", "command": "npm -w api run db:sync:prod", "verdict": "ask"}
+{"id": "wrapped-write.25", "section": "pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)", "command": "yarn --cwd api deploy", "verdict": "ask"}
+{"id": "wrapped-write.26", "section": "pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)", "command": "yarn workspace api run remove-domain:prod", "verdict": "ask"}
+{"id": "wrapped-write.27", "section": "pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)", "command": "pnpm -C api run app:config:prod", "verdict": "ask"}
+{"id": "wrapped-write.28", "section": "pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)", "command": "pnpm commit -m \"feat: deploys the api\"", "verdict": "allow"}
+{"id": "wrapped-write.29", "section": "pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)", "command": "pnpm observe logs \"release notes\"", "verdict": "allow"}
+{"id": "wrapped-write.30", "section": "pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)", "command": "pnpm -C api commit -m \"deploys\"", "verdict": "allow"}
+{"id": "wrapped-write.31", "section": "pushes, cloud writes and deploys behind a wrapper or in a string a shell runs ask (Rust only)", "command": "pnpm --silent run deploy:prod", "verdict": "allow"}

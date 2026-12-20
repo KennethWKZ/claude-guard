@@ -2186,6 +2186,15 @@ fn wrapped_pushes_cloud_writes_and_deploys_ask() {
         ("npx sls print", ""),
         ("pnpm exec terraform plan", ""),
         ("bash -c 'git fetch origin'", ""),
+        // A deploy script with an option or workspace before its name; the script name only, never its arguments.
+        ("pnpm -C services/api deploy:prod", "ask"),
+        ("pnpm --filter api run sls-deploy", "ask"),
+        ("npm -w api run release", "ask"),
+        ("yarn workspace api deploy", "ask"),
+        ("pnpm deploy:prod", ""),
+        ("pnpm --silent run deploy", ""),
+        ("pnpm commit -m \"feat: deploys the api\"", ""),
+        ("pnpm -C api observe \"release notes\"", ""),
         // A block still wins over the ask.
         ("timeout 60 git push --force origin main", "deny"),
     ];

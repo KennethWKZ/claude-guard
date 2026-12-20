@@ -3625,6 +3625,8 @@ registry-publish.env-wrapper-npm-publish
 registry-publish.npx-child-options
 registry-publish.npx-wrapper
 registry-publish.pnpm-dlx-wrapper
+registry-publish.pnpm-recursive
+registry-publish.pnpm-recursive-no-git-checks
 registry-publish.registry-bunx-npm-publish-tag-next
 registry-publish.sh-c-npm-publish
 registry-publish.timeout-npm-publish
@@ -3634,6 +3636,7 @@ registry-unpublish.gem-yank
 registry-unpublish.gem-yank-attached-repeated-version
 registry-unpublish.gem-yank-options
 registry-unpublish.gem-yank-repeated-version
+registry-unpublish.launch-npm-prefix-publish-cwd-prepack
 registry-unpublish.npm-absolute-path-package-version
 registry-unpublish.npm-beside-package-manifest
 registry-unpublish.npm-cache-option

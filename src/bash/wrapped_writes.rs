@@ -217,29 +217,8 @@ fn write_of(seg: &[String]) -> Option<String> {
             .find(|a| subs.contains(&a.as_str()))
             .map(|a| format!("{verb} {a}"));
     }
-    if matches!(verb, "npm" | "pnpm" | "yarn" | "bun") {
-        let (i, sub) = first_word(
-            args,
-            &[
-                "--filter",
-                "-F",
-                "-C",
-                "--dir",
-                "--prefix",
-                "-w",
-                "--workspace",
-            ],
-        )?;
-        let script = if matches!(sub, "run" | "run-script") {
-            first_word(&args[i + 1..], &[]).map(|(_, s)| s)?
-        } else {
-            sub
-        };
-        let deploys = script == "publish"
-            || ["deploy", "release"].iter().any(|p| script.starts_with(p))
-            || script.ends_with(":prod")
-            || script.ends_with("-prod");
-        return deploys.then(|| format!("{verb} {script}"));
+    if let Some((script, _)) = pm_script(seg) {
+        return Some(format!("{verb} {script}"));
     }
     if SLS.contains(&verb) {
         let (_, sub) = first_word(
@@ -257,6 +236,65 @@ fn write_of(seg: &[String]) -> Option<String> {
         return SLS_SUBS.contains(&sub).then(|| format!("{verb} {sub}"));
     }
     None
+}
+
+/// Script names that deploy, release or change production, from the team's package.json files.
+const DEPLOY_SCRIPT_PREFIXES: &[&str] = &[
+    "deploy",
+    "sls-deploy",
+    "sls-update",
+    "sls-remove",
+    "release",
+    "publish",
+    "remove:prod",
+    "remove-domain:prod",
+    "remove-cert:prod",
+    "create-cert:prod",
+    "create-domain:prod",
+    "db:sync:prod",
+    "init:prod",
+    "update:api:prod",
+    "update-api:prod",
+];
+
+fn deploys(script: &str) -> bool {
+    DEPLOY_SCRIPT_PREFIXES.iter().any(|p| script.starts_with(p))
+        || script.contains(":config:prod")
+        || script.ends_with(":prod")
+        || script.ends_with("-prod")
+}
+
+/// A deploying script (or `publish`) that `npm`/`pnpm`/`yarn`/`bun` runs, and whether an option or a workspace sits
+/// before its name (`pnpm -C dir deploy`, `npm -w ws run release`, `yarn workspace ws deploy`), where ask rules
+/// anchored on `pnpm [run] [--silent] <script>` can't see it. Only the parsed script name counts, never its arguments.
+fn pm_script(seg: &[String]) -> Option<(String, bool)> {
+    let verb = pyfs::basename(seg.first()?);
+    let with_value: &[&str] = match verb {
+        "pnpm" => &["--filter", "-F", "-C", "--dir", "--filter-prod"],
+        "npm" => &["--prefix", "-w", "--workspace"],
+        "yarn" => &["--cwd"],
+        "bun" => &["--cwd", "--filter", "-F"],
+        _ => return None,
+    };
+    let args = &seg[1..];
+    let (mut i, mut sub) = first_word(args, with_value)?;
+    let mut moved = args[..i].iter().any(|a| a != "--silent");
+    if verb == "yarn" && sub == "workspace" {
+        let (j, _) = first_word(&args[i + 1..], &[])?;
+        let (k, s) = first_word(&args[i + 1 + j + 1..], &[])?;
+        i += 1 + j + 1 + k;
+        sub = s;
+        moved = true;
+    }
+    let script = if matches!(sub, "run" | "run-script") {
+        let rest = &args[i + 1..];
+        let (j, s) = first_word(rest, with_value)?;
+        moved |= rest[..j].iter().any(|a| a != "--silent");
+        s
+    } else {
+        sub
+    };
+    deploys(script).then(|| (script.to_string(), moved))
 }
 
 /// The command a package runner starts: `npx [-y] [-p pkg] X`, `bunx X`, `pnpm exec|dlx X`, `yarn [exec|dlx] X`,
@@ -348,6 +386,11 @@ pub(super) fn ask(raw: &[String]) -> Option<String> {
             if let Some(w) = write_of(&seg) {
                 return Some(reason(&w));
             }
+        } else if let Some((script, true)) = pm_script(&seg) {
+            return Some(format!(
+                "{REASON} ({} {script} with an option or workspace before the script name), where Claude Code's own ask rules can't see it. Approve if you meant to; otherwise run it from the package's folder.",
+                pyfs::basename(&seg[0])
+            ));
         }
         // Strings it runs (`bash -c "git push"`, `eval "aws s3 rm …"`): their commands, wrapped or not.
         for text in nested_commands(&seg) {
@@ -422,6 +465,22 @@ mod tests {
             "nice pnpm run deploy:staging",
             "timeout 60 npm run release",
             "env FOO=1 yarn build:prod",
+            // An option or workspace before the script name, no wrapper.
+            "pnpm -C services/api deploy:prod",
+            "pnpm --dir api run sls-deploy",
+            "pnpm --filter api deploy",
+            "pnpm -F api run release",
+            "pnpm --filter=api remove:prod:all",
+            "pnpm -r publish",
+            "pnpm --recursive run deploy",
+            "npm --prefix api run deploy",
+            "npm -w api run db:sync:prod",
+            "npm --workspace api run create-cert:prod",
+            "yarn --cwd api deploy",
+            "yarn workspace api deploy",
+            "yarn workspace api run sls-remove",
+            "pnpm -C api run app:config:prod",
+            "pnpm -C api update-api:prod-eu",
         ] {
             assert!(ask(&words(c)).is_some(), "{c}");
         }
@@ -455,6 +514,20 @@ mod tests {
             "pnpm exec pulumi preview",
             "nice pnpm run build",
             "timeout 60 pnpm test --filter api",
+            // Anchored forms the managed rules match, and script names only: never quoted arguments.
+            "pnpm deploy:prod",
+            "pnpm run deploy",
+            "pnpm --silent run release",
+            "pnpm run --silent deploy",
+            "npm run deploy",
+            "yarn deploy",
+            "pnpm commit -m \"feat: deploys the api\"",
+            "pnpm observe logs \"release notes\"",
+            "pnpm -C api commit -m \"deploys\"",
+            "pnpm --filter api observe \"release\"",
+            "yarn workspace api test",
+            "npm -w api run build",
+            "pnpm -C api run init:staging",
         ] {
             let got = ask(&words(c));
             if c == "npx sls invoke local -f fn" {
