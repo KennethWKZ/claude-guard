@@ -2505,6 +2505,7 @@ git-hard-reset.read-tree-debug-unpack-negated
 git-hard-reset.read-tree-dry-run-negated
 git-hard-reset.read-tree-reset-update
 git-hard-reset.read-tree-update-beside-index-only-delegates
+git-hard-reset.rtk-wrapper
 git-hard-reset.same-call-stash-pop-blocks
 git-hard-reset.same-call-unmodeled-program-blocks
 git-hard-reset.same-call-write-above-cd-subdirectory-blocks

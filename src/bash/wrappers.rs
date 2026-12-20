@@ -214,9 +214,74 @@ const ARGV_WRAPPERS: &[(&str, &str, &[&str], usize)] = &[
     ("coproc", "", &[], 0),
 ];
 
+/// rtk subcommands that run a whole command after them (`rtk err cargo build`, `rtk bypass git push`).
+const RTK_RUNNERS: &[&str] = &["err", "test", "summary", "run", "bypass"];
+/// rtk subcommands that read the files they name (`rtk read .env`): checked as `cat`.
+const RTK_READERS: &[&str] = &["read", "json", "log", "smart"];
+/// rtk's own commands, which run nothing else.
+const RTK_OWN: &[&str] = &[
+    "gain",
+    "pipeline",
+    "methods",
+    "plugins",
+    "tasks",
+    "cc-economics",
+    "config",
+    "discover",
+    "session",
+    "telemetry",
+    "llm-proxy",
+    "learn",
+    "recall",
+    "pipe",
+    "trust",
+    "untrust",
+    "verify",
+    "hook-audit",
+    "rewrite",
+    "hook",
+    "help",
+    "init",
+    "deps",
+    "env",
+];
+
+/// The command `rtk` runs: `rtk git push …` -> `git push …` (most subcommands run the tool of the same name),
+/// `rtk err CMD` -> `CMD`, `rtk read F` -> `cat F`; None for rtk's own commands. Options before the subcommand
+/// (`-v`, `--skip-env`) are skipped.
+pub(super) fn rtk_inner(seg: &[String]) -> Option<Vec<String>> {
+    if pyfs::basename(seg.first()?) != "rtk" {
+        return None;
+    }
+    let at = seg[1..].iter().position(|a| !a.starts_with('-'))? + 1;
+    let sub = seg[at].as_str();
+    let rest = &seg[at + 1..];
+    if RTK_OWN.contains(&sub) {
+        return None;
+    }
+    if RTK_RUNNERS.contains(&sub) {
+        let k = rest.iter().position(|a| !a.starts_with('-') || a == "--")?;
+        let k = if rest[k] == "--" { k + 1 } else { k };
+        return (k < rest.len()).then(|| rest[k..].to_vec());
+    }
+    let verb = if RTK_READERS.contains(&sub) {
+        "cat"
+    } else {
+        sub
+    };
+    Some(
+        std::iter::once(verb.to_string())
+            .chain(rest.iter().cloned())
+            .collect(),
+    )
+}
+
 /// The command an argv wrapper runs (`timeout 9 sudo ls` -> `sudo ls`), if any.
 pub(super) fn argv_wrapper_inner(seg: &[String]) -> Option<Vec<String>> {
     let verb = pyfs::basename(&seg[0]);
+    if verb == "rtk" {
+        return rtk_inner(seg);
+    }
     if LOADERS.contains(&verb) {
         let (_, inner) = loader_inner(seg)?;
         return (!inner.is_empty()).then_some(inner);

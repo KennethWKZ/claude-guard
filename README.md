@@ -239,6 +239,7 @@ Rust only: the Python guard ended the command at the `)` and let them through).
 
 The rules also hold for what a wrapper runs (Rust only):
 
+- `rtk`: most subcommands run the tool of the same name (`rtk git push`, `rtk aws …`), `err`, `test`, `summary`, `run` and `bypass` run the command after them, and `read`, `json`, `log` and `smart` read files like `cat`; a push rtk passes on is judged by its target, as the plain push is.
 - argv wrappers with their options: `timeout -s KILL 9`, `nice -n 5`, `env -i X=1`, `xargs -I{}`, `caffeinate -i`,
   `stdbuf -oL`, `setsid`, `ionice -c3`, `arch -arm64`, `chroot DIR`, `taskset`, `chrt`, `unbuffer`, `sandbox-exec`,
   `doas`, `pkexec`;

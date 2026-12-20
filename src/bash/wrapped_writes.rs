@@ -381,9 +381,12 @@ fn peel(seg: &[String]) -> Option<Vec<String>> {
 pub(super) fn ask(raw: &[String]) -> Option<String> {
     let mut seg = raw.to_vec();
     let mut layers = 0;
+    // Every layer peeled so far was rtk, which rewrites Claude's commands without changing what they do.
+    let mut rtk_only = true;
     for _ in 0..8 {
         if layers > 0 {
-            if let Some(w) = write_of(&seg) {
+            // A push rtk passes on is judged by its target (`git_rules::push_target`), as the plain push is.
+            if let Some(w) = write_of(&seg).filter(|w| !(rtk_only && w == "git push")) {
                 return Some(reason(&w));
             }
         } else if let Some((script, true)) = pm_script(&seg) {
@@ -411,6 +414,7 @@ pub(super) fn ask(raw: &[String]) -> Option<String> {
         }
         match peel(&seg) {
             Some(inner) if !inner.is_empty() => {
+                rtk_only &= seg.first().is_some_and(|v| pyfs::basename(v) == "rtk");
                 seg = inner;
                 layers += 1;
             }

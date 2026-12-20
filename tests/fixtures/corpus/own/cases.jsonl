@@ -1610,3 +1610,12 @@
 {"id": "git-discard.39", "section": "git discards and deletes: with no hook cwd the working tree can't be checked, so they ask (Rust only)", "command": "W=.claude/worktrees/x; git -C $W reset --hard HEAD", "verdict": "ask"}
 {"id": "git-discard.40", "section": "git discards and deletes: with no hook cwd the working tree can't be checked, so they ask (Rust only)", "command": "claude-guard worktree new x; git -C .claude/worktrees/x reset --hard HEAD", "verdict": "ask"}
 {"id": "git-discard.41", "section": "git discards and deletes: with no hook cwd the working tree can't be checked, so they ask (Rust only)", "command": "git -C $UNSET reset --hard HEAD", "verdict": "ask"}
+{"id": "rtk-wrapper.1", "section": "rtk runs the command after it: every rule sees through it (Rust only)", "command": "rtk git push origin master", "verdict": "ask"}
+{"id": "rtk-wrapper.2", "section": "rtk runs the command after it: every rule sees through it (Rust only)", "command": "rtk git push --force origin feature/x", "verdict": "block"}
+{"id": "rtk-wrapper.3", "section": "rtk runs the command after it: every rule sees through it (Rust only)", "command": "rtk git push origin --delete develop", "verdict": "block"}
+{"id": "rtk-wrapper.4", "section": "rtk runs the command after it: every rule sees through it (Rust only)", "command": "rtk read .env", "verdict": "block"}
+{"id": "rtk-wrapper.5", "section": "rtk runs the command after it: every rule sees through it (Rust only)", "command": "rtk err rm -rf ~/Documents", "verdict": "block"}
+{"id": "rtk-wrapper.6", "section": "rtk runs the command after it: every rule sees through it (Rust only)", "command": "rtk aws ec2 terminate-instances --instance-ids i-1", "verdict": "ask"}
+{"id": "rtk-wrapper.7", "section": "rtk runs the command after it: every rule sees through it (Rust only)", "command": "rtk git push origin feature/x", "verdict": "allow"}
+{"id": "rtk-wrapper.8", "section": "rtk runs the command after it: every rule sees through it (Rust only)", "command": "rtk git status", "verdict": "allow"}
+{"id": "rtk-wrapper.9", "section": "rtk runs the command after it: every rule sees through it (Rust only)", "command": "rtk gain", "verdict": "allow"}

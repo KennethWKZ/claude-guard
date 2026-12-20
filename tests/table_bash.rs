@@ -6564,3 +6564,57 @@ fn discards_in_named_and_fresh_worktrees() {
         fails.join("\n")
     );
 }
+
+/// `rtk` runs the command after it (most subcommands run the tool of the same name, `err`/`test`/`summary`/`run`/
+/// `bypass` run a whole command, `read`/`json`/`log`/`smart` read files like `cat`), so every rule sees through it;
+/// a push rtk passes on is judged by its target, like the plain push.
+#[test]
+fn rtk_runs_the_command_after_it() {
+    let cases: &[(&str, &str)] = &[
+        ("rtk git push origin master", "ask"),
+        ("rtk -v git push origin main", "ask"),
+        ("rtk git push --tags", "ask"),
+        ("rtk bypass git push origin master", "ask"),
+        ("rtk git push origin feature/x", "allow"),
+        ("rtk git push --force origin feature/x", "deny"),
+        ("rtk git push origin --delete develop", "deny"),
+        ("rtk read .env", "deny"),
+        ("rtk json secrets/.env.local", "deny"),
+        ("rtk aws ec2 terminate-instances --instance-ids i-1", "ask"),
+        ("rtk err rm -rf ~/Documents", "deny"),
+        ("rtk find ~/Documents -name x -delete", "deny"),
+        ("rtk aws s3 ls", "allow"),
+        ("rtk git status", "allow"),
+        ("rtk gain", "allow"),
+        ("rtk read README.md", "allow"),
+    ];
+    let mut fails = Vec::new();
+    for (cmd, want) in cases {
+        let o = run(&["bash"], &bash_input(cmd));
+        let got = serde_json::from_str::<serde_json::Value>(&o.stdout).map_or_else(
+            |_| "allow".to_string(),
+            |v| {
+                v["hookSpecificOutput"]["permissionDecision"]
+                    .as_str()
+                    .unwrap_or("allow")
+                    .to_string()
+            },
+        );
+        if got != *want {
+            fails.push(format!("want {want} :: {cmd:?} -> {}", o.stdout));
+        }
+    }
+    let o = run(&["bash"], &bash_input("rtk pip install requests"));
+    assert!(
+        o.code == 2 || o.stdout.contains("deny"),
+        "pip through rtk: {} {}",
+        o.code,
+        o.stdout
+    );
+    assert!(
+        fails.is_empty(),
+        "{} failed:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+}
