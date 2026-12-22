@@ -3,8 +3,9 @@
 # Cut a release in two steps, on a clean main:
 #   scripts/release.sh bump X.Y.Z         commit `chore(release): claude-guard X.Y.Z` (Cargo.toml + Cargo.lock), built
 #                                         and --version checked; then push main and let CI run on that commit
-#   scripts/release.sh tag X.Y.Z NOTES    after CI passed on that pushed commit: scan NOTES, tag vX.Y.Z (annotated),
-#                                         scan the tag, print the push command (pushing the tag starts release.yml)
+#   scripts/release.sh tag X.Y.Z NOTES    after CI passed on main's pushed HEAD (the bump, or later fixes that ship in
+#                                         the same unpublished version): scan NOTES, tag vX.Y.Z (annotated), scan the
+#                                         tag, print the push command (pushing the tag starts release.yml)
 # NOTES: first line `claude-guard X.Y.Z`, last line `claude-guard is an independent project, not affiliated with
 # Anthropic.` Both scans run the repo's pre-push hook with --check-text (core.hooksPath), so the patterns stay private.
 set -euo pipefail
@@ -40,7 +41,13 @@ tag)
   notes=$3
   [ -f "$notes" ] || die "no notes file $notes"
   [ "$(cargo_ver)" = "$ver" ] || die "Cargo.toml says $(cargo_ver), not $ver: run bump first"
-  [ "$(git log -1 --format=%s)" = "chore(release): claude-guard $ver" ] || die "HEAD isn't the $ver release commit"
+  # Fixes merged after the bump ship in the same version until it is published, so the bump may be below HEAD.
+  bump=$(git log --format='%H %s' | awk -v want="chore(release): claude-guard $ver" '{h = $1; sub(/^[^ ]+ /, "")} $0 == want && !b {b = h} END {print b}')
+  [ -n "$bump" ] || die "no $ver release commit in main's history: run bump first"
+  if [ "$bump" != "$(git rev-parse HEAD)" ]; then
+    print "release: these commits after the $ver bump ship in it too; the notes must cover them:"
+    git --no-pager log --format='  %h %s' "$bump..HEAD"
+  fi
   git rev-parse -q --verify "refs/tags/v$ver" >/dev/null && die "tag v$ver exists"
   rel=$(git rev-parse HEAD)
   git fetch -q origin main
