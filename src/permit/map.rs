@@ -55,6 +55,8 @@ pub struct Map {
     pub stacks: Vec<StackRule>,
     pub scripts: Vec<ScriptRule>,
     pub stages: Vec<String>,
+    /// EC2 instances whose read-only SSM commands are approved: only ever from the local file.
+    pub ssm_read: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -130,6 +132,7 @@ struct Part {
     stacks: Vec<StackRule>,
     scripts: Vec<ScriptRule>,
     stages: Vec<String>,
+    ssm_read: Vec<String>,
 }
 
 /// The team map and the local file merged. The local file only adds: its `prod` and `shared` stack rules go before
@@ -142,6 +145,7 @@ pub fn build(team: &str, local: Option<&str>) -> Result<Map, (bool, String)> {
         stacks: t.stacks,
         scripts: t.scripts,
         stages: t.stages,
+        ssm_read: Vec::new(),
     };
     if let Some(local) = local {
         let l = part(local, "environments.local.toml", true).map_err(|e| (true, e))?;
@@ -149,6 +153,7 @@ pub fn build(team: &str, local: Option<&str>) -> Result<Map, (bool, String)> {
             l.stacks.into_iter().partition(|r| r.env != Env::Nonprod);
         map.stacks = tight.into_iter().chain(map.stacks).chain(loose).collect();
         map.scripts.extend(l.scripts);
+        map.ssm_read = l.ssm_read;
         for s in l.stages {
             if !map.stages.contains(&s) {
                 map.stages.push(s);
@@ -165,6 +170,7 @@ fn part(text: &str, file: &str, local: bool) -> Result<Part, String> {
         stacks: Vec::new(),
         scripts: Vec::new(),
         stages: Vec::new(),
+        ssm_read: Vec::new(),
     };
     let mut schema = None;
     for (k, v) in &doc.root {
@@ -189,6 +195,10 @@ fn part(text: &str, file: &str, local: bool) -> Result<Part, String> {
         }
     }
     for (name, table) in &doc.tables {
+        if name == "ssm" {
+            p.ssm_read = ssm_read(table, local)?;
+            continue;
+        }
         if name != "serverless" {
             return Err(format!("unknown table [{name}]"));
         }
@@ -238,6 +248,28 @@ fn part(text: &str, file: &str, local: bool) -> Result<Part, String> {
         }
     }
     Ok(p)
+}
+
+fn ssm_read(table: &Table, local: bool) -> Result<Vec<String>, String> {
+    if !local {
+        return Err("[ssm] can only be set in environments.local.toml".into());
+    }
+    only_keys(table, &["read_only_instances"])?;
+    let mut ids = Vec::new();
+    for (_, v) in table {
+        ids = strings(v, "ssm.read_only_instances")?;
+    }
+    let is_id = |s: &String| {
+        s.strip_prefix("i-").is_some_and(|h| {
+            matches!(h.len(), 8 | 17) && h.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+        })
+    };
+    match ids.iter().find(|i| !is_id(i)) {
+        Some(i) => Err(format!(
+            "ssm.read_only_instances: {i:?} isn't an instance id"
+        )),
+        None => Ok(ids),
+    }
 }
 
 /// `prod` or `production` as a whole word (split at anything but letters and digits), any case.

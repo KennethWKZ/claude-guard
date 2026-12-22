@@ -591,7 +591,7 @@ It allows a call only when all of these hold:
 6. `claude-guard bash` would neither ask nor block the command (it runs in-process; a deploy behind `npx` asks there,
    so `npx sls deploy` prompts while `sls deploy` and a pnpm script running `npx sls deploy` can be approved).
 
-`aws` commands are out of scope and always prompt. A repository with no `origin`, or one the map doesn't list,
+`aws` commands prompt, except read-only ones sent to a server you list yourself (below). A repository with no `origin`, or one the map doesn't list,
 prompts. Rules are matched in order and the first match wins, so put `shared` and `prod` rules before the general
 `nonprod` ones. In globs, `*`, `?` and `[...]` stay within one folder name, `**` is any number of folders (none
 included, so `x/**` also matches `x` itself), and `{a,b}` lists alternatives.
@@ -632,6 +632,23 @@ three values, `schema` other than 1, `..` in a path, a stage named `prod`. A mis
 for the same folder wins), its `prod` and `shared` rules go before them (they can only tighten), its scripts after
 the map's, and its stages are added to the list. It may not set `enabled`, may leave out `schema` (if present it must
 be 1), and an error in it turns `permit` off like an error in the map.
+
+It is also the only place to list servers whose read-only commands through SSM are approved:
+
+```toml
+[ssm]
+read_only_instances = ["i-0123456789abcdef0"]   # EC2 instance ids; not allowed in environments.toml
+```
+
+- The call is `aws ssm send-command` with `--instance-ids` (all of them listed), `AWS-RunShellScript` and an inline
+  `--parameters` list, or `id=$(aws ssm send-command … --query Command.CommandId …)` followed by
+  `aws ssm get-command-invocation --command-id "$id"`. Base64, `file://`, `--targets` and variables prompt.
+- Every command in it must be a known read with known options: `systemctl status`, `is-active` and
+  `show -p <state property>`, `journalctl`, `docker ps`, `logs` and `compose ps`, `ls`, `stat`, `wc`, `df`, `ss`,
+  `grep -c`, and `grep`, `head` and `tail` of a file under `/var/log`. `systemctl show` without `-p`, `docker inspect`,
+  `docker exec`, `cat` and SSM's own `{{ssm:…}}` prompt, since they can print secrets.
+- Logs and `systemctl status` print what a service wrote or was started with, so don't list a server whose logs hold
+  data that Claude shouldn't see.
 
 `claude-guard permit --dry-run --command CMD --cwd DIR [--map F]` prints `allow: <rule> -> <target>` or
 `prompt: <reason>` for one command, without logging.

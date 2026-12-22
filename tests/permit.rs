@@ -998,6 +998,272 @@ fn missing_map_is_off_silently() {
     assert_eq!(dry_with(&map, APPLY, &f.infra(), &[]).0, "prompt");
 }
 
+const LISTED: &str = "i-0123456789abcdef0";
+const SSM_LOCAL: &str = "[ssm]\nread_only_instances = [\"i-0123456789abcdef0\", \"i-0a1b2c3d\"]\n";
+
+fn send(instances: &str, lines: &[&str]) -> String {
+    let list = serde_json::to_string(lines).unwrap().replace('\'', "'\\''");
+    format!(
+        "aws ssm send-command --instance-ids {instances} --document-name AWS-RunShellScript --parameters 'commands={list}'"
+    )
+}
+
+fn check_ssm(rows: &[(&str, String)]) {
+    let map = write_map("ssm", MAP, Some(SSM_LOCAL));
+    let cwd = fixture().svc();
+    let wrong: Vec<String> = rows
+        .iter()
+        .filter_map(|(want, cmd)| {
+            let (got, why) = dry_with(&map, cmd, &cwd, &[]);
+            (got != *want).then(|| format!("{cmd}\n    want {want}, got {got}: {why}"))
+        })
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn ssm_reads_on_a_listed_server() {
+    let reads = [
+        "systemctl show rollup.service -p ExecMainStatus -p ActiveState",
+        "systemctl show rollup.service --property=ActiveState,SubState --value",
+        "systemctl status nginx --no-pager",
+        "systemctl is-active nginx || true",
+        "systemctl list-timers --all",
+        "journalctl -u nginx -n 50 --no-pager --since today",
+        "docker ps -a --format '{{.Names}} {{.Status}}'",
+        "docker logs --tail 50 grafana 2>&1 | grep -i error | tail -5",
+        "docker compose -f /srv/app/docker-compose.yml ps",
+        "cd /srv/app && docker compose logs --tail 20 api",
+        "docker stats --no-stream",
+        "grep -c known-people /srv/app/run.sh",
+        "grep -n \"error\" /var/log/nginx/error.log",
+        "tail -n 20 /var/log/nginx/error.log",
+        "ls -la /srv/app 2>/dev/null",
+        "wc -l /srv/app/run.sh; sha256sum /srv/app/run.sh; stat -c %y /srv/app/run.sh",
+        "df -h / && free -m && uptime && date -u +%F",
+        "du -sh /var/log | sort -rh | head -5 | cut -f 1",
+        "ss -ltnp | grep 443",
+    ];
+    let mut rows: Vec<(&str, String)> = reads
+        .iter()
+        .map(|r| ("allow", send(LISTED, &[r])))
+        .collect();
+    let plain = send(LISTED, &["uptime", "df -h"]);
+    let fetch = "aws ssm get-command-invocation --instance-id i-0123456789abcdef0 --query StandardOutputContent --output text";
+    let captured = format!("{plain} --query Command.CommandId --output text");
+    for allowed in [
+        plain.clone(),
+        send("i-0123456789abcdef0 i-0a1b2c3d", &["uptime"]),
+        plain.replacen("aws ", "rtk aws --profile sandbox --region eu-west-1 ", 1),
+        format!("{plain} --comment 'timer state (read-only)' --timeout-seconds 60 --no-cli-pager"),
+        plain
+            .replace("'commands=", "'{\"commands\":")
+            .replace("]'", "]}'"),
+        format!("CID=$({captured}); sleep 4; {fetch} --command-id \"$CID\""),
+        format!("id=\"$({captured})\" && sleep 4 && {fetch} --command-id ${{id}}"),
+        format!(
+            "cid=$({captured})\naws ssm wait command-executed --command-id $cid --instance-id {LISTED}\n{fetch} --command-id \"${{cid}}\""
+        ),
+    ] {
+        rows.push(("allow", allowed));
+    }
+    check_ssm(&rows);
+}
+
+#[test]
+fn ssm_that_does_more_than_read_prompts() {
+    let lines = [
+        // Changes something.
+        "systemctl restart nginx",
+        "docker restart grafana",
+        "docker compose -f /srv/app/docker-compose.yml down",
+        "docker exec grafana ls",
+        "echo x > /etc/motd",
+        "ls / > /srv/out",
+        "ls / 2>/dev/null >/srv/out",
+        "uptime; rm /srv/app/x",
+        "uptime && kill 1",
+        "uptime & touch /srv/x",
+        // Reads by name, but can change or run something.
+        "sort -o /etc/passwd /etc/passwd",
+        "ls / | sort -o /srv/x",
+        "ls / | tee /srv/x",
+        "ls / | xargs rm",
+        "ls / | sh",
+        "ls / | sort --compress-program=sh",
+        "ss -K dst 10.0.0.1",
+        "date -s 2020-01-01",
+        "date 010100002020",
+        "hostname evil",
+        "journalctl --vacuum-time=1s",
+        "journalctl --rotate",
+        "journalctl --vacuum-siz=1",
+        "systemctl -H web-2 status nginx",
+        "find / -delete",
+        "awk 'BEGIN{system(\"id\")}'",
+        "env uptime",
+        "/tmp/uptime",
+        "PATH=/tmp uptime",
+        "bash -c uptime",
+        // Prints what may hold secrets.
+        "systemctl show app.service",
+        "systemctl show app.service -p Environment",
+        "systemctl show app.service -p ActiveState,Environment",
+        "systemctl show app.service --property=ExecStart",
+        "systemctl cat app.service",
+        "docker inspect app",
+        "docker compose config",
+        "docker ps --no-trunc",
+        "cat /srv/app/config.php",
+        "grep password /srv/app/config.php",
+        "grep -r password /srv",
+        "ls / | grep root /etc/passwd",
+        "ls / | tail /srv/app/config.php",
+        "grep -f /etc/passwd /var/log/messages",
+        "tail /srv/app/config.php",
+        "tail /var/log/../../srv/app/config.php",
+        "tail /var/log/cloud-init-output.log",
+        "head -5 notes.txt",
+        "echo $TOKEN",
+        "echo \"$(cat /srv/x)\"",
+        "echo `id`",
+        "ls /srv/*",
+        // SSM puts a stored parameter in before the shell runs.
+        "echo '{{ssm:/app/secret}}'",
+        "echo '{{ ssm:/app/secret }}'",
+        "docker ps --format '{{.Names}}{{ssm:/app/secret}}'",
+        "docker ps --format '{{json .}}'",
+        // Never returns.
+        "docker logs -f app",
+        "tail -f /var/log/messages",
+        "docker stats",
+    ];
+    let mut rows: Vec<(&str, String)> = lines
+        .iter()
+        .map(|l| ("prompt", send(LISTED, &[l])))
+        .collect();
+    let plain = send(LISTED, &["uptime"]);
+    let fetch = "aws ssm get-command-invocation --instance-id i-0123456789abcdef0 --output text";
+    let captured = format!("{plain} --query Command.CommandId --output text");
+    for refused in [
+        send(LISTED, &["uptime", "systemctl restart nginx"]),
+        plain.replace(
+            "'commands=[\"uptime\"]'",
+            "'{\"commands\":[\"uptime\\nreboot\"]}'",
+        ),
+        send(LISTED, &[]),
+        // Another server, or one permit can't see.
+        send("i-0ffffffffffffffff", &["uptime"]),
+        send("i-0123456789abcdef0 i-0ffffffffffffffff", &["uptime"]),
+        send("i-0123456789abcdef00", &["uptime"]),
+        send("$IID", &["uptime"]),
+        format!("{plain} --instance-ids i-0ffffffffffffffff"),
+        format!("{plain} --targets Key=tag:app,Values=web"),
+        plain.replace(
+            "--instance-ids i-0123456789abcdef0",
+            "--targets Key=InstanceIds,Values=i-0123456789abcdef0",
+        ),
+        // Another document, or parameters from somewhere else.
+        plain.replace("AWS-RunShellScript", "AWS-RunPowerShellScript"),
+        plain.replace("AWS-RunShellScript", "my-document"),
+        plain.replace("--document-name AWS-RunShellScript ", ""),
+        format!("{plain} --document-name my-document"),
+        format!("{plain} --parameters 'commands=[\"reboot\"]'"),
+        format!("{plain} --cli-input-json file:///tmp/x.json"),
+        format!("{plain} --endpoint-url http://127.0.0.1:1"),
+        format!("{plain} --output-s3-bucket-name other"),
+        plain.replace("'commands=[\"uptime\"]'", "file:///tmp/p.json"),
+        plain.replace("'commands=[\"uptime\"]'", "commands=uptime"),
+        plain.replace("uptime", "uptime\\u0020"),
+        plain.replace(
+            "'commands=[\"uptime\"]'",
+            "'{\"commands\":[\"uptime\"],\"workingDirectory\":[\"/srv\"]}'",
+        ),
+        plain.replace(
+            "'commands=[\"uptime\"]'",
+            "'{\"commands\":[\"uptime\"],\"commands\":[\"reboot\"]}'",
+        ),
+        // Other aws calls, alone or beside a read.
+        "aws ssm start-session --target i-0123456789abcdef0".into(),
+        "aws ssm get-parameter --name x --with-decryption".into(),
+        "aws ec2 describe-instances".into(),
+        format!("{fetch} --command-id 1"),
+        format!("{plain} && aws ec2 stop-instances --instance-ids i-0123456789abcdef0"),
+        format!("{plain}; rm -rf /tmp/x"),
+        format!("AWS_PROFILE=other {plain}"),
+        // Captures that could smuggle more than a command id.
+        format!("PATH=$({captured}); sleep 1"),
+        format!("AWS_PROFILE=$({captured}); {fetch} --command-id \"$AWS_PROFILE\""),
+        format!(
+            "cid=$({plain} --query '`x --endpoint-url http://127.0.0.1`' --output text); {fetch} --command-id $cid"
+        ),
+        format!("cid=$({plain}); {fetch} --command-id $cid"),
+        format!("cid=$({captured}; reboot); {fetch} --command-id \"$cid\""),
+        format!("cid=$({captured} | sh); {fetch} --command-id \"$cid\""),
+        format!("cid=$({captured}); echo $cid"),
+        format!("cid=$({captured}); {fetch} --command-id \"$cid$(id)\""),
+        format!("cid=$({captured}); {fetch} --command-id \"$cidx\""),
+        format!("cid=$({captured}); {fetch} --command-id \"$cid\" > /tmp/x"),
+        format!("cid=$({captured}); other=$({captured}); sleep 1"),
+    ] {
+        rows.push(("prompt", refused));
+    }
+    check_ssm(&rows);
+}
+
+#[test]
+fn ssm_servers_come_only_from_the_local_file() {
+    let cwd = fixture().svc();
+    let cmd = send(LISTED, &["uptime"]);
+    let (got, why) = dry_with(&fixture().map, &cmd, &cwd, &[]);
+    assert_eq!(
+        (got.as_str(), why.as_str()),
+        ("prompt", "aws isn't something permit approves")
+    );
+    let with_ssm = format!("{MAP}\n{SSM_LOCAL}");
+    let bad = [
+        (
+            with_ssm.as_str(),
+            None,
+            "[ssm] can only be set in environments.local.toml",
+        ),
+        (
+            MAP,
+            Some("[ssm]\nread_only_instances = [\"*\"]\n"),
+            "isn't an instance id",
+        ),
+        (
+            MAP,
+            Some("[ssm]\nread_only_instances = [\"i-0123\"]\n"),
+            "isn't an instance id",
+        ),
+        (
+            MAP,
+            Some("[ssm]\nread_only_instances = \"i-0123456789abcdef0\"\n"),
+            "must be a list",
+        ),
+        (
+            MAP,
+            Some("[ssm]\ninstances = [\"i-0123456789abcdef0\"]\n"),
+            "unknown key",
+        ),
+    ];
+    for (team, local, want) in bad {
+        let map = write_map("ssm-bad", team, local);
+        let (got, why) = dry_with(&map, &cmd, &cwd, &[]);
+        assert_eq!(got, "prompt");
+        assert!(
+            why.contains("the map is invalid") && why.contains(want),
+            "{why}"
+        );
+    }
+}
+
 #[test]
 fn local_file_only_adds() {
     let f = fixture();

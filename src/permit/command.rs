@@ -17,7 +17,7 @@ pub struct Found {
     pub target: String,
 }
 
-type R<T> = Result<T, String>;
+pub(super) type R<T> = Result<T, String>;
 
 /// Commands that change nothing a prompt guards; allowed anywhere in a command, never approved on their own.
 const INERT: &[&str] = &[
@@ -131,7 +131,7 @@ const SLS_BOOL_FLAGS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Op {
+pub(super) enum Op {
     Start,
     And,
     Seq,
@@ -139,10 +139,10 @@ enum Op {
     End,
 }
 
-struct Segment {
-    words: Vec<String>,
-    before: Op,
-    after: Op,
+pub(super) struct Segment {
+    pub(super) words: Vec<String>,
+    pub(super) before: Op,
+    pub(super) after: Op,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -180,14 +180,19 @@ impl<'a> Ctx<'a> {
 pub fn analyse(ctx: &mut Ctx, command: &str, cwd: &Path) -> R<Vec<Found>> {
     let cwd = std::fs::canonicalize(cwd).map_err(|_| "the session's folder doesn't exist")?;
     let mut found = Vec::new();
-    run_text(ctx, command, &cwd, Mode::Top, 0, &mut found)?;
+    let command = if ctx.map.ssm_read.is_empty() {
+        command.into()
+    } else {
+        super::server::send_and_fetch(command)
+    };
+    run_text(ctx, &command, &cwd, Mode::Top, 0, &mut found)?;
     if found.is_empty() {
         return Err("nothing in it is a deploy or apply permit approves".into());
     }
     Ok(found)
 }
 
-fn text_checks(text: &str) -> R<()> {
+pub(super) fn text_checks(text: &str) -> R<()> {
     for flag in ["--prod-go", "--allow-replace"] {
         if text.contains(flag) {
             return Err(format!("{flag} always asks"));
@@ -245,7 +250,8 @@ fn active_char(text: &str) -> R<Option<char>> {
     Ok(None)
 }
 
-fn segments(text: &str) -> R<Vec<Segment>> {
+/// `on_server`: also read `||` and `> /dev/null`, which only choose between reads and drop their output.
+pub(super) fn segments(text: &str, on_server: bool) -> R<Vec<Segment>> {
     let toks = shlex::split_lines(text).map_err(|_| "its quoting can't be read")?;
     let mut out = Vec::new();
     let mut cur: Vec<String> = Vec::new();
@@ -258,6 +264,14 @@ fn segments(text: &str) -> R<Vec<Segment>> {
             "&&" => Op::And,
             ";" | "\n" => Op::Seq,
             "|" => Op::Pipe,
+            "||" if on_server => Op::Seq,
+            ">" if on_server && toks.get(i).is_some_and(|f| f == "/dev/null") => {
+                i += 1;
+                if matches!(cur.last().map(String::as_str), Some("1" | "2")) {
+                    cur.pop();
+                }
+                continue;
+            }
             ">&" => {
                 // `2>&1` or `>&2`: one output stream joined to the other; the shell reads `2` before `>&` as the fd.
                 if !matches!(toks.get(i).map(String::as_str), Some("1" | "2")) {
@@ -395,7 +409,7 @@ fn run_text(
 ) -> R<()> {
     text_checks(text)?;
     let mut cur = cwd.to_path_buf();
-    for seg in segments(text)? {
+    for seg in segments(text, false)? {
         let words = unwrap_words(&seg.words)?;
         let Some(name) = words.first().map(String::as_str) else {
             return Err("an empty command".into());
@@ -427,6 +441,7 @@ fn run_text(
             }
             "pnpm" => pnpm(ctx, args, &cur, depth + 1, found)?,
             "tofu" | "terraform" if mode == Mode::Top => found.push(tofu(ctx, args, &cur)?),
+            "aws" if mode == Mode::Top => found.extend(super::server::aws(ctx.map, args)?),
             "terramate" if mode == Mode::Top => found.push(terramate(ctx, args, &cur)?),
             "bash" | "sh" | "zsh"
                 if mode == Mode::Top && args.first().is_some_and(|a| !a.starts_with('-')) =>
@@ -995,7 +1010,7 @@ mod tests {
     }
 
     fn seg_words(cmd: &str) -> Result<Vec<Vec<String>>, String> {
-        segments(cmd).map(|s| s.into_iter().map(|s| s.words).collect())
+        segments(cmd, false).map(|s| s.into_iter().map(|s| s.words).collect())
     }
 
     #[test]

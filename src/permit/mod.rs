@@ -9,6 +9,7 @@
 
 mod command;
 pub mod map;
+mod server;
 
 use crate::{hookio, quiet_panic};
 use serde_json::Value;
@@ -187,7 +188,7 @@ fn decide_command(command: &str, cwd: &str, input: &[u8], opts: &Options) -> Out
     };
     Outcome {
         allow: true,
-        reason: "every target is non-prod".into(),
+        reason: "every target is non-prod, or a listed server it only reads".into(),
         rule: join(&|f| &f.rule),
         target: join(&|f| &f.target),
         ..Outcome::default()
