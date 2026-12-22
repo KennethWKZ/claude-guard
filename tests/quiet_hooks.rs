@@ -65,6 +65,7 @@ fn a_panic_at_startup_is_quiet_and_never_shows_the_argument() {
         "web",
         "session-name",
         "repo",
+        "permit",
     ] {
         let out = Command::new(BIN)
             .arg(hook)

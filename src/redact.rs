@@ -91,6 +91,11 @@ fn cut(text: &str, max: usize) -> String {
     }
 }
 
+/// True when `command` holds an IC number or a known secret pattern (a log then keeps only its hash).
+pub fn has_secret(command: &str) -> bool {
+    mask_ic(command) != command || crate::prompt::mask_secrets(command) != command
+}
+
 /// The text a log keeps for `command`.
 pub fn command(command: &str) -> String {
     let base = ssm_summary(command).unwrap_or_else(|| command.to_string());

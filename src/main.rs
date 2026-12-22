@@ -34,6 +34,10 @@
 //!                         run next to the old hook: never blocks or copies, logs agreement
 //!                         (starts `<hook> --shadow-compare` detached and returns at once). Default reference:
 //!                         tests/reference/ in the build's checkout, or $CLAUDE_GUARD_REFERENCE_DIR
+//!   claude-guard permit [--map F] [--log F | --no-log] [--crash-log F]
+//!                         PermissionRequest Bash hook: allows a deploy or apply it can prove non-prod from the map
+//!   claude-guard permit --dry-run --command CMD --cwd DIR [--map F]
+//!                         prints allow or prompt and the reason
 //!   claude-guard --version
 //!
 //! Overrides are arguments, never environment variables: a repo's settings `env` reaches hooks and could
@@ -48,6 +52,7 @@ mod husky;
 mod jqlite;
 mod keyfiles;
 mod logfile;
+mod permit;
 mod prompt;
 mod pwd;
 mod pyfs;
@@ -111,14 +116,15 @@ pub fn home() -> String {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: claude-guard bash [--crash-log F] [--log F | --no-log] | asks [--days N] [--list] [--log F] [--projects DIR] [--policy F] | read | husky | worktree create|remove [--settings F ...] [--no-deps] [--log F] | worktree new <name> [--head] | worktree rm <name|path> | worktree list | worktree ports | worktree run -- <command> | prompt [--strict] [--terms F] [--log F] | web pre|post [--policy F] [--log F] [--guard F] [--terms F] | web --list-hosts | session-name | repo pre-bash [--crash-log F] | repo pre-bash --shadow --reference F [--reference F ...] [--log F] | repo pre-edit [--crash-log F] | repo edit-lock pre|post [--crash-log F] [--shadow [--log F]] | repo post-read [--crash-log F] | repo post-read --shadow --reference F [--records DIR] [--log F] | repo <subcommand> ... --project-dir DIR | dns-nxdomain [--port N] [--log F] | dns list|install|agent|check|status|remove|diagnose|help | <hook> --shadow [pre|post] [--reference F] [--pip-reference F] [--terms F] [--policy F] [--log F] | --version"
+        "usage: claude-guard bash [--crash-log F] [--log F | --no-log] | asks [--days N] [--list] [--log F] [--projects DIR] [--policy F] | read | husky | worktree create|remove [--settings F ...] [--no-deps] [--log F] | worktree new <name> [--head] | worktree rm <name|path> | worktree list | worktree ports | worktree run -- <command> | prompt [--strict] [--terms F] [--log F] | web pre|post [--policy F] [--log F] [--guard F] [--terms F] | web --list-hosts | session-name | permit [--map F] [--log F | --no-log] [--crash-log F] | permit --dry-run --command CMD --cwd DIR [--map F] | repo pre-bash [--crash-log F] | repo pre-bash --shadow --reference F [--reference F ...] [--log F] | repo pre-edit [--crash-log F] | repo edit-lock pre|post [--crash-log F] [--shadow [--log F]] | repo post-read [--crash-log F] | repo post-read --shadow --reference F [--records DIR] [--log F] | repo <subcommand> ... --project-dir DIR | dns-nxdomain [--port N] [--log F] | dns list|install|agent|check|status|remove|diagnose|help | <hook> --shadow [pre|post] [--reference F] [--pip-reference F] [--terms F] [--policy F] [--log F] | --version"
     );
     std::process::exit(64);
 }
 
 /// Subcommands Claude Code runs as hooks: their panics print nothing (`quiet_panic::quiet_everywhere`).
-const HOOKS: [&str; 8] = [
+const HOOKS: [&str; 9] = [
     "bash",
+    "permit",
     "read",
     "husky",
     "prompt",
@@ -313,6 +319,9 @@ fn main() {
         // The built-in block list for dns-blocklist; reads no stdin.
         print!("{}", web::list_hosts());
         return;
+    }
+    if cmd == "permit" {
+        std::process::exit(permit::main(&args[1..]));
     }
     if cmd == "asks" {
         std::process::exit(asks::main(&args[1..]));

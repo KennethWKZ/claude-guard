@@ -33,6 +33,7 @@ Claude Code's sandbox and permission rules, not instead of them. See [What it do
 | `claude-guard repo pre-edit` | PreToolUse `Edit\|MultiEdit\|Write\|NotebookEdit`, in one repo | Refuses Claude's edits to files the repo's scripts own (generated files, a script-written ledger), matched case-insensitively against the configured patterns | allows, logs one line |
 | `claude-guard repo edit-lock pre\|post` | PreToolUse and PostToolUse `Edit\|MultiEdit\|Write`, in one repo | Makes Claude's edits to the repo's locked folders take the same per-file lock its scripts take (as a short lease), then records the write in the repo's write ledger and the session's post-read record | allows, logs one line |
 | `claude-guard repo post-read` | PostToolUse `Read\|Bash`, in one repo | Tells a session that a file it read earlier in the repo's tracked folders was changed since by someone else (another session, a script, a person), so it reads it again before relying on it; per-session records shared with `repo edit-lock post` | prints nothing, logs one line |
+| `claude-guard permit` | PermissionRequest `Bash` | Answers a permission prompt with "allow" only when it can prove from your environment map that every target is non-prod: a Serverless deploy to a listed stage (also through a pnpm script), `tofu`/`terraform` `plan` or `apply <saved plan>` in a non-prod stack folder, the same under `terramate run`, or a mapped wrapper script's `apply`. Never denies | prints nothing, so the prompt shows (fail towards the prompt) |
 | `claude-guard dns-nxdomain` | not a hook | A tiny DNS responder that answers "no such domain" for blocked domains (see below) | skips that reply |
 | `claude-guard dns <command>` | not a hook | Sets up and checks the macOS DNS blocklist that sends those domains to the responder (see below) | stops with the failing command's exit code |
 
@@ -92,6 +93,9 @@ change `PATH` for hooks, and a bare name would then run whatever that repository
         { "type": "command", "command": "~/.local/bin/claude-guard session-name", "timeout": 5 }
       ] }
     ],
+    "PermissionRequest": [
+      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "~/.local/bin/claude-guard permit", "timeout": 10 }] }
+    ],
     "SessionStart": [
       { "hooks": [
         { "type": "command", "command": "~/.local/bin/claude-guard husky", "timeout": 10 },
@@ -112,6 +116,8 @@ use them. To check it works, ask Claude Code to run `grep -r x .`: the Bash guar
 | --- | --- | --- |
 | `~/.config/claude-guard/blocked-terms.txt` | `prompt`, `web pre` | Names to watch for (customers, projects): one per line, `#` starts a comment, matched in any case as whole words. Optional |
 | `~/.config/claude-guard/url-policy.json` | `web pre` | Your own `allow_hosts`, `block_hosts` and `warn_hosts` lists on top of the built-in ones. Optional |
+| `~/.config/claude-guard/environments.toml` | `permit` | Which stacks, wrapper-script arguments and Serverless stages are non-prod (see [`claude-guard permit`](#claude-guard-permit)). Read from the home folder in the user database, not `$HOME`. Without it `permit` is off and logs nothing |
+| `~/.config/claude-guard/environments.local.toml` | `permit` | Your own additions to that map, read after it; it can only add rules |
 | `<repo>/.claude/repo-guard.json` | `repo pre-bash`, `repo pre-edit`, `repo edit-lock`, `repo post-read` | That repo's rules and wording (version 1): `error_log`; under `pre_bash.logs_insights` the `guard_module` name and the `raw_cli_reason`, `script_reason` (`{path}`), `inline_reason` and `block_message` (`{why}`) texts; for the shared-tree guard `repo_label`, `locked_dirs`, `output_dirs` and the `pre_bash.git` (`block_message` with `{op}` `{message}` `{advice}`, per-operation `messages` and `advice`, defaults, `saved_prune_message`), `shell_writes`, `interpreter_writes` and `write_ledger` (`dir`, `override_env`) sections. Each rule set is on when its section is there. For `repo post-read`, `post_read`: `tracked_dirs`, `untracked_dirs`, `generated`, `record_dir`, `layer_suffixes`, `entity_command` (`runner`, `command`, `schema_dir`, `folder_key`), `read_only_runner_commands` and the `messages` (`changed_elsewhere` and `during_command` with `{files}`, `stale`). For `repo pre-edit`, `pre_edit.rules`: an ordered list of `patterns` (Python regexes) and a `reason` (`{path}`). For `repo edit-lock`, `locked_dirs` and `edit_lock`: `lock_dir`, `skip_dirs`, `ledger_dir`, `tools`, `lease_seconds`, `wait_seconds`, optional `wait_env`, `empty_stale_seconds`, `guard_stale_seconds`, `blocked` (`{holder}` `{lock}`), `holder_lease`, `holder_pid` (`{pid}`) and `holder_unknown`; with a `post_read` section it also writes the session's record. Found through `CLAUDE_PROJECT_DIR`; missing or invalid, the hook allows and says so in a `systemMessage` |
 
 Logs go to `~/.local/state/claude-guard/` (owner-only files; `husky.log` and `bash-crash.log` rotate to `<log>.1` at
@@ -123,6 +129,7 @@ and rotate at 5 MB):
 | `bash.log` | one JSON line per Bash ask or block: time, session id, folder, verdict, rule. An ask also keeps the reason and the command, with Malaysian IC numbers, known secret patterns and long key-like tokens masked, an `aws ssm send-command` payload cut to its first line and the instance ids, at most 300 characters; a block keeps only the command's SHA-256. Always on; `bash --log F` moves it, `--no-log` turns it off |
 | `web.log` | scheme, host and path of URLs denied or warned about (never query strings or page text), and DNS responder hits |
 | `allow-name.log` | one line per prompt that went through with a watched name: time, session id, folder; never the name |
+| `permit.log` | one JSON line per `permit` decision: time, session id, folder, outcome (`allow` or `prompt`), the reason, and for an allow the map rule and target; the command masked as in `bash.log`, or only its SHA-256 when it holds a secret-looking value or claude-guard bash would ask or block it. An invalid map is logged once (`outcome` `off`) until the error changes |
 | `husky.log` | errors while copying into worktrees |
 | `bash-crash.log` | when the Bash guard crashed: which rule set, and the error (a panic gives only its source line); never the command |
 
@@ -544,6 +551,92 @@ Sets that up and checks it. The list is the web guard's built-in blocked hosts (
 It is a port of a bash script (`tests/reference/dns-blocklist`) with the same messages and exit codes, checked against
 it by `tests/table_dns_blocklist.rs` and `tests/differential_dns_blocklist.rs` on fake Macs (a temp folder for
 `/etc/resolver`, stub `sudo`, `launchctl`, `scutil` and `dig`), so the tests never touch the real system.
+
+### `claude-guard permit`
+
+A PermissionRequest hook: it runs when Claude Code is about to show a permission dialog for a Bash call, whatever
+caused it (a managed or project `ask` rule, or Claude Code's own default-mode prompt), and answers "allow" only for
+the narrow set below. It never answers "deny" and can't override a deny rule. Anything it can't prove prints nothing,
+and the dialog shows as before.
+
+It allows a call only when all of these hold:
+
+1. The map loaded and is valid, `enabled` isn't `false`, and `CLAUDE_GUARD_PERMIT` isn't `off`.
+2. The call comes from the main session (no `agent_id`): subagents' calls keep prompting.
+3. The command reads completely: simple commands joined by `&&`, `;`, newlines and pipes into `tail`, `head`, `grep`
+   or `wc`, with `2>&1` allowed. Variables, substitutions, globs, comments, `~`, other redirections, `||`, `&`,
+   subshells, `eval` and `bash -c` all prompt. A leading `rtk` (and `rtk bypass`/`err`), `command`, `time` and `noglob`
+   are read through. A `cd DIR &&` moves the folder the rest is judged in; `cd` with `;`, `||` or a pipe prompts.
+4. Every simple command is either in scope and proven non-prod, or harmless (`cd`, `echo`, `true`, `pwd`, `date`,
+   `sleep`, `ls`, `tail`, `head`, `grep`, `wc`), and at least one is in scope:
+   - `serverless`/`sls deploy [function]` with exactly one `--stage`/`-s` that is in `serverless.nonprod_stages`
+     (exact match). No stage, `--package`, or an option it doesn't know prompts. `sls remove` always prompts.
+   - `pnpm [run] [--silent] <script>` with no arguments after it: the script is read from the nearest `package.json`
+     (never run) and must itself be an approvable Serverless deploy, following `pnpm run <other>` up to 3 scripts deep.
+     A `pre`/`post` script for it, pnpm's own command names without `run` (`pnpm deploy`), or anything else in the
+     script (a build step, `./script.sh`, a variable) prompts.
+   - `tofu`/`terraform [-chdir=DIR] plan|apply`: the folder (`-chdir`, else the session's folder plus any `cd`), with
+     symlinks resolved, relative to its git top level, must match a `nonprod` stack rule for the repository's
+     `origin` (`owner/repo`). `apply` needs exactly one saved plan file in that folder; a bare `apply`,
+     `-auto-approve`, `-destroy`, `-var-file`, `-var`, `-target`, `-replace`, `TF_WORKSPACE`/`TF_CLI_ARGS*`/`TF_DATA_DIR`
+     in the environment, or a selected workspace other than `default` prompts. `destroy`, `state`, `import`,
+     `taint`, `untaint`, `force-unlock`, `output`, `console` and `workspace` always prompt.
+   - `terramate [-C DIR] run [-C DIR] [--] tofu|terraform plan|apply <plan>`: every folder below the run folder, not
+     just the run folder, must match a `nonprod` rule, so a shared or prod stack anywhere below keeps it prompting.
+   - A wrapper script listed under `[[scripts]]` (run as `path/to/script` or `bash path/to/script`), whose argument
+     number `arg` matches one of its `nonprod` globs and whose only other argument is `apply`.
+5. Nothing in the command contains `--prod-go`, `--allow-replace` or the word `prod` or `production`.
+6. `claude-guard bash` would neither ask nor block the command (it runs in-process; a deploy behind `npx` asks there,
+   so `npx sls deploy` prompts while `sls deploy` and a pnpm script running `npx sls deploy` can be approved).
+
+`aws` commands are out of scope and always prompt. A repository with no `origin`, or one the map doesn't list,
+prompts. Rules are matched in order and the first match wins, so put `shared` and `prod` rules before the general
+`nonprod` ones. In globs, `*`, `?` and `[...]` stay within one folder name, `**` is any number of folders (none
+included, so `x/**` also matches `x` itself), and `{a,b}` lists alternatives.
+
+```toml
+schema = 1          # required; a map with a newer schema turns permit off
+enabled = true      # optional (default true); false is the kill switch, as is CLAUDE_GUARD_PERMIT=off
+
+[[stacks]]
+repo = "example-org/infra"          # origin owner/repo, or "*" for any repository
+path = "stacks/staging/{shared,accounts}/**"
+env = "shared"                      # nonprod | prod | shared; only nonprod is ever approved
+
+[[stacks]]
+repo = "example-org/infra"
+path = "stacks/staging/**"
+env = "nonprod"
+
+[[stacks]]
+repo = "example-org/infra"
+path = "stacks/production/**"
+env = "prod"
+
+[[scripts]]
+repo = "*"                          # optional, default "*"
+path = "infrastructure/scripts/tf.sh"   # relative to the git top level
+arg = 1                             # which argument names the environment (1-based)
+nonprod = ["*/staging", "staging"]
+
+[serverless]
+nonprod_stages = ["staging"]
+```
+
+Any error turns `permit` off for every call (logged once): an unknown key or table, a bad glob, an `env` outside the
+three values, `schema` other than 1, `..` in a path, a stage named `prod`. A missing map turns it off silently.
+
+`environments.local.toml`, next to the map, can only add: its `nonprod` stack rules go after the map's (a map rule
+for the same folder wins), its `prod` and `shared` rules go before them (they can only tighten), its scripts after
+the map's, and its stages are added to the list. It may not set `enabled`, may leave out `schema` (if present it must
+be 1), and an error in it turns `permit` off like an error in the map.
+
+`claude-guard permit --dry-run --command CMD --cwd DIR [--map F]` prints `allow: <rule> -> <target>` or
+`prompt: <reason>` for one command, without logging.
+
+Limits: the hook trusts the repository's `origin` remote and a saved plan file's contents (a plan made elsewhere and
+copied into a non-prod folder would be applied); it reads `package.json` but not `serverless.yml`, `.npmrc` or what
+a plan will change. The log is the record of what it approved.
 
 ## What it doesn't cover
 
