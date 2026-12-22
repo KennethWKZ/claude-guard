@@ -781,6 +781,43 @@ fn unreadable_or_out_of_scope() {
 }
 
 #[test]
+fn quoted_glob_and_comment_characters_are_plain_text() {
+    check(&[
+        (
+            "allow",
+            "svc",
+            "sls deploy -s stg && echo 'done [ok] *.x ~ # {a} ?'",
+        ),
+        (
+            "allow",
+            "svc",
+            "sls deploy -s stg && echo \"done [ok] *.x ~ # {a} ?\"",
+        ),
+        ("allow", "svc", "sls deploy -s stg 2>&1 | grep '^[Ee]rror'"),
+        (
+            "allow",
+            "svc",
+            "sls deploy -s stg && echo 'cost: $5' \"it's\"",
+        ),
+        ("prompt", "svc", "sls deploy -s stg && echo \"$HOME\""),
+        ("prompt", "svc", "sls deploy -s stg && echo \"\\$HOME\""),
+        ("prompt", "svc", "sls deploy -s stg && echo \"`date`\""),
+        ("prompt", "svc", "sls deploy -s stg && echo 'a'[b]"),
+        ("prompt", "svc", "sls deploy -s stg && echo \\[b\\]"),
+        ("prompt", "svc", "sls deploy -s stg && echo \\'[b]\\'"),
+        ("prompt", "svc", "sls deploy -s stg && echo \"a\"*"),
+        ("prompt", "svc", "sls deploy -s stg && echo \"a"),
+    ]);
+    let f = fixture();
+    let (v, why) = dry(
+        "rtk gh run view 1 -R o/r --json jobs -q '.jobs[]|.name'",
+        &f.svc(),
+    );
+    assert_eq!(v, "prompt");
+    assert!(why.contains("gh isn't something permit approves"), "{why}");
+}
+
+#[test]
 fn allow_names_rule_and_target() {
     let f = fixture();
     let (v, why) = dry(

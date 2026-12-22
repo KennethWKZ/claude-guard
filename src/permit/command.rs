@@ -193,10 +193,7 @@ fn text_checks(text: &str) -> R<()> {
             return Err(format!("{flag} always asks"));
         }
     }
-    if let Some(c) = text
-        .chars()
-        .find(|c| "$`#*?[]{}~".contains(*c) || (c.is_control() && !"\n\t\r".contains(*c)))
-    {
+    if let Some(c) = active_char(text)? {
         return Err(format!(
             "{c:?} can change what runs (expansion, glob or comment), which permit doesn't read"
         ));
@@ -205,6 +202,47 @@ fn text_checks(text: &str) -> R<()> {
         return Err("it names prod".into());
     }
     Ok(())
+}
+
+/// The first character the shell would act on rather than pass through: unquoted `$`, backticks, globs, braces,
+/// `#` and `~`; inside double quotes only `$` and backticks; nothing inside single quotes. Control characters
+/// (other than newline, tab and CR) count anywhere. An escaped character outside quotes still counts.
+fn active_char(text: &str) -> R<Option<char>> {
+    let mut q: Option<char> = None;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c.is_control() && !"\n\t\r".contains(c) {
+            return Ok(Some(c));
+        }
+        match q {
+            Some('\'') if c == '\'' => q = None,
+            Some('\'') => {}
+            Some(_) if c == '"' => q = None,
+            Some(_) if c == '$' || c == '`' => return Ok(Some(c)),
+            Some(_) if c == '\\' => {
+                if let Some(n) = chars.next()
+                    && (n == '$' || n == '`' || (n.is_control() && !"\n\t\r".contains(n)))
+                {
+                    return Ok(Some(n));
+                }
+            }
+            Some(_) => {}
+            None if c == '\'' || c == '"' => q = Some(c),
+            None if c == '\\' => {
+                if let Some(n) = chars.next()
+                    && ("$`#*?[]{}~".contains(n) || (n.is_control() && !"\n\t\r".contains(n)))
+                {
+                    return Ok(Some(n));
+                }
+            }
+            None if "$`#*?[]{}~".contains(c) => return Ok(Some(c)),
+            None => {}
+        }
+    }
+    if q.is_some() {
+        return Err("its quoting can't be read".into());
+    }
+    Ok(None)
 }
 
 fn segments(text: &str) -> R<Vec<Segment>> {
