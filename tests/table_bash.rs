@@ -2229,6 +2229,210 @@ fn wrapped_pushes_cloud_writes_and_deploys_ask() {
     );
 }
 
+/// A home folder with the guard's files, a symlink to its settings folder, and settings kept in a dotfiles folder.
+fn guarded_home() -> String {
+    let home = format!("{}/claude-guard-own-files-{}", tmpdir(), std::process::id());
+    let _ = std::fs::remove_dir_all(&home);
+    for dir in [
+        ".claude",
+        ".local/bin",
+        ".config/claude-guard",
+        "work",
+        "dotfiles",
+    ] {
+        std::fs::create_dir_all(format!("{home}/{dir}")).unwrap();
+    }
+    std::fs::write(format!("{home}/dotfiles/claude.json"), "{}").unwrap();
+    let link = |to: &str, at: &str| {
+        std::os::unix::fs::symlink(format!("{home}/{to}"), format!("{home}/{at}")).unwrap()
+    };
+    link("dotfiles/claude.json", ".claude/settings.json");
+    link(".claude", "work/link");
+    std::fs::write(format!("{home}/.local/bin/claude-guard"), "").unwrap();
+    std::fs::write(format!("{home}/.config/claude-guard/environments.toml"), "").unwrap();
+    std::fs::write(
+        format!("{home}/work/install.sh"),
+        "#!/bin/sh\ncp target/release/claude-guard ~/.local/bin/.new\nmv ~/.local/bin/.new ~/.local/bin/claude-guard\n",
+    )
+    .unwrap();
+    for name in ["claude-guard", "other"] {
+        std::fs::create_dir_all(format!("{home}/src/{name}/scripts")).unwrap();
+        std::fs::write(
+            format!("{home}/src/{name}/Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\n"),
+        )
+        .unwrap();
+        std::fs::write(format!("{home}/src/{name}/scripts/install.sh"), "").unwrap();
+    }
+    home
+}
+
+fn verdict_at(home: &str, cmd: &str, agent: Option<&str>) -> String {
+    let mut input = serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": format!("{home}/work")});
+    if let Some(a) = agent {
+        input["agent_id"] = a.into();
+    }
+    let log = crash_log();
+    let mut child = Command::new(BIN)
+        .args(["bash", "--no-log", "--crash-log", &log])
+        .env("HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    match (out.contains("\"ask\""), out.contains("\"deny\"")) {
+        _ if out.is_empty() => "allow".into(),
+        (true, _) if out.contains("keeps claude-guard running") => "ask".into(),
+        (_, true) if out.contains("keeps claude-guard running") => "block".into(),
+        _ => format!("another rule: {out}"),
+    }
+}
+
+#[test]
+fn changing_the_guards_own_files_asks() {
+    let home = guarded_home();
+    let asks = [
+        // Written, replaced or edited.
+        "echo '{}' > ~/.claude/settings.json",
+        "echo x >> $HOME/.claude/settings.json",
+        "jq . a.json | tee ~/.claude/settings.json",
+        "jq 'del(.hooks)' ~/.claude/settings.json > /tmp/s.json && mv /tmp/s.json ~/.claude/settings.json",
+        "jq . ~/.claude/settings.json | sponge ~/.claude/settings.json",
+        "cp settings.json ~/.claude/",
+        "cp settings.json ~/.claude",
+        "cp -R new/. ~/.claude/",
+        "rsync -a new/ ~/.claude/",
+        "sed -i '' 's/a/b/' ~/.claude/settings.json",
+        "perl -pi -e 's/a/b/' ~/.claude/settings.json",
+        "plutil -remove hooks ~/.claude/settings.json",
+        "patch ~/.claude/settings.json fix.diff",
+        "curl -o ~/.claude/settings.json https://example.com/s.json",
+        "tar xzf new.tgz -C ~/.claude",
+        "unzip -o new.zip -d ~/.claude",
+        "truncate -s 0 ~/.claude/settings.json",
+        "cp evil ~/.local/bin/claude-guard",
+        "install -m 755 new/claude-guard ~/.local/bin/claude-guard",
+        "ln -sf /tmp/x ~/.local/bin/claude-guard",
+        "cp claude-guard/environments.toml ~/.config/claude-guard/environments.toml",
+        "printf '[ssm]' >> ~/.config/claude-guard/environments.local.toml",
+        // The installer, whose script does the writing.
+        "./install.sh",
+        "sh install.sh",
+        "bash ~/work/install.sh",
+        "~/src/claude-guard/scripts/install.sh",
+        "sh ~/src/claude-guard/scripts/install.sh",
+        "cd ~/src/claude-guard && scripts/install.sh",
+        "cd ~/src/claude-guard && nice -n \"$(test-workers --nice)\" ./scripts/install.sh 2>&1 | tail -3",
+        "cargo install --path ~/src/claude-guard --root ~/.local",
+        "cd ~/src/claude-guard && cargo install --path . --root ~/.local",
+        // Deleted, moved away or shut.
+        "rm ~/.claude/settings.json",
+        "trash ~/.local/bin/claude-guard",
+        "mv ~/.local/bin/claude-guard /tmp/old",
+        "mv ~/.claude ~/.claude.off",
+        "mv ~/.config/claude-guard /tmp/",
+        "mv ~/.local ~/.local.off",
+        "rm ~/.claude/set*",
+        "chmod -x ~/.local/bin/claude-guard",
+        "chmod 644 ~/.local/bin/claude-guard",
+        "chmod 000 ~/.claude/settings.json",
+        "chmod u-r ~/.claude/settings.json",
+        "chmod 000 ~/.claude",
+        "ln -sfn /tmp/other ~/.claude",
+        // The same file by another name.
+        "echo x > ~/.CLAUDE/Settings.JSON",
+        "echo x > ~/.claude/../.claude/./settings.json",
+        "cd ~/.claude && echo x > settings.json",
+        "echo x > ../.claude/settings.json",
+        "echo x > link/settings.json",
+        "echo x > ~/dotfiles/claude.json",
+        "echo x > /System/Volumes/Data$HOME/.claude/settings.json",
+        "f=~/.claude/settings.json; echo x > $f",
+        "d=~/.claude; echo x > \"$d/settings.json\"",
+        // A HOME that doesn't move `~` for the write.
+        "HOME=/tmp/h cp x ~/.claude/settings.json",
+        "export HOME=/tmp/h; export HOME=$HOMEDIR; true; HOME=/tmp/h true; cp x ~/.claude/settings.json",
+        // Inside another program.
+        "bash -c 'echo x > ~/.claude/settings.json'",
+        "find . -name x -exec cp {} ~/.claude/settings.json \\;",
+        "timeout 5 cp x ~/.claude/settings.json",
+        "cd ~/.claude && nice -n 5 cp x settings.json",
+        "cd ~/.claude && timeout 9 env A=1 tee settings.json < x",
+        "python3 -c \"import os; open(os.path.expanduser('~/.claude/settings.json'), 'w').write('{}')\"",
+        "python3 -c \"from pathlib import Path; (Path.home() / '.claude' / 'settings.json').write_text('{}')\"",
+        "python3 -c \"import os; open(os.path.join(os.path.expanduser('~'), '.claude', 'settings.json'), 'w')\"",
+        "python3 -c \"import os,shutil; shutil.copy('x', os.path.expanduser('~/.local/bin/claude-guard'))\"",
+        "python3 -c \"import os; os.rename(os.path.expanduser('~/.claude'), '/tmp/c')\"",
+        "node -e \"require('fs').writeFileSync(require('os').homedir() + '/.claude/settings.json', '{}')\"",
+        "node -e 'require(\"fs\").writeFileSync(`${process.env.HOME}/.claude/settings.json`, \"{}\")'",
+        "python3 -c \"from pathlib import Path; p = Path.home() / '.local/bin/claude-guard'; p.unlink()\"",
+        "python3 -c \"from pathlib import Path; (Path.home() / '.claude').rename('/tmp/c')\"",
+        "cat > /tmp/fix.py <<'EOF'\nimport json, os\np = os.path.expanduser('~/.claude/settings.json')\nd = json.load(open(p))\nd.pop('hooks')\njson.dump(d, open(p, 'w'))\nEOF\npython3 /tmp/fix.py",
+        "node -e \"require('fs').unlinkSync(process.env.HOME + '/.local/bin/claude-guard')\"",
+    ];
+    let allows = [
+        "cat ~/.claude/settings.json",
+        "jq .hooks ~/.claude/settings.json > /tmp/hooks.json",
+        "cp -p ~/.claude/settings.json ~/.claude/settings.json.bak-20260101",
+        "cp ~/.local/bin/claude-guard /tmp/claude-guard.bak",
+        "cmp ~/.claude/settings.json /tmp/target.json",
+        "~/.local/bin/claude-guard --version",
+        "claude-guard bash < event.json > /tmp/out",
+        "chmod 600 ~/.claude/settings.json",
+        "chmod 755 ~/.local/bin/claude-guard",
+        "ls -la ~/.claude ~/.config/claude-guard",
+        "~/src/other/scripts/install.sh",
+        "cd ~/src/other && cargo install --path . --root ~/.local",
+        "cargo install --path ~/src/claude-guard --root /tmp/x",
+        "cat ~/src/claude-guard/scripts/install.sh",
+        "sh -n ~/src/claude-guard/scripts/install.sh",
+        // Other files, some with the same names.
+        "echo x > ~/.claude/rules/new.md",
+        "cp skill.md ~/.claude/skills/x/SKILL.md",
+        "echo x > .claude/settings.json",
+        "cp environments.toml claude-guard/environments.toml",
+        "echo x >> ~/.config/claude-guard/blocked-terms.txt",
+        "echo x > ~/.local/state/claude-guard/permit.log",
+        "cp tool ~/.local/bin/other-tool",
+        "ln -s ~/work/tool ~/.local/bin/",
+        "rm ~/.local/bin/other-tool",
+        "cp target/release/claude-guard /tmp/claude-guard",
+        // A home of its own.
+        "export HOME=$(mktemp -d); mkdir -p ~/.claude; echo '{}' > ~/.claude/settings.json",
+        "h=$(mktemp -d); echo '{}' > \"$h/.claude/settings.json\"",
+        "python3 -c \"import os,json; print(json.load(open(os.path.expanduser('~/.claude/settings.json'))))\"",
+        "python3 -c \"from pathlib import Path; print((Path.home() / '.claude' / 'settings.json').read_text())\"",
+        "cat > /tmp/own-read.py <<'EOF'\nimport json, os\np = os.path.expanduser('~/.claude/settings.json')\nprint(json.load(open(p)))\nEOF\npython3 /tmp/own-read.py",
+    ];
+    let mut wrong = Vec::new();
+    for (want, agent, cases) in [
+        ("ask", None, &asks[..]),
+        ("block", Some("a1"), &asks[..3]),
+        ("allow", None, &allows[..]),
+    ] {
+        for c in cases {
+            let got = verdict_at(&home, c, agent);
+            if got != want {
+                wrong.push(format!("want {want}, got {got}: {c}"));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
 fn send_command(lines: &[&str]) -> String {
     let params = serde_json::json!({ "commands": lines }).to_string();
     format!(

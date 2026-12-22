@@ -134,6 +134,7 @@ mod interp;
 mod key_files;
 mod lookalike;
 mod ops;
+mod own_files;
 mod persist;
 mod revshell;
 mod scripts;
@@ -1081,6 +1082,9 @@ fn interp_file_commands(raw_segs: &[Vec<String>], cwd: &Cwd) -> Vec<String> {
             None if first.contains('/') => (None, first.clone()),
             None => continue,
         };
+        if let Some(body) = context::written(&file) {
+            out.extend(own_files::script_commands(&body));
+        }
         let scripts::Script::Text(text, canon) = scripts::read_script(&file, cwd_str(cwd), true)
         else {
             continue;
@@ -1099,6 +1103,7 @@ fn interp_file_commands(raw_segs: &[Vec<String>], cwd: &Cwd) -> Vec<String> {
         if scripts::enter(&canon) {
             out.extend(interp::code_commands(lang, &text));
             out.extend(deletes::code_deletes(lang, &text, false));
+            out.extend(own_files::script_commands(&text));
             scripts::leave(&canon);
         }
     }
@@ -5008,6 +5013,7 @@ fn check_mode(
     for r in [
         infra::db_drop(&segs_seps, whole, &mut read_sql),
         infra::cloud_delete(&segs_seps, &command),
+        own_files::ask_reason(&raw_seps, &command, cwd, &cds),
         persist::ask_reason(&segs_seps, &command, cwd, &cds),
         ops::ask(&segs_seps, &seg_homes, &command, cwd_str(cwd)),
     ]
@@ -5404,6 +5410,8 @@ pub fn rule_of(reason: &str) -> &'static str {
         "vault-read"
     } else if r.starts_with(secrets::UPLOAD_REASON) {
         "secret-upload"
+    } else if r.starts_with(own_files::REASON) {
+        "guard-file"
     } else if r.starts_with(persist::SHADOW_REASON) {
         "command-shadow"
     } else if r.starts_with(persist::SETUID_REASON) {

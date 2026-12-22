@@ -17,7 +17,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::{Crash, Cwd, home_path, pyfs};
+use super::{Crash, Cwd, home_path, own_files, pyfs};
 
 pub(super) const SHADOW_REASON: &str = "shadows a privileged command";
 pub(super) const SETUID_REASON: &str = "sets the setuid or setgid bit";
@@ -58,27 +58,27 @@ const AUTH_SYSTEM_DIRS: &[&str] = &["/etc/sudoers.d", "/etc/pam.d", "/etc/ssh/ss
 
 /// What a command does to a path.
 #[derive(Clone, Debug, PartialEq)]
-enum How {
+pub(super) enum How {
     Write,
     Delete,
     Mode(String),
 }
 
 #[derive(Clone, Debug)]
-struct Target {
+pub(super) struct Target {
     /// As written.
-    word: String,
-    how: How,
+    pub(super) word: String,
+    pub(super) how: How,
 }
 
-fn target(word: &str, how: How) -> Target {
+pub(super) fn target(word: &str, how: How) -> Target {
     Target {
         word: word.trim_matches(['"', '\'']).to_string(),
         how,
     }
 }
 
-fn operands(args: &[String]) -> Vec<&String> {
+pub(super) fn operands(args: &[String]) -> Vec<&String> {
     let mut out = Vec::new();
     let mut after_dashdash = false;
     for (i, a) in args.iter().enumerate() {
@@ -101,7 +101,7 @@ fn operands(args: &[String]) -> Vec<&String> {
 }
 
 /// Short or long option value: `-m 755`, `-m755`, `--mode=755`, `--mode 755`.
-fn opt_value(args: &[String], short: &str, long: &str) -> Option<String> {
+pub(super) fn opt_value(args: &[String], short: &str, long: &str) -> Option<String> {
     let mut found = None;
     for (i, a) in args.iter().enumerate() {
         if a == short || a == long {
@@ -157,7 +157,8 @@ fn copy_targets(ops: &[String], target_dir: Option<String>, out: &mut Vec<Target
             .iter()
             .any(|b| real_home_rel(&resolved).as_deref() == Some(*b))
         || SYSTEM_BIN.contains(&resolved.trim_end_matches('/'))
-        || real_home_rel(&resolved).as_deref() == Some(".ssh")
+        || real_home_rel(&resolved)
+            .is_some_and(|r| matches!(r.as_str(), ".ssh" | ".claude" | ".config/claude-guard"))
         || ["/etc/sudoers.d", "/etc/pam.d"].contains(&resolved.trim_end_matches('/'));
     if is_dir {
         for s in srcs {
@@ -170,7 +171,7 @@ fn copy_targets(ops: &[String], target_dir: Option<String>, out: &mut Vec<Target
 }
 
 /// What a simple command writes, deletes or changes the mode of.
-fn targets(seg: &[String]) -> Vec<Target> {
+pub(super) fn targets(seg: &[String]) -> Vec<Target> {
     let mut out = Vec::new();
     let Some(first) = seg.first() else {
         return out;
@@ -501,13 +502,19 @@ fn mode_bits(mode: &str) -> (bool, bool, bool) {
     (setid, world, exec)
 }
 
+/// `$HOME` and the account's home folder, never a `HOME=` the command set.
+pub(super) fn own_homes() -> Vec<String> {
+    // Looked up once per hook call: a directory service lookup.
+    static OWN_HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let mut homes = vec![super::home()];
+    homes.extend(OWN_HOME.get_or_init(crate::pwd::own_home).clone());
+    homes
+}
+
 /// The path relative to the real home (the account's, `/Users/<name>`, `/home/<name>`, `/root`), if it is in it;
 /// never a `HOME=` the command set (`context::home`).
 fn real_home_rel(path: &str) -> Option<String> {
-    let mut homes: Vec<String> = vec![super::home()];
-    // Looked up once per hook call: a directory service lookup.
-    static OWN_HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    homes.extend(OWN_HOME.get_or_init(crate::pwd::own_home).clone());
+    let mut homes = own_homes();
     homes.push("/root".into());
     homes.push("/var/root".into());
     for h in &homes {
@@ -541,7 +548,7 @@ fn etc(path: &str) -> String {
 
 /// Where a written path may be: itself if absolute (home resolved), else under the cwd and each folder the command
 /// `cd`s to.
-fn resolve(word: &str, cwd: &Cwd, cds: &[String]) -> Vec<String> {
+pub(super) fn resolve(word: &str, cwd: &Cwd, cds: &[String]) -> Vec<String> {
     let p = home_path(word);
     if p.starts_with('/') {
         return vec![pyfs::normpath(&etc(&p))];
@@ -557,7 +564,7 @@ fn resolve(word: &str, cwd: &Cwd, cds: &[String]) -> Vec<String> {
 }
 
 /// True if a path, possibly a glob, could name `names` in folder `dir` (`/etc/*`, `~/.ssh/auth*`).
-fn glob_could_be(path: &str, dir: &str, names: &[&str]) -> bool {
+pub(super) fn glob_could_be(path: &str, dir: &str, names: &[&str]) -> bool {
     let d = pyfs::dirname(path);
     let base = pyfs::basename(path);
     d.trim_end_matches('/') == dir.trim_end_matches('/')
@@ -625,7 +632,7 @@ fn home_moved(command: &str) -> bool {
     })
 }
 
-fn via_home(word: &str) -> bool {
+pub(super) fn via_home(word: &str) -> bool {
     word == "~"
         || word.starts_with("~/")
         || word.starts_with("$HOME")
@@ -799,6 +806,8 @@ static WRITE_CALL: LazyLock<Regex> = LazyLock::new(|| {
 static DELETE_CALL: LazyLock<Regex> = LazyLock::new(|| {
     super::re(r"\b(?:unlink|unlinkSync|remove|delete|rm|rmSync)\s*\(|\bunlink\s+['\x22]")
 });
+static MOVE_CALL: LazyLock<Regex> =
+    LazyLock::new(|| super::re(r"\b(?:rename|renameSync|replace|move|rmtree)\s*\("));
 static CHMOD_CALL: LazyLock<Regex> = LazyLock::new(|| {
     super::re(r"\b(?:chmod|chmodSync|fchmod|fchmodSync|lchmod|chmod_R)\s*\(|\bchmod\s+0")
 });
@@ -806,6 +815,12 @@ static CHMOD_CALL: LazyLock<Regex> = LazyLock::new(|| {
 static WRITE_METHOD: LazyLock<Regex> = LazyLock::new(|| {
     super::re(r"([A-Za-z_]\w*)\s*\.\s*(?:write_text|write_bytes|open\s*\(\s*['\x22][wa])")
 });
+/// The same on a path that has no name of its own (`(Path.home() / ".x").write_text(`), after its literal.
+static WRITE_AFTER: LazyLock<Regex> =
+    LazyLock::new(|| super::re(r"\.\s*(?:write_text|write_bytes|open\s*\(\s*['\x22][wa])"));
+/// A path object deleted or moved away: `p.unlink()`, `(Path.home() / ".x").rename(`.
+static DELETE_METHOD: LazyLock<Regex> =
+    LazyLock::new(|| super::re(r"(?:([A-Za-z_]\w*)\s*)?\.\s*(?:unlink|rename)\s*\("));
 /// A mode literal that writes: `'a'`, `"w"`, `"r+"`, `'>>'`, `mode="a"`.
 static WRITE_MODE: LazyLock<Regex> =
     LazyLock::new(|| super::re(r#"['"](?:[rb]*[wax+][rwaxbt+]*|>>?|\+<|\+>)['"]"#));
@@ -867,15 +882,20 @@ pub(super) fn code_commands(code: &str) -> Vec<String> {
         "zsh",
         "fish",
         "login",
+        ".claude",
+        "claude-guard",
     ];
     if !interesting.iter().any(|w| code.contains(w)) {
         return Vec::new();
     }
     let home = HOME_IN_CODE.is_match(code);
-    let lits = super::key_files::literals(code);
+    let mut lits = super::key_files::literals(code);
+    lits.extend(joined(code, &lits));
     let path_of = |lit: &str| -> Option<String> {
         let l = lit.trim();
-        if l.starts_with('/') && home && !l[1..].contains('/') && l[1..].starts_with('.') {
+        // `${process.env.HOME}/.x`, `{home}/.x`: what follows the last placeholder.
+        let l = l.rfind('}').map_or(l, |i| &l[i + 1..]);
+        if l.starts_with("/.") && home {
             return Some(format!("~{l}"));
         }
         if l.starts_with(['/', '~']) || l.starts_with("$HOME") {
@@ -885,7 +905,12 @@ pub(super) fn code_commands(code: &str) -> Vec<String> {
     };
     let relevant = |p: &str| {
         let r = pyfs::normpath(&etc(&home_path(p)));
-        profile(&r) || auth_file(&r) || ssh_config(&r) || shadow(&r).is_some()
+        profile(&r)
+            || auth_file(&r)
+            || ssh_config(&r)
+            || shadow(&r).is_some()
+            || own_files::file(&r).is_some()
+            || own_files::holds_one(&r)
     };
     let spans = |re: &Regex| -> Vec<(usize, usize)> {
         re.find_iter(code)
@@ -911,6 +936,7 @@ pub(super) fn code_commands(code: &str) -> Vec<String> {
         })
         .collect();
     let deletes = spans(&DELETE_CALL);
+    let moves = spans(&MOVE_CALL);
     let chmods = spans(&CHMOD_CALL);
     let inside =
         |v: &[(usize, usize)], s: usize, e: usize| v.iter().any(|&(a, b)| a <= s && e <= b);
@@ -958,15 +984,51 @@ pub(super) fn code_commands(code: &str) -> Vec<String> {
             WRITE_METHOD
                 .captures_iter(code)
                 .any(|c| &c[1] == n.as_str())
-        }) || WRITE_METHOD.is_match(&code[*e.min(&to)..to]);
-        if used_by(&writes) || method_write {
+        }) || WRITE_AFTER.is_match(&code[*e.min(&to)..to]);
+        let method_delete = name.as_ref().is_some_and(|n| {
+            DELETE_METHOD
+                .captures_iter(code)
+                .any(|c| c.get(1).is_some_and(|m| m.as_str() == n))
+        }) || DELETE_METHOD.is_match(&code[*e.min(&to)..to]);
+        if used_by(&moves) && own_files::holds_one(&home_path(&p)) {
+            push(super::wrappers::shell_join(&["rm".into(), p.clone()]));
+        } else if used_by(&writes) || method_write {
             push(super::wrappers::shell_join(&[
                 "tee".into(),
                 "-a".into(),
                 p.clone(),
             ]));
-        } else if used_by(&deletes) {
+        } else if used_by(&deletes) || method_delete {
             push(super::wrappers::shell_join(&["rm".into(), p.clone()]));
+        }
+    }
+    out
+}
+
+/// Paths written in pieces (`join(home, ".claude", "settings.json")`, `home / ".claude" / "settings.json"`): each run
+/// of literals with only `,`, `/` or `+` between them, joined with `/`.
+fn joined(code: &str, lits: &[(usize, usize, String)]) -> Vec<(usize, usize, String)> {
+    let glued = |a: usize, b: usize| {
+        code.get(a..b).is_some_and(|g| {
+            g.chars()
+                .all(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '`' | ',' | '/' | '+'))
+        })
+    };
+    let mut out: Vec<(usize, usize, String)> = Vec::new();
+    for pair in lits.windows(2) {
+        let [(s, e, a), (s2, e2, b)] = pair else {
+            continue;
+        };
+        if !glued(*e, *s2) {
+            continue;
+        }
+        let b = b.trim_start_matches('/');
+        match out.last_mut().filter(|(_, end, _)| end == e) {
+            Some(run) => {
+                run.1 = *e2;
+                run.2 = format!("{}/{b}", run.2.trim_end_matches('/'));
+            }
+            None => out.push((*s, *e2, format!("{}/{b}", a.trim_end_matches('/')))),
         }
     }
     out
