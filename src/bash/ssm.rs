@@ -13,8 +13,8 @@
 //!
 //! The commands are checked as a server runs them (`server_mode`): every `sudo` blocks (SSM runs as root already;
 //! sudo there goes to the person), relative paths have no folder to resolve against, git and docker checks run nothing here, and only
-//! the rules in `SERVER_RULES` (damage and persistence, plus `server-damage`: users, firewall, packages, SIGKILL,
-//! emptied files) and, while `SERVER_PRIVACY`, `SERVER_PRIVACY_RULES` hold. A rule that would ask locally blocks,
+//! the rules in `SERVER_RULES` (damage, persistence and downloads run, plus `server-damage`: users,
+//! firewall, packages, SIGKILL, emptied files) and, while `SERVER_PRIVACY`, `SERVER_PRIVACY_RULES` hold. A rule that would ask locally blocks,
 //! since nobody watches the server; the reason hands the command to the user. Commands the guard can't read (python
 //! that builds the JSON, a `$CMD` line, a file it can't open, a payload it can't decode) ask. Port forwarding and SSH
 //! session documents run no command and pass. The pip rule, which reads the raw text, skips what is sent (`mask`).
@@ -90,8 +90,7 @@ impl Drop for ServerGuard {
 
 /// Rules that hold for commands a server runs (`rule_of` ids): what damages it, the data on it or what it reaches,
 /// or stays on it (persistence). Every other rule guards this Mac's own tools and is never applied there: recursive
-/// grep (servers have no rg), rg --hidden, pip, rust-anything, the zsh modifier, downloaded scripts, hidden payloads
-/// and look-alike hosts.
+/// grep (servers have no rg), rg --hidden, pip, rust-anything, the zsh modifier, hidden payloads and look-alike hosts.
 pub(super) const SERVER_RULES: &[&str] = &[
     "rm-rf",
     "xargs-rm-rf",
@@ -132,6 +131,7 @@ pub(super) const SERVER_RULES: &[&str] = &[
     "git-internals",
     "git-force-push",
     "git-mirror-push",
+    "remote-script",
     "server-damage",
     "server-auth-keys",
     "server-sudo",
