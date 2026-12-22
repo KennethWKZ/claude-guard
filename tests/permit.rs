@@ -207,7 +207,34 @@ fn fixture() -> &'static Fixture {
     })
 }
 
+/// Every run gets its own HOME, so a default log or state path never lands in the real home folder.
+fn fake_home() -> &'static str {
+    static H: OnceLock<String> = OnceLock::new();
+    H.get_or_init(|| common::fresh_dir("permit-home"))
+}
+
+#[test]
+fn dry_run_never_writes_the_log() {
+    let home = fake_home();
+    let log = format!("{home}/.local/state/claude-guard/permit.log");
+    let bad = format!("{home}/bad-map.toml");
+    std::fs::write(
+        &bad,
+        "schema = 1\n[[stacks]]\nrepo = \"x/y\"\npath = \"[\"\nenv = \"nonprod\"\n",
+    )
+    .unwrap();
+    let (verdict, _) = dry_with(&bad, "tofu plan", "/", &[]);
+    assert_eq!(verdict, "prompt");
+    let (verdict, _) = dry("tofu plan", "/");
+    assert_eq!(verdict, "prompt");
+    assert!(
+        !std::path::Path::new(&log).exists(),
+        "a dry run wrote {log}"
+    );
+}
+
 fn clean_env(c: &mut Command) {
+    c.env("HOME", fake_home());
     c.env_remove("CLAUDE_GUARD_PERMIT");
     for (k, _) in std::env::vars() {
         if k.starts_with("TF_") {
@@ -1209,6 +1236,7 @@ fn bad_arguments_are_a_usage_error() {
     ] {
         let o = Command::new(BIN)
             .args(&args)
+            .env("HOME", fake_home())
             .stdin(Stdio::null())
             .output()
             .unwrap();

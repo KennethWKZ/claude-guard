@@ -5,7 +5,7 @@
 //! Fails towards the prompt: bad input, a missing or invalid map, a panic or any error prints nothing, exit 0.
 //!
 //!   claude-guard permit [--map F] [--log F | --no-log] [--crash-log F]
-//!   claude-guard permit --dry-run --command CMD --cwd DIR [--map F] [--crash-log F]
+//!   claude-guard permit --dry-run --command CMD --cwd DIR [--map F] [--crash-log F]   (never writes the log)
 
 mod command;
 pub mod map;
@@ -59,6 +59,9 @@ impl Options {
         }
         if o.dry_run != (o.command.is_some() && o.cwd.is_some()) {
             return None;
+        }
+        if o.dry_run {
+            o.log = None;
         }
         Some(o)
     }
