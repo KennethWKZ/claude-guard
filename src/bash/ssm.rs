@@ -1111,7 +1111,11 @@ mod tests {
             + "bash f7.json";
         let started = std::time::Instant::now();
         assert!(run(&many).is_some());
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // Linear stays well under the hook's 10 s timeout even on a busy runner; quadratic would not.
+        assert!(
+            started.elapsed()
+                < std::time::Duration::from_secs(if cfg!(debug_assertions) { 30 } else { 8 })
+        );
     }
 
     #[test]

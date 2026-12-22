@@ -2636,8 +2636,9 @@ mod tests {
 
     #[test]
     fn large_inputs_stay_fast() {
-        // Each nested check once compared itself with the whole command: quadratic, past the hook's timeout.
-        let bound = std::time::Duration::from_secs(if cfg!(debug_assertions) { 30 } else { 3 });
+        // Each nested check once compared itself with the whole command: quadratic, past the hook's timeout (10 s).
+        // These inputs take about 2.5 s in a release build on a busy Mac; a quadratic pass takes minutes.
+        let bound = std::time::Duration::from_secs(if cfg!(debug_assertions) { 30 } else { 8 });
         for cmd in [
             vec!["echo $(a)"; 10_000].join(" && "),
             vec!["cat <<A\nx\nA"; 20_000].join("\n"),
