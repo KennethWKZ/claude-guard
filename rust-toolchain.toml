@@ -1,0 +1,6 @@
+# The Rust release CI, release.yml and local builds all use. Dependabot proposes the next one (.github/dependabot.yml).
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
+targets = ["aarch64-apple-darwin"]

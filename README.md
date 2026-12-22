@@ -60,7 +60,8 @@ mkdir -p ~/.local/bin && install -S -m 755 claude-guard ~/.local/bin/claude-guar
 
 ### From source
 
-Needs Rust 1.85 or newer (`rustup`).
+Needs `rustup`: it installs the Rust release named in `rust-toolchain.toml`, the one CI and the release builds use.
+The code itself builds on Rust 1.85 or newer.
 
 ```sh
 git clone https://github.com/KennethWKZ/claude-guard && cd claude-guard

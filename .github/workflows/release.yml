@@ -82,8 +82,7 @@ jobs:
 
       - name: Toolchain
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          rustup toolchain install
           rustc --version
 
       # No build cache here either: the tests run on the tag's checkout and fresh dependencies.
@@ -134,8 +133,7 @@ jobs:
 
       - name: Toolchain
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          rustup toolchain install
           rustc --version
           cargo --version
 

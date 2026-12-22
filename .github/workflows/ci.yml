@@ -40,8 +40,7 @@ jobs:
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
             export PATH="$HOME/.cargo/bin:$PATH"
           fi
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt --target aarch64-apple-darwin
-          rustup default stable
+          rustup toolchain install
           rustc --version
 
       - name: Cache the build
@@ -71,8 +70,7 @@ jobs:
 
       - name: Toolchain
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          rustup toolchain install
           rustc --version
 
       - name: Cache the build
@@ -114,8 +112,7 @@ jobs:
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
             export PATH="$HOME/.cargo/bin:$PATH"
           fi
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          rustup toolchain install
           cargo --version
 
       - name: Install cargo-deny and cargo-audit
