@@ -360,6 +360,7 @@ A secret or an IC number blocks with the rule name only, never the matched text.
   warn.
 - `post` only reports. It flags invisible tag characters, bidi controls, zero-width runs, injection wording, hidden
   HTML text, a planted AWS key and callback links in what came back, and tells Claude to treat the content as data.
+  A `<system>` placeholder inside a whole file path (`docs/<system>.md`) isn't read as a fake system turn.
 
 A Bash call that names no fetch tool and no URL is let through without parsing.
 

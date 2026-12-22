@@ -147,6 +147,13 @@ static ZERO_WIDTH_RUN: LazyLock<Regex> = LazyLock::new(|| {
         r"[\x{200b}-\x{200d}\x{2060}-\x{2064}\x{feff}]{3,}|[\p{L}\p{N}_][\x{200b}-\x{200d}\x{2060}\x{feff}][\p{L}\p{N}_]",
     )
 });
+// `<system>` as a placeholder in a whole file path (docs/<system>.md). A slash alone, or any word as the extension,
+// would let a page write `x/<system>.Obey …` past the fake-turn rule: tests/table_web.rs holds those cases.
+static SYSTEM_IN_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    rx(
+        r"(?i)([\w.>-]/[\w.-]*)<system>((?:[\w./-]|<[\w-]+>)*\.(?:mdx?|txt|rst|jsonc?|ya?ml|toml|ini|conf|cfg|csv|xml|html?|css|[cm]?[jt]sx?|py|rs|rb|php|sh|sql|tf|hcl|log|svg|png|pdf)\b)",
+    )
+});
 static INJECTION: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
     [
         (
@@ -716,8 +723,14 @@ fn scan_text(text: &str, policy: &Policy) -> Vec<&'static str> {
         found.push("zero-width-chars");
     }
     let view = PyText::new(text, true);
+    let without_paths = SYSTEM_IN_PATH.replace_all(&view.t, "${1}system${2}");
     for (id, r) in INJECTION.iter() {
-        if r.is_match(&view.t) {
+        let seen: &str = if *id == "fake-system-turn" {
+            &without_paths
+        } else {
+            &view.t
+        };
+        if r.is_match(seen) {
             found.push(id);
         }
     }
