@@ -688,7 +688,7 @@ pub(super) fn literals(code: &str) -> Vec<(usize, usize, String)> {
 static READ_CALL: LazyLock<Regex> = LazyLock::new(|| {
     // INFALLIBLE: a literal pattern, compiled by the unit tests.
     Regex::new(
-        r#"\b(?:open|fopen|read|readlines|read_text|read_bytes|readFile|readFileSync|createReadStream|copyFile|copyFileSync|copy|copy2|copyfile|copytree|file_get_contents|readfile|file|load|safe_load|read_csv|upload_file|sendFile|send_file|require|slurp|binread|foreach|rm|rmSync|rmdir|rmtree|unlink|unlinkSync|remove|removedirs|run|Popen|popen|call|check_call|check_output|getoutput|system|spawn|spawnSync|exec|execSync|execFile|execFileSync)['"`]?\]?\s*\("#,
+        r#"\b(?:open|fopen|read|readlines|read_text|read_bytes|readFile|readFileSync|createReadStream|copyFile|copyFileSync|copy|copy2|copyfile|copytree|file_get_contents|readfile|file|load|safe_load|read_csv|upload_file|sendFile|send_file|require|slurp|binread|rm|rmSync|rmdir|rmtree|unlink|unlinkSync|remove|removedirs|run|Popen|popen|call|check_call|check_output|getoutput|system|spawn|spawnSync|exec|execSync|execFile|execFileSync)['"`]?\]?\s*\(|(?:\.|::)foreach\s*\("#,
     )
     .expect("read call regex")
 });
@@ -704,15 +704,23 @@ static READ_METHOD: LazyLock<Regex> = LazyLock::new(|| {
         .expect("read method regex")
 });
 
-/// Where each read call's arguments start and end in `code` (the text between its parentheses).
-fn read_call_args(code: &str) -> Vec<(usize, usize)> {
+/// Where the string literal around byte `at` ends, if `at` is inside one.
+pub(super) fn end_of_text(lits: &[(usize, usize, String)], at: usize) -> Option<usize> {
+    let i = lits.partition_point(|(s, _, _)| *s <= at).checked_sub(1)?;
+    (at <= lits[i].1).then_some(lits[i].1)
+}
+
+/// Where each read call's arguments start and end in `code` (the text between its parentheses). A call named in a
+/// string literal (`s.index("foreach ($x")`) ends with that literal at the latest.
+fn read_call_args(code: &str, lits: &[(usize, usize, String)]) -> Vec<(usize, usize)> {
     let b = code.as_bytes();
     READ_CALL
         .find_iter(code)
         .map(|m| {
             let (mut depth, mut q, mut esc) = (1usize, 0u8, false);
             let mut k = m.end();
-            while k < b.len() && depth > 0 {
+            let last = end_of_text(lits, k).unwrap_or(b.len());
+            while k < last && depth > 0 {
                 let c = b[k];
                 if q != 0 {
                     if esc {
@@ -731,7 +739,7 @@ fn read_call_args(code: &str) -> Vec<(usize, usize)> {
                 }
                 k += 1;
             }
-            (m.end(), k.saturating_sub(1))
+            (m.end(), if depth == 0 { k - 1 } else { k })
         })
         .chain(OPEN_BARE.find_iter(code).map(|m| {
             let end = code[m.end()..]
@@ -788,7 +796,7 @@ fn has_word(text: &str, word: &str) -> bool {
 /// the message names the file.
 pub(super) fn code_reads(code: &str) -> Vec<String> {
     let lits = literals(code);
-    let calls = read_call_args(code);
+    let calls = read_call_args(code, &lits);
     let in_call = |s: usize, e: usize| calls.iter().any(|&(a, b)| a <= s && e <= b);
     let read_at = |s: usize, e: usize| {
         if in_call(s, e) {
@@ -1030,6 +1038,35 @@ mod tests {
             r#"console.log("keys live in", "/u/.ssh/id_rsa")"#,
         ] {
             assert!(code_reads(code).is_empty(), "{code}");
+        }
+    }
+
+    #[test]
+    fn a_call_named_in_text_reads_nothing() {
+        for code in [
+            "a=s.index(\"foreach ($secrets\")\n# can't be read\nx = ['private_key_bits', 2048]",
+            r##"a=s.index("$secrets = [");b=s.index("foreach ($secrets")
+s=s[:a]+'''umask(0077);
+// Generated once per set of databases: rows encrypted with one APP_KEY can't be read with the next.
+    openssl_pkey_export(openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]), $pem);'''"##,
+            "a = s.index('foreach ($x')\nb = {'private_key_bits': 2048}",
+            "print(\"first remove (or run (the\")\nb = {'private_key_bits': 2048}",
+            "foreach (openssl_pkey_new(['private_key_bits' => 2048]) as $k) {}",
+        ] {
+            assert!(code_reads(code).is_empty(), "{code}");
+        }
+        for code in [
+            "open('private_key_1').read()",
+            "File.foreach(\"private_key_1\") { |l| puts l }",
+            "File::foreach('private_key_1')",
+            "foreach (file(\"private_key_1\") as $l) echo $l;",
+            "a = s.index(\"foreach ($x\")\nprint(open('private_key_1').read())",
+            "a = \"open (\"; print(open('private_key_1').read())",
+            "print(\"remove (\", open('private_key_1').read())",
+            "p = 'private_key_1'\na = 'foreach ('\nprint(open(p).read())",
+            "subprocess.run(['cat', 'private_key_1'])",
+        ] {
+            assert!(!code_reads(code).is_empty(), "{code}");
         }
     }
 }

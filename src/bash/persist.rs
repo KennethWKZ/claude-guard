@@ -837,12 +837,13 @@ static CODE_MODE: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
-/// The span of a call's arguments, from just after its `(`.
-fn call_span(code: &str, open_end: usize) -> (usize, usize) {
+/// The span of a call's arguments, from just after its `(`; a call named in a string literal ends with it.
+fn call_span(code: &str, open_end: usize, lits: &[(usize, usize, String)]) -> (usize, usize) {
     let b = code.as_bytes();
+    let last = super::key_files::end_of_text(lits, open_end).unwrap_or(b.len());
     let (mut depth, mut q, mut esc) = (1usize, 0u8, false);
     let mut k = open_end;
-    while k < b.len() && depth > 0 {
+    while k < last && depth > 0 {
         let c = b[k];
         if q != 0 {
             if esc {
@@ -889,8 +890,9 @@ pub(super) fn code_commands(code: &str) -> Vec<String> {
         return Vec::new();
     }
     let home = HOME_IN_CODE.is_match(code);
-    let mut lits = super::key_files::literals(code);
-    lits.extend(joined(code, &lits));
+    let texts = super::key_files::literals(code);
+    let mut lits = texts.clone();
+    lits.extend(joined(code, &texts));
     let path_of = |lit: &str| -> Option<String> {
         let l = lit.trim();
         // `${process.env.HOME}/.x`, `{home}/.x`: what follows the last placeholder.
@@ -916,7 +918,7 @@ pub(super) fn code_commands(code: &str) -> Vec<String> {
         re.find_iter(code)
             .map(|m| {
                 if m.as_str().ends_with('(') {
-                    call_span(code, m.end())
+                    call_span(code, m.end(), &texts)
                 } else {
                     let end = code[m.end()..]
                         .find([';', '\n'])
@@ -929,7 +931,7 @@ pub(super) fn code_commands(code: &str) -> Vec<String> {
     let writes: Vec<(usize, usize)> = WRITE_CALL
         .find_iter(code)
         .filter_map(|m| {
-            let (s, e) = call_span(code, m.end());
+            let (s, e) = call_span(code, m.end(), &texts);
             let name = m.as_str().trim_end_matches(['(', ' ']);
             let needs_mode = matches!(name, "open" | "fopen");
             (!needs_mode || WRITE_MODE.is_match(&code[s..e])).then_some((s, e))
@@ -1255,5 +1257,8 @@ mod tests {
         assert!(code_commands("print(open(os.path.expanduser('~/.zshrc')).read())").is_empty());
         assert!(code_commands("require('fs').chmodSync('run.sh', 0o755)").is_empty());
         assert!(code_commands("open('notes.txt', 'w').write('bashrc')").is_empty());
+        // A call named inside a text takes in nothing after that text.
+        assert!(code_commands("a = s.index('replace ($x')\nprint('see', '~/.zshrc')").is_empty());
+        assert!(!code_commands("a = 'copy ('\nopen('/Users/x/.zshrc', 'w')").is_empty());
     }
 }

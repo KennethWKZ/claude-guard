@@ -286,26 +286,38 @@ fn lvm_names(args: &[String]) -> bool {
     false
 }
 
-/// `command` with quoted strings blanked out.
+/// `command` as `fork_bomb` reads it: a quoted or escaped plain word is that word (`"db"`, `d\\b` and `$'db'` all run
+/// `db`), any other quoted text a word that names nothing, so what follows it stays an argument (`"$VERIFY" db`).
 fn unquoted(command: &str) -> String {
+    const NAMELESS: char = '\u{1}';
+    let plain = |c: char| c.is_alphanumeric() || matches!(c, '_' | ':' | '.' | '-');
     let mut out = String::with_capacity(command.len());
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for c in command.chars() {
-        if escaped {
-            escaped = false;
-            out.push(' ');
-        } else if quote == Some(c) {
-            quote = None;
-        } else if c == '\\' && quote != Some('\'') {
-            escaped = true;
-            out.push(' ');
-        } else if quote.is_some() {
-            out.push(' ');
-        } else if c == '\'' || c == '"' {
-            quote = Some(c);
-        } else {
-            out.push(c);
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(e) if plain(e) => out.push(e),
+                Some('\n') => out.push(' '),
+                _ => out.push(NAMELESS),
+            },
+            '\'' | '"' => {
+                if out.ends_with('$') {
+                    out.pop();
+                }
+                let mut text = String::new();
+                while let Some(q) = chars.next().filter(|q| *q != c) {
+                    text.push(q);
+                    if q == '\\' && c == '"' {
+                        text.extend(chars.next());
+                    }
+                }
+                if text.chars().all(plain) {
+                    out.push_str(&text);
+                } else {
+                    out.push(NAMELESS);
+                }
+            }
+            _ => out.push(c),
         }
     }
     out
@@ -575,6 +587,18 @@ mod tests {
             "f(){ (f &); }; f",
             "f(){ if true; then f & fi; }; f",
             "f(){ echo $(f) | cat; }; f",
+            "db() { db \"$@\" | db; }",
+            "db() { \"db\" | db & }; db",
+            "db() { \"db\" | \"db\" & }; db",
+            "db() { 'db' \"$@\" | cat; }; db",
+            "db() { d\"b\" | cat; }; db",
+            "db() { \"\"db | cat; }; db",
+            "db() { \\db | cat; }; db",
+            "db() { d\\b | cat; }; db",
+            "db() { $'db' | cat; }; db",
+            "db() { \"$VERIFY\" db | db; }; db",
+            "db() { \"$VERIFY\" x; db | cat; }; db",
+            "while \"true\"; do work & done",
             "while true; do work & done",
             "while ((1)); do work & done",
             "until false; do work & done",
@@ -594,6 +618,13 @@ mod tests {
             "echo ':(){ :|:& };:'",
             "run(){ uv run x | head; }; run",
             "run(){ echo run | head; }; run",
+            "db() { \"$VERIFY\" db \"$@\" | tail -n +2; }",
+            "db() { \"/opt/x/verify.sh\" db \"$@\" | tail; }",
+            "db() { '/opt/my tools/verify' db | tail; }",
+            "db() { \"${V:-x}\" db & }",
+            "db() { \"$VERIFY\" 'db' | tail; }",
+            "db() { echo \"db\" | cat; }",
+            "db() { grep -c '| db' x & }",
             "nt(){ uv run --with pyte python x.py \"$@\" >/dev/null 2>&1 & }; nt a",
         ] {
             assert!(!fork_bomb(&unquoted(s)), "{s}");
