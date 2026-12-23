@@ -1259,6 +1259,6 @@ mod tests {
         assert!(code_commands("open('notes.txt', 'w').write('bashrc')").is_empty());
         // A call named inside a text takes in nothing after that text.
         assert!(code_commands("a = s.index('replace ($x')\nprint('see', '~/.zshrc')").is_empty());
-        assert!(!code_commands("a = 'copy ('\nopen('/Users/x/.zshrc', 'w')").is_empty());
+        assert!(!code_commands("a = 'copy ('\nopen('/Users/_x/.zshrc', 'w')").is_empty());
     }
 }

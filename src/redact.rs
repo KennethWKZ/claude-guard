@@ -182,7 +182,7 @@ mod tests {
     fn a_long_path_stays_readable_and_a_key_in_it_does_not() {
         let key = format!("{}{}", "aB3dE6gH", "9".repeat(30));
         for path in [
-            "/Users/someone/Repositories/app-2/src/components/list",
+            "/Users/_me/Repositories/app-2/src/components/list",
             "~/Repositories/app-2/src/components/list/items",
             "/private/tmp/claude-502/away-live/project/notes",
         ] {
@@ -193,7 +193,7 @@ mod tests {
         for secret in [
             format!("/{key}"),
             format!("ab/{key}"),
-            "k/Users/a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5".into(),
+            "k/Users/_1b2c3d4e5f6g7h8i9j0k1l2m3n4o5".into(),
             "/x1/a1b2c3d4e5f6g7h8/i9j0k1l2m3n4o5p6".into(),
         ] {
             assert_eq!(
