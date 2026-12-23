@@ -1,8 +1,8 @@
 //! `claude-guard away`: while the person is away, every prompt nobody could answer is refused as "queued" and written
 //! to a waiting list, so the session goes on with other work. docs/adr/0005-away-mode.md has the reasoning.
 //!
-//! It only ever makes the guard stricter, with one exception: pushes named at the start, which need Touch ID and the
-//! person's own safe list (`push`). Anything it can't read or prove is queued.
+//! It starts only with the person's finger on Touch ID. It only ever makes the guard stricter, with one exception: the
+//! pushes chosen at the start, all on the person's own safe list (`push`). Anything it can't read or prove is queued.
 
 mod push;
 mod state;
@@ -10,13 +10,16 @@ mod touch_id;
 
 use crate::bash::Verdict;
 use crate::{hookio, prompt, quiet_panic, redact};
+use push::Asked;
 use serde_json::{Map, Value, json};
 use state::{Lease, State};
 
 pub use state::on;
 
-const USAGE: &str = "usage: claude-guard away start LIMIT [--push OWNER/REPO:BRANCH]... | away status | away list | away off | away hook
-  LIMIT: 90m, 8h, 1h30m, 2d, or `until 07:30`";
+const USAGE: &str = "usage: claude-guard away start LIMIT [--push OWNER/REPO:BRANCH ... | --no-push] | away status | away list | away off | away hook
+  LIMIT: 90m, 8h, 1h30m, 2d, or `until 07:30`
+  Pushes that may run: the branches marked `default = true` in ~/.config/claude-guard/away-pushes.toml, only the ones
+  named with --push, or none with --no-push. Every start needs Touch ID.";
 
 /// PermissionRequest's refusal when the check itself failed while the person is away.
 pub const FAILED: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"claude-guard away: the check failed while the user is away, so this waits."}}}"#;
@@ -251,27 +254,41 @@ fn missing_hooks(settings: &str) -> Vec<&'static str> {
     out
 }
 
-fn start(args: &[String]) -> Result<String, String> {
-    let now = crate::now_secs();
+fn names(pushes: &[(String, String)]) -> String {
+    let names: Vec<String> = pushes.iter().map(|(r, b)| format!("{r}:{b}")).collect();
+    names.join(", ")
+}
+
+/// The lease `args` ask for, checked as far as it goes without the person.
+fn plan(args: &[String], now: i64) -> Result<Lease, String> {
     let mut limit: Vec<&str> = Vec::new();
-    let mut pushes: Vec<(String, String)> = Vec::new();
+    let mut named: Vec<(String, String)> = Vec::new();
+    let mut none = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if a == "--push" {
-            let named = it.next().ok_or("--push needs OWNER/REPO:BRANCH")?;
-            let pair = named
+            let push = it.next().ok_or("--push needs OWNER/REPO:BRANCH")?;
+            let pair = push
                 .rsplit_once(':')
                 .map(|(r, b)| (r.to_string(), b.to_string()))
-                .ok_or_else(|| format!("{named} isn't OWNER/REPO:BRANCH"))?;
-            if !pushes.contains(&pair) {
-                pushes.push(pair);
+                .ok_or_else(|| format!("{push} isn't OWNER/REPO:BRANCH"))?;
+            if !named.contains(&pair) {
+                named.push(pair);
             }
+        } else if a == "--no-push" {
+            none = true;
         } else if a.starts_with('-') {
             return Err(format!("unknown option {a}\n{USAGE}"));
         } else {
             limit.push(a);
         }
     }
+    let asked = match (none, named.is_empty()) {
+        (true, false) => return Err("--push and --no-push don't go together".into()),
+        (true, true) => Asked::None,
+        (false, true) => Asked::Usual,
+        (false, false) => Asked::Named(named),
+    };
     let ends = state::limit(&limit.join(" "), now).ok_or_else(|| {
         format!("say how long you're away, for example 8h or `until 07:30`\n{USAGE}")
     })?;
@@ -280,34 +297,36 @@ fn start(args: &[String]) -> Result<String, String> {
     let missing = missing_hooks(&settings);
     if !missing.is_empty() {
         return Err(format!(
-            "not started: without these in ~/.claude/settings.json a prompt could still stop the session:\n  {}",
+            "without these in ~/.claude/settings.json a prompt could still stop the session:\n  {}",
             missing.join("\n  ")
         ));
     }
-    let named = push::check_named(&pushes)?;
-    if !pushes.is_empty() {
-        touch_id::ask(&format!(
-            "let Claude push to {named} without asking until {}",
-            state::clock(ends)
-        ))
-        .map_err(|e| format!("not started: {e}"))?;
-    }
-    state::save(&Lease {
+    Ok(Lease {
         started: now,
         ends,
-        pushes: pushes.clone(),
+        pushes: push::chosen(asked)?,
     })
-    .map_err(|e| format!("not started: {e}"))?;
-    let mut out = format!(
-        "Away until {} ({}). Every prompt waits on the list instead of stopping the session.",
-        state::clock(ends),
-        state::span(ends - now)
-    );
-    if !pushes.is_empty() {
-        out.push_str(&format!("\nPushes that run: {named}."));
-    }
-    out.push_str("\nBack early: claude-guard away off");
-    Ok(out)
+}
+
+/// `finger` asks the person, with what they agree to; its error is a refusal.
+fn start(
+    args: &[String],
+    finger: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<String, String> {
+    let lease = plan(args, crate::now_secs())?;
+    let (until, pushes) = (state::clock(lease.ends), names(&lease.pushes));
+    finger(&if pushes.is_empty() {
+        format!("turn on away mode until {until}, with no pushes")
+    } else {
+        format!("turn on away mode until {until} and let Claude push to {pushes} without asking")
+    })?;
+    state::save(&lease).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "Away until {until} ({}). Every prompt waits on the list instead of stopping the session.\n\
+         Pushes that run: {}.\nBack early: claude-guard away off",
+        state::span(lease.ends - lease.started),
+        if pushes.is_empty() { "none" } else { &pushes }
+    ))
 }
 
 /// The log's lines since `from`, newest last, each distinct request once with how often it came.
@@ -398,17 +417,13 @@ fn status() -> (String, i32) {
             2,
         ),
         State::On(l) => {
-            let pushes: Vec<String> = l.pushes.iter().map(|(r, b)| format!("{r}:{b}")).collect();
+            let pushes = names(&l.pushes);
             (
                 format!(
                     "Away until {} ({} left). Pushes that run: {}. {waiting} waiting.",
                     state::clock(l.ends),
                     state::span(l.ends - crate::now_secs()),
-                    if pushes.is_empty() {
-                        "none".into()
-                    } else {
-                        pushes.join(", ")
-                    }
+                    if pushes.is_empty() { "none" } else { &pushes }
                 ),
                 0,
             )
@@ -418,13 +433,13 @@ fn status() -> (String, i32) {
 
 pub fn main(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
-        Some("start") => match start(&args[1..]) {
+        Some("start") => match start(&args[1..], touch_id::ask) {
             Ok(m) => {
                 println!("{m}");
                 0
             }
             Err(e) => {
-                eprintln!("claude-guard away: {e}");
+                eprintln!("claude-guard away: not started: {e}");
                 1
             }
         },
@@ -471,13 +486,17 @@ pub fn main(args: &[String]) -> i32 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn hooks_that_must_be_on() {
+    fn full_settings() -> Value {
         let group =
             |m: &str, c: &str| json!({"matcher": m, "hooks": [{"type": "command", "command": c}]});
-        let full = json!({"hooks": {
+        json!({"hooks": {
             "PreToolUse": [group("Bash", "/x/claude-guard bash"), group("Edit|Write|NotebookEdit|AskUserQuestion|ExitPlanMode", "/x/claude-guard away hook")],
-            "PermissionRequest": [group("*", "/x/claude-guard permit")]}});
+            "PermissionRequest": [group("*", "/x/claude-guard permit")]}})
+    }
+
+    #[test]
+    fn hooks_that_must_be_on() {
+        let full = full_settings();
         assert!(missing_hooks(&full.to_string()).is_empty());
         for (event, i) in [
             ("PreToolUse", 0),
@@ -495,5 +514,155 @@ mod tests {
         off["disableAllHooks"] = true.into();
         assert_eq!(missing_hooks(&off.to_string()).len(), 1);
         assert_eq!(missing_hooks("not json").len(), 3);
+    }
+
+    const HOME_TEST: &str = "away::tests::start_in_a_home_of_its_own";
+
+    /// `HOME` is the whole process's, so a start that gets its finger runs in a copy of this test program.
+    #[test]
+    #[ignore = "run by `a_start_needs_the_finger_and_opens_only_what_it_showed`"]
+    fn start_in_a_home_of_its_own() {
+        let (Ok(args), Ok(finger)) = (std::env::var("AWAY_ARGS"), std::env::var("AWAY_FINGER"))
+        else {
+            return;
+        };
+        let args: Vec<String> = args.split_whitespace().map(String::from).collect();
+        let result = start(&args, |shown| {
+            println!("\nasked: {shown}");
+            match finger.as_str() {
+                "yes" => Ok(()),
+                _ => Err("no finger".into()),
+            }
+        });
+        println!("\nresult: {result:?}");
+    }
+
+    struct Started {
+        asked: Option<String>,
+        ok: bool,
+        text: String,
+        lease: Option<Value>,
+    }
+
+    fn start_with(home: &str, args: &str, finger: &str) -> Started {
+        let o = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", HOME_TEST, "--ignored", "--nocapture"])
+            .env("HOME", home)
+            .env("AWAY_ARGS", args)
+            .env("AWAY_FINGER", finger)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        let line = |start: &str| {
+            out.lines()
+                .find_map(|l| l.strip_prefix(start).map(String::from))
+        };
+        let text = line("result: ").unwrap_or_else(|| panic!("{args}: {o:?}"));
+        Started {
+            asked: line("asked: "),
+            ok: text.starts_with("Ok("),
+            text,
+            lease: std::fs::read_to_string(format!("{home}/.local/state/claude-guard/away.json"))
+                .ok()
+                .map(|t| serde_json::from_str(&t).unwrap()),
+        }
+    }
+
+    #[test]
+    fn a_start_needs_the_finger_and_opens_only_what_it_showed() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = format!(
+            "{}/claude-guard-away-start-{}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        let put = |rel: &str, text: &str| {
+            let path = format!("{home}/{rel}");
+            std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let _ = std::fs::remove_dir_all(&home);
+        put(".claude/settings.json", &full_settings().to_string());
+        const LIST: &str = ".config/claude-guard/away-pushes.toml";
+        const LEASE: &str = ".local/state/claude-guard/away.json";
+        let list = "schema = 1\n\
+            [[push]]\nrepo = \"o/usual\"\nbranches = [\"main\"]\ndefault = true\n\
+            [[push]]\nrepo = \"o/other\"\nbranches = [\"main\", \"dev\"]\n";
+        let pushes = |s: &Started| -> Vec<String> {
+            let lease = s.lease.as_ref().unwrap();
+            let all = lease["pushes"].as_array().unwrap().iter();
+            all.map(|p| {
+                format!(
+                    "{}:{}",
+                    p["repo"].as_str().unwrap(),
+                    p["branch"].as_str().unwrap()
+                )
+            })
+            .collect()
+        };
+
+        let s = start_with(&home, "8h", "yes");
+        assert!(s.ok && pushes(&s).is_empty(), "no safe list: {}", s.text);
+        assert!(s.asked.unwrap().ends_with(", with no pushes"));
+
+        put(LIST, list);
+        for (args, opened) in [
+            ("1h30m", &["o/usual:main"][..]),
+            ("until 07:30", &["o/usual:main"]),
+            ("8h --push o/other:dev", &["o/other:dev"]),
+            (
+                "8h --push o/other:dev --push o/usual:main --push o/other:dev",
+                &["o/other:dev", "o/usual:main"],
+            ),
+            ("8h --no-push", &[]),
+        ] {
+            std::fs::remove_file(format!("{home}/{LEASE}")).unwrap();
+            let no = start_with(&home, args, "no");
+            assert!(!no.ok && no.lease.is_none(), "{args}: {}", no.text);
+            let s = start_with(&home, args, "yes");
+            assert!(s.ok, "{args}: {}", s.text);
+            assert_eq!(pushes(&s), opened, "{args}");
+            let shown = match opened {
+                [] => ", with no pushes".to_string(),
+                o => format!(" and let Claude push to {} without asking", o.join(", ")),
+            };
+            assert_eq!(s.asked, no.asked, "{args}");
+            assert!(s.asked.unwrap().ends_with(&shown), "{args}");
+            let said = if opened.is_empty() {
+                "none".to_string()
+            } else {
+                opened.join(", ")
+            };
+            assert!(
+                s.text.contains(&format!("Pushes that run: {said}.")),
+                "{}",
+                s.text
+            );
+        }
+        let mode = std::fs::metadata(format!("{home}/{LEASE}"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        // Refused before anyone is asked, and what was running goes on as it was.
+        let before = std::fs::read_to_string(format!("{home}/{LEASE}")).unwrap();
+        let refused = |args: &str, why: &str| {
+            let s = start_with(&home, args, "yes");
+            assert!(!s.ok && s.asked.is_none(), "{args}: {}", s.text);
+            assert!(s.text.contains(why), "{args}: {}", s.text);
+        };
+        refused("8h --push o/new:main", "isn't on your safe list");
+        refused("8h --no-push --push o/usual:main", "don't go together");
+        put(LIST, &list.replace("default = true", "default = \"yes\""));
+        refused("8h", "start with --no-push");
+        refused("8h --push o/usual:main", "push.default");
+        assert_eq!(
+            std::fs::read_to_string(format!("{home}/{LEASE}")).unwrap(),
+            before
+        );
+        let s = start_with(&home, "8h --no-push", "yes");
+        assert!(s.ok && pushes(&s).is_empty(), "{}", s.text);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }

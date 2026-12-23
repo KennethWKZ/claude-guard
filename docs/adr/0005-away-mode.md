@@ -1,6 +1,6 @@
 # 0005: away mode refuses what nobody can answer, and queues it
 
-Status: accepted, 2026-12-23
+Status: accepted, 2026-12-23. Changed by 0006: every start needs Touch ID, and the usual branches need no `--push`.
 
 ## Context
 

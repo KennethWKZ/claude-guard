@@ -32,6 +32,13 @@ const ROOT_FOLDERS: [&str; 12] = [
     "usr",
     "var",
 ];
+const HOME_NAMES: [&str; 3] = ["~/", "$HOME/", "${HOME}/"];
+/// What ends one word of a command for `path_start`.
+const WORD_ENDS: [char; 14] = [
+    '"', '\'', '`', '=', ':', ',', ';', '@', '(', ')', '<', '>', '|', '&',
+];
+/// macOS's longest path; a look back stops there.
+const MAX_PATH: usize = 1024;
 static SSM_SEND_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\bssm\s+send-command\b").unwrap());
 static PARAMS_RE: LazyLock<Regex> =
@@ -60,32 +67,54 @@ fn is_key_like(t: &str) -> bool {
         && t.bytes().any(|b| b.is_ascii_digit())
 }
 
-/// A long run that is a file path: judged folder by folder, so the log still says which file.
-fn is_path(run: &str, before: &str) -> bool {
-    let first = run
-        .strip_prefix('/')
-        .and_then(|r| r.split_once('/'))
-        .map(|(first, _)| first);
-    first.is_some_and(|f| before.ends_with('~') || ROOT_FOLDERS.contains(&f))
+/// Whether `word` is an absolute file path: under a home folder's name or one of `ROOT_FOLDERS`.
+fn starts_a_path(word: &str) -> bool {
+    HOME_NAMES.iter().any(|h| word.starts_with(h))
+        || word
+            .strip_prefix('/')
+            .and_then(|w| w.split_once('/'))
+            .is_some_and(|(first, _)| ROOT_FOLDERS.contains(&first))
 }
 
+/// Where the path in `run` starts, when it is one or goes on with one that a character outside `TOKEN_RE` cut
+/// (`~/app/.claude/…`), also after a `NAME=`. Text a path can't hold ends the look back.
+fn path_start(run: &str, before: &str) -> Option<usize> {
+    let word = before
+        .char_indices()
+        .rev()
+        .take(MAX_PATH)
+        .find(|(_, c)| c.is_whitespace() || WORD_ENDS.contains(c))
+        .map(|(i, c)| i + c.len_utf8())
+        .or_else(|| (before.len() <= MAX_PATH).then_some(0));
+    if word.is_some_and(|at| starts_a_path(&format!("{}{run}", &before[at..]))) {
+        return Some(0);
+    }
+    run.match_indices('=')
+        .map(|(i, _)| i + 1)
+        .find(|i| starts_a_path(&run[*i..]))
+}
+
+fn mask_token(t: &str) -> String {
+    if is_key_like(t) {
+        "[token]".into()
+    } else {
+        t.into()
+    }
+}
+
+/// A path is judged folder by folder, so a log still says which file.
 fn mask_tokens(text: &str) -> String {
     TOKEN_RE
         .replace_all(text, |c: &regex::Captures| {
             let run = &c[0];
             // INFALLIBLE: group 0 is the whole match.
             let before = &text[..c.get(0).unwrap().start()];
-            let mask = |t: &str| {
-                if is_key_like(t) {
-                    "[token]".to_string()
-                } else {
-                    t.to_string()
+            match path_start(run, before) {
+                Some(at) => {
+                    let folders: Vec<String> = run[at..].split('/').map(mask_token).collect();
+                    format!("{}{}", mask_token(&run[..at]), folders.join("/"))
                 }
-            };
-            if is_path(run, before) {
-                run.split('/').map(mask).collect::<Vec<_>>().join("/")
-            } else {
-                mask(run)
+                None => mask_token(run),
             }
         })
         .into_owned()
@@ -185,6 +214,13 @@ mod tests {
             "/Users/_me/Repositories/app-2/src/components/list",
             "~/Repositories/app-2/src/components/list/items",
             "/private/tmp/claude-502/away-live/project/notes",
+            "/Users/_me/Repositories/app/.claude/worktrees/list-2/src/components",
+            "/Users/_me/Repositories/app.example/src/components/list-2/items",
+            "FIN=/Users/_me/Repositories/app-2/src/components/list",
+            "--out=~/Repositories/app-2/src/components/list/items",
+            "\"$HOME/Repositories/app-2/src/components/list/items",
+            "${HOME}/Repositories/app-2/src/components/list/items",
+            "/usr/bin:/Users/_me/Repositories/app-2/src/components/bin",
         ] {
             assert_eq!(command(&format!("cp {path} x")), format!("cp {path} x"));
             let with_key = command(&format!("cp {path}/{key} x"));
@@ -201,6 +237,24 @@ mod tests {
                 "send [token]",
                 "{secret}"
             );
+        }
+    }
+
+    #[test]
+    fn a_path_inside_something_else_is_not_a_path() {
+        let parts = ["a1b2c3d4e5f6g7h8", "i9j0k1l2m3n4o5p6"].join("/");
+        for (text, shown) in [
+            (
+                format!("https://hooks.example.com/tmp/{parts}"),
+                "https://hooks.example.[token]",
+            ),
+            (format!("v1./Users/{parts}"), "v1.[token]"),
+            (format!("x~/{parts}"), "x~[token]"),
+            (format!("$TOKEN/{parts}"), "$[token]"),
+            (format!("{}./tmp/{parts}", "é.".repeat(2000)), "[token]"),
+        ] {
+            let out = mask_tokens(&text);
+            assert!(out.ends_with(shown), "{out}");
         }
     }
 

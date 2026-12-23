@@ -1,6 +1,6 @@
 //! `claude-guard away` through the built program, in a home of its own: what is queued, what still runs, and that
-//! nothing an agent can do makes it looser. The lease files are written here as `away start` writes them; a start with
-//! a named push needs a finger, so only its refusals are tested.
+//! nothing an agent can do makes it looser. The lease files are written here as `away start` writes them; a start needs
+//! a finger, so here it runs where macOS can't ask for one. `src/away/mod.rs` tests a start that gets it.
 
 use serde_json::{Value, json};
 use std::io::Write;
@@ -153,8 +153,22 @@ impl Home {
     }
 
     fn run(&self, args: &[&str], input: &str) -> (i32, String, String) {
-        let mut child = Command::new(BIN)
-            .args(args)
+        self.run_as(Command::new(BIN).args(args), input)
+    }
+
+    /// `away start` with macOS's Touch ID services out of reach, so no test can put a dialog on the screen.
+    fn start(&self, args: &[&str]) -> (i32, String, String) {
+        const NO_TOUCH_ID: &str = r#"(version 1)(allow default)(deny mach-lookup (global-name-regex #"^com\.apple\.(Core|Local)Authentication\."))"#;
+        self.run_as(
+            Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", NO_TOUCH_ID, BIN, "away", "start"])
+                .args(args),
+            "",
+        )
+    }
+
+    fn run_as(&self, command: &mut Command, input: &str) -> (i32, String, String) {
+        let mut child = command
             .current_dir(self.repo())
             .env("HOME", &self.dir)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -797,37 +811,44 @@ fn tags_that_would_follow_need_the_form_without_them() {
 #[test]
 fn starting_and_stopping() {
     let h = Home::new();
-    let start = |args: &[&str]| {
-        let mut a = vec!["away", "start"];
-        a.extend(args);
-        h.run(&a, "")
-    };
-    for bad in [
-        &[][..],
-        &["8"],
-        &["0h"],
-        &["soon"],
-        &["8h", "--push"],
-        &["8h", "--push", "example-org/app"],
-        &["8h", "--push", "example-org/other:main"],
-        &["8h", "--push", "example-org/app:develop"],
-        &["8h", "--force"],
+    for (bad, why) in [
+        (&[][..], "say how long"),
+        (&["8"], "say how long"),
+        (&["0h"], "say how long"),
+        (&["soon"], "say how long"),
+        (&["8h", "--push"], "--push needs"),
+        (
+            &["8h", "--push", "example-org/app"],
+            "isn't OWNER/REPO:BRANCH",
+        ),
+        (&["8h", "--push", "example-org/other:main"], "safe list"),
+        (&["8h", "--push", "example-org/app:develop"], "safe list"),
+        (
+            &["8h", "--no-push", "--push", "example-org/app:main"],
+            "together",
+        ),
+        (&["8h", "--force"], "unknown option"),
+        (&["8h"], "Touch ID isn't available"),
+        (&["8h", "--no-push"], "Touch ID isn't available"),
+        (
+            &["8h", "--push", "example-org/app:main"],
+            "Touch ID isn't available",
+        ),
     ] {
-        let (code, out, err) = start(bad);
+        let (code, out, err) = h.start(bad);
         assert_eq!((code, out.as_str()), (1, ""), "{bad:?}");
-        assert!(!err.is_empty(), "{bad:?}");
+        assert!(err.contains(why), "{bad:?}: {err}");
+        assert!(err.contains("not started"), "{bad:?}: {err}");
+        assert_eq!(h.run(&["away", "status"], "").0, 1, "{bad:?}");
     }
     for hook in ["bash", "permit", "away hook"] {
         h.settings(&[hook]);
-        let (code, _, err) = start(&["8h"]);
+        let (code, _, err) = h.start(&["8h"]);
         assert_eq!(code, 1, "{hook}");
         assert!(err.contains(&format!("claude-guard {hook}")), "{err}");
     }
     h.settings(&[]);
-    assert_eq!(h.run(&["away", "status"], "").0, 1);
-    let (code, out, err) = start(&["1h30m"]);
-    assert_eq!((code, err.as_str()), (0, ""));
-    assert!(out.contains("(1h 30m)"), "{out}");
+    h.away();
     let (code, out, _) = h.run(&["away", "status"], "");
     assert_eq!(code, 0);
     assert!(out.contains("Pushes that run: none. 0 waiting."), "{out}");
@@ -839,11 +860,4 @@ fn starting_and_stopping() {
     assert_eq!(h.bash("echo $DEPLOY_TOKEN"), "ask");
     // The list stays readable until the next start.
     assert!(h.run(&["away", "list"], "").1.contains("(1)"));
-    use std::os::unix::fs::PermissionsExt;
-    start(&["8h"]);
-    let mode = std::fs::metadata(h.at(".local/state/claude-guard/away.json"))
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o600);
 }

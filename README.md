@@ -663,7 +663,8 @@ a plan will change. The log is the record of what it approved.
 
 For leaving sessions to work overnight. `claude-guard away start 8h` (or `90m`, `1h30m`, `2d`, `until 07:30`) turns
 every prompt into a refusal that says "queued, go on with other work", until that time. Nothing that asks runs in
-between, so the night can't get looser than the day. The reasoning is in `docs/adr/0005-away-mode.md`.
+between, so the night can't get looser than the day. Every start needs Touch ID on this Mac once, and lasts until the
+time you gave. The reasoning is in `docs/adr/0005-away-mode.md` and `0006-every-away-start-needs-touch-id.md`.
 
 ```sh
 claude-guard away start until 07:30   # you type it: the bash guard blocks Claude from starting it
@@ -691,9 +692,8 @@ claude-guard away off                 # back early; prints the list
 ]
 ```
 
-**Pushes that may run.** `claude-guard away start 8h --push OWNER/REPO:BRANCH` (repeatable) lets that push run without
-asking. It needs Touch ID on this Mac, and the branch must be on a list you keep in
-`~/.config/claude-guard/away-pushes.toml`:
+**Pushes that may run.** Only branches on a list you keep in `~/.config/claude-guard/away-pushes.toml`, and only those
+the start opened. The Touch ID prompt names them:
 
 ```toml
 schema = 1
@@ -702,9 +702,20 @@ hosts = ["github.com"]        # optional: git hosts or ssh aliases; github.com a
 [[push]]
 repo = "example-org/app"
 branches = ["main"]
+default = true                # optional: a usual branch, open without --push
+
+[[push]]
+repo = "example-org/site"
+branches = ["main", "develop"]
 ```
 
-It runs only when the main session sends a plain `git push REMOTE BRANCH`, alone or beside `cd`, `git status` and
+```sh
+claude-guard away start 8h                                     # the usual branches: example-org/app:main
+claude-guard away start 8h --push example-org/site:develop     # only this one (repeat --push for more)
+claude-guard away start 8h --no-push                           # none
+```
+
+A push runs only when the main session sends a plain `git push REMOTE BRANCH`, alone or beside `cd`, `git status` and
 `git log`, and the push moves that one branch forward. With `push.followTags` on in git's config, it has to say
 `--no-follow-tags`; the refusal tells Claude so. Tags, force, deletes, `--no-verify`, a remote with another
 address, and commits that touch a pipeline file (`.github/`, `.circleci/`, `.husky/`, `bitbucket-pipelines.yml`,

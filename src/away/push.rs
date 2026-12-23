@@ -25,6 +25,8 @@ const HOSTS: &[&str] = &["github.com", "bitbucket.org", "ssh.bitbucket.org"];
 struct Safe {
     hosts: Vec<String>,
     pushes: Vec<(String, String)>,
+    /// The entries marked `default = true`: what a start without `--push` allows.
+    usual: Vec<(String, String)>,
 }
 
 fn safe_path() -> String {
@@ -49,6 +51,7 @@ fn safe_list(text: &str) -> R<Safe> {
     let mut safe = Safe {
         hosts: HOSTS.iter().map(|h| h.to_string()).collect(),
         pushes: Vec::new(),
+        usual: Vec::new(),
     };
     let mut schema = false;
     for (k, v) in &doc.root {
@@ -69,20 +72,28 @@ fn safe_list(text: &str) -> R<Safe> {
             return Err(format!("unknown table [[{name}]]"));
         }
         for t in tables {
-            let (mut repo, mut branches) = (None, Vec::new());
+            let (mut repo, mut branches, mut usual) = (None, Vec::new(), false);
             for (k, v) in t {
                 match (k.as_str(), v) {
                     ("repo", Value::Str(s)) => repo = Some(s.clone()),
                     ("branches", v) => branches = strings(v, "branches")?,
-                    _ => return Err(format!("push.{k} isn't a key it reads")),
+                    ("default", Value::Bool(b)) => usual = *b,
+                    _ => {
+                        return Err(format!(
+                            "push.{k} isn't a key it reads, or has a wrong value"
+                        ));
+                    }
                 }
             }
             let repo = repo.ok_or("a [[push]] without a repo")?;
             if branches.is_empty() {
                 return Err(format!("{repo} has no branches"));
             }
-            safe.pushes
-                .extend(branches.into_iter().map(|b| (repo.clone(), b)));
+            let pairs = branches.into_iter().map(|b| (repo.clone(), b));
+            if usual {
+                safe.usual.extend(pairs.clone());
+            }
+            safe.pushes.extend(pairs);
         }
     }
     Ok(safe)
@@ -95,25 +106,33 @@ fn read_safe_list() -> R<Safe> {
     safe_list(&text).map_err(|e| format!("{path}: {e}"))
 }
 
-/// Every named push is one the safe list has; returns them as text for the Touch ID prompt.
-pub fn check_named(pushes: &[(String, String)]) -> R<String> {
-    if pushes.is_empty() {
-        return Ok(String::new());
-    }
-    let safe = read_safe_list()?;
-    for (repo, branch) in pushes {
-        if !safe.pushes.iter().any(|(r, b)| r == repo && b == branch) {
-            return Err(format!(
-                "not started: {repo}:{branch} isn't on your safe list ({}), so a push there would wait",
-                safe_path()
-            ));
+/// What `away start` was told about pushes.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Asked {
+    Usual,
+    Named(Vec<(String, String)>),
+    None,
+}
+
+/// The pushes that may run: the safe list's usual ones, or the named ones when it has every one of them.
+pub fn chosen(asked: Asked) -> R<Vec<(String, String)>> {
+    match asked {
+        Asked::None => Ok(vec![]),
+        Asked::Usual if !Path::new(&safe_path()).exists() => Ok(vec![]),
+        Asked::Usual => Ok(read_safe_list()
+            .map_err(|e| format!("{e}. Fix it, or start with --no-push"))?
+            .usual),
+        Asked::Named(pushes) => {
+            let safe = read_safe_list()?;
+            match pushes.iter().find(|p| !safe.pushes.contains(p)) {
+                Some((repo, branch)) => Err(format!(
+                    "{repo}:{branch} isn't on your safe list ({}), so a push there would wait",
+                    safe_path()
+                )),
+                None => Ok(pushes),
+            }
         }
     }
-    Ok(pushes
-        .iter()
-        .map(|(r, b)| format!("{r} {b}"))
-        .collect::<Vec<_>>()
-        .join(", "))
 }
 
 /// Files that decide what a push starts.
@@ -326,6 +345,20 @@ mod tests {
     fn safe_lists() {
         let ok = safe_list("schema = 1\nhosts = [\"github.com\"]\n[[push]]\nrepo = \"o/r\"\nbranches = [\"main\", \"dev\"]\n").unwrap();
         assert_eq!((ok.hosts.len(), ok.pushes.len()), (1, 2));
+        assert!(ok.usual.is_empty());
+        let entry = |repo: &str, more: &str| {
+            format!("[[push]]\nrepo = \"{repo}\"\nbranches = [\"main\", \"dev\"]\n{more}")
+        };
+        let marked = safe_list(&format!(
+            "schema = 1\n{}{}{}",
+            entry("o/a", "default = true\n"),
+            entry("o/b", "default = false\n"),
+            entry("o/c", "")
+        ))
+        .unwrap();
+        let pair = |r: &str, b: &str| (r.to_string(), b.to_string());
+        assert_eq!(marked.usual, [pair("o/a", "main"), pair("o/a", "dev")]);
+        assert_eq!(marked.pushes.len(), 6);
         for bad in [
             "",
             "schema = 2\n",
@@ -335,6 +368,8 @@ mod tests {
             "schema = 1\n[[push]]\nbranches = [\"main\"]\n",
             "schema = 1\n[[push]]\nrepo = \"o/r\"\n",
             "schema = 1\n[[push]]\nrepo = \"o/r\"\nbranches = \"main\"\n",
+            "schema = 1\ndefault = true\n",
+            "schema = 1\n[[push]]\nrepo = \"o/r\"\nbranches = [\"main\"]\ndefault = \"yes\"\n",
         ] {
             assert!(safe_list(bad).is_err(), "{bad}");
         }
