@@ -17,10 +17,10 @@ pub struct Found {
     pub target: String,
 }
 
-pub(super) type R<T> = Result<T, String>;
+pub(crate) type R<T> = Result<T, String>;
 
 /// Commands that change nothing a prompt guards; allowed anywhere in a command, never approved on their own.
-const INERT: &[&str] = &[
+pub(crate) const INERT: &[&str] = &[
     "echo", "true", "pwd", "date", "sleep", "tail", "head", "grep", "wc", "ls",
 ];
 /// What may read another command's output after a `|`.
@@ -131,7 +131,7 @@ const SLS_BOOL_FLAGS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Op {
+pub(crate) enum Op {
     Start,
     And,
     Seq,
@@ -139,10 +139,10 @@ pub(super) enum Op {
     End,
 }
 
-pub(super) struct Segment {
-    pub(super) words: Vec<String>,
-    pub(super) before: Op,
-    pub(super) after: Op,
+pub(crate) struct Segment {
+    pub(crate) words: Vec<String>,
+    pub(crate) before: Op,
+    pub(crate) after: Op,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -192,7 +192,7 @@ pub fn analyse(ctx: &mut Ctx, command: &str, cwd: &Path) -> R<Vec<Found>> {
     Ok(found)
 }
 
-pub(super) fn text_checks(text: &str) -> R<()> {
+pub(crate) fn text_checks(text: &str) -> R<()> {
     for flag in ["--prod-go", "--allow-replace"] {
         if text.contains(flag) {
             return Err(format!("{flag} always asks"));
@@ -251,7 +251,7 @@ fn active_char(text: &str) -> R<Option<char>> {
 }
 
 /// `on_server`: also read `||` and `> /dev/null`, which only choose between reads and drop their output.
-pub(super) fn segments(text: &str, on_server: bool) -> R<Vec<Segment>> {
+pub(crate) fn segments(text: &str, on_server: bool) -> R<Vec<Segment>> {
     let toks = shlex::split_lines(text).map_err(|_| "its quoting can't be read")?;
     let mut out = Vec::new();
     let mut cur: Vec<String> = Vec::new();
@@ -320,7 +320,7 @@ pub(super) fn segments(text: &str, on_server: bool) -> R<Vec<Segment>> {
 }
 
 /// `rtk <tool> …`, `rtk bypass|err <command>`, `command`, `time`, `noglob`: the command they run.
-fn unwrap_words(mut w: &[String]) -> R<&[String]> {
+pub(crate) fn unwrap_words(mut w: &[String]) -> R<&[String]> {
     for _ in 0..6 {
         match w.first().map(String::as_str) {
             Some("rtk") => {
@@ -455,7 +455,7 @@ fn run_text(
     Ok(())
 }
 
-fn real_dir(cur: &Path, p: &str) -> R<PathBuf> {
+pub(crate) fn real_dir(cur: &Path, p: &str) -> R<PathBuf> {
     if p.is_empty() {
         return Err("an empty folder name".into());
     }
@@ -919,10 +919,17 @@ const GIT_CANDIDATES: &[&str] = &[
     "/usr/bin/git",
 ];
 
+pub(crate) fn git_program() -> Option<&'static str> {
+    GIT_CANDIDATES
+        .iter()
+        .copied()
+        .find(|p| Path::new(p).is_file())
+}
+
 /// `git remote get-url origin` with only the repository's own config: no global or system config and none of the
 /// session's environment, which a repository's settings can change.
 fn git_origin(top: &Path) -> Option<String> {
-    let git = GIT_CANDIDATES.iter().find(|p| Path::new(p).is_file())?;
+    let git = git_program()?;
     let out = std::process::Command::new(git)
         .arg("-C")
         .arg(top)

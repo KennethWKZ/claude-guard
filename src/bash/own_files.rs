@@ -22,7 +22,18 @@ const FILES: &[&str] = &[
     PROGRAM,
     ".config/claude-guard/environments.toml",
     ".config/claude-guard/environments.local.toml",
+    AWAY[0],
+    AWAY[1],
+    AWAY[2],
 ];
+/// What may run while the person is away, and until when.
+const AWAY: [&str; 3] = [
+    ".config/claude-guard/away-pushes.toml",
+    ".local/state/claude-guard/away.json",
+    ".local/state/claude-guard/away.on",
+];
+const PROJECT_SETTINGS: &str = "a project's Claude Code settings";
+pub(super) const AWAY_REASON: &str = "only the user says they are away";
 
 /// `path` below the user's home, lower case: macOS reads `~/.Claude/Settings.json` as the same file.
 fn below_home(path: &str) -> Option<String> {
@@ -37,9 +48,34 @@ fn below_home(path: &str) -> Option<String> {
     })
 }
 
+pub(super) fn is_away(file: &str) -> bool {
+    AWAY.contains(&file)
+}
+
+/// A project's own settings can turn every hook off (`disableAllHooks`), so while the person is away they count too.
+fn project_settings(path: &str) -> Option<&'static str> {
+    let p = path.to_lowercase();
+    ((p.ends_with("/.claude/settings.json") || p.ends_with("/.claude/settings.local.json"))
+        && crate::away::on())
+    .then_some(PROJECT_SETTINGS)
+}
+
+/// `claude-guard away start` in a command: refused like `ok <id>` (docs/adr/0004), under any name for the program.
+pub(super) fn away_start(segs: &[(Vec<String>, String)]) -> Option<String> {
+    segs.iter()
+        .any(|(seg, _)| {
+            unwrapped(seg)
+                .get(1..3)
+                .is_some_and(|a| a[0] == "away" && a[1] == "start")
+        })
+        .then(|| {
+            format!("{AWAY_REASON}. Show them the line to run: `! claude-guard away start LIMIT`.")
+        })
+}
+
 /// The file `path` names, as it is or once symlinks are followed.
 pub(super) fn file(path: &str) -> Option<&'static str> {
-    named(path).or_else(|| {
+    named(path).or_else(|| project_settings(path)).or_else(|| {
         let real = |p: &Path| std::fs::canonicalize(p).ok();
         let p = Path::new(path);
         let followed = real(p).or_else(|| Some(real(p.parent()?)?.join(p.file_name()?)))?;
@@ -236,7 +272,7 @@ fn installs(seg: &[String], cwd: &Cwd, cds: &[String]) -> Option<String> {
 
 fn reason(what: &str) -> String {
     format!(
-        "{REASON} ({what}): the settings that turn its hooks on, the program, or permit's map. A mistake here switches the guard off for every session. Approve if you meant it."
+        "{REASON} ({what}): the settings that turn its hooks on, the program, permit's map, or what may run while you're away. A mistake here switches the guard off for every session. Approve if you meant it."
     )
 }
 

@@ -17,6 +17,21 @@ static IC_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// Key-like tokens no named pattern knows: 32+ characters mixing letters and digits.
 static TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9+/=_-]{32,}").unwrap());
+/// The folders an absolute path starts with on a Mac or a Linux server.
+const ROOT_FOLDERS: [&str; 12] = [
+    "Applications",
+    "Library",
+    "Users",
+    "Volumes",
+    "etc",
+    "home",
+    "opt",
+    "private",
+    "srv",
+    "tmp",
+    "usr",
+    "var",
+];
 static SSM_SEND_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\bssm\s+send-command\b").unwrap());
 static PARAMS_RE: LazyLock<Regex> =
@@ -39,16 +54,38 @@ pub fn mask_ic(text: &str) -> String {
     }
 }
 
+fn is_key_like(t: &str) -> bool {
+    t.len() >= 32
+        && t.bytes().any(|b| b.is_ascii_alphabetic())
+        && t.bytes().any(|b| b.is_ascii_digit())
+}
+
+/// A long run that is a file path: judged folder by folder, so the log still says which file.
+fn is_path(run: &str, before: &str) -> bool {
+    let first = run
+        .strip_prefix('/')
+        .and_then(|r| r.split_once('/'))
+        .map(|(first, _)| first);
+    first.is_some_and(|f| before.ends_with('~') || ROOT_FOLDERS.contains(&f))
+}
+
 fn mask_tokens(text: &str) -> String {
     TOKEN_RE
         .replace_all(text, |c: &regex::Captures| {
-            let t = &c[0];
-            let mixed =
-                t.bytes().any(|b| b.is_ascii_alphabetic()) && t.bytes().any(|b| b.is_ascii_digit());
-            if mixed {
-                "[token]".to_string()
+            let run = &c[0];
+            // INFALLIBLE: group 0 is the whole match.
+            let before = &text[..c.get(0).unwrap().start()];
+            let mask = |t: &str| {
+                if is_key_like(t) {
+                    "[token]".to_string()
+                } else {
+                    t.to_string()
+                }
+            };
+            if is_path(run, before) {
+                run.split('/').map(mask).collect::<Vec<_>>().join("/")
             } else {
-                t.to_string()
+                mask(run)
             }
         })
         .into_owned()
@@ -139,6 +176,32 @@ mod tests {
         let out = command(cmd);
         assert!(out.contains("first line: uptime]"), "{out}");
         assert!(!out.contains("mysql"), "{out}");
+    }
+
+    #[test]
+    fn a_long_path_stays_readable_and_a_key_in_it_does_not() {
+        let key = format!("{}{}", "aB3dE6gH", "9".repeat(30));
+        for path in [
+            "/Users/someone/Repositories/app-2/src/components/list",
+            "~/Repositories/app-2/src/components/list/items",
+            "/private/tmp/claude-502/away-live/project/notes",
+        ] {
+            assert_eq!(command(&format!("cp {path} x")), format!("cp {path} x"));
+            let with_key = command(&format!("cp {path}/{key} x"));
+            assert_eq!(with_key, format!("cp {path}/[token] x"));
+        }
+        for secret in [
+            format!("/{key}"),
+            format!("ab/{key}"),
+            "k/Users/a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5".into(),
+            "/x1/a1b2c3d4e5f6g7h8/i9j0k1l2m3n4o5p6".into(),
+        ] {
+            assert_eq!(
+                command(&format!("send {secret}")),
+                "send [token]",
+                "{secret}"
+            );
+        }
     }
 
     #[test]

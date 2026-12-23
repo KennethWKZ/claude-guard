@@ -4919,6 +4919,9 @@ fn check_mode(
         }
     }
     // Rust only: privileged-command shadows, setuid and setgid modes, and login file changes (`persist`).
+    if let Some(r) = own_files::away_start(&segs_seps) {
+        block!(r);
+    }
     if let Some(r) = persist::block_reason(&segs_seps, &command, cwd, &cds)? {
         block!(r);
     }
@@ -5315,6 +5318,27 @@ fn note_ask(reason: String) {
     });
 }
 
+/// The reason a verdict needs the person: an ask, or the refusal a subagent gets in its place.
+pub fn needs_the_person(v: &Verdict) -> Option<String> {
+    let reason = match v {
+        Verdict::Ask { reason } => reason,
+        Verdict::Deny { reason, .. } => reason.strip_suffix(SUBAGENT_ASK)?,
+        _ => return None,
+    };
+    let reason = reason.strip_prefix("claude-guard bash: ").unwrap_or(reason);
+    Some(reason.trim_end().to_string())
+}
+
+/// A file that keeps the guard running, for the tools that change files without a command.
+pub fn is_guard_file(path: &str) -> bool {
+    own_files::file(path).is_some()
+}
+
+/// A file that says what may run while the person is away.
+pub fn is_away_file(path: &str) -> bool {
+    own_files::file(path).is_some_and(own_files::is_away)
+}
+
 impl Verdict {
     /// A short rule id for logs: never the command or a path.
     pub fn rule(&self) -> &'static str {
@@ -5410,6 +5434,8 @@ pub fn rule_of(reason: &str) -> &'static str {
         "vault-read"
     } else if r.starts_with(secrets::UPLOAD_REASON) {
         "secret-upload"
+    } else if r.starts_with(own_files::AWAY_REASON) {
+        "away-start"
     } else if r.starts_with(own_files::REASON) {
         "guard-file"
     } else if r.starts_with(persist::SHADOW_REASON) {

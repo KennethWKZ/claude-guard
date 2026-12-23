@@ -644,6 +644,11 @@ pub(crate) fn blocked_term(prompt: &str, terms: &[String]) -> Result<bool, Strin
 
 /// `time.strftime("%Y-%m-%dT%H:%M:%S%z")` in local time.
 pub(crate) fn local_time() -> String {
+    local_time_at(crate::now_secs())
+}
+
+/// `secs` since the epoch in the same form.
+pub(crate) fn local_time_at(secs: i64) -> String {
     #[repr(C)]
     struct Tm {
         tm_sec: i32,
@@ -659,16 +664,14 @@ pub(crate) fn local_time() -> String {
         tm_zone: *const std::ffi::c_char,
     }
     unsafe extern "C" {
-        fn time(t: *mut i64) -> i64;
         fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
         fn strftime(s: *mut u8, max: usize, fmt: *const std::ffi::c_char, tm: *const Tm) -> usize;
     }
     let mut buf = [0u8; 64];
     // SAFETY: libc calls with a zeroed `struct tm` (macOS arm64 layout) and the buffer's real length.
     let n = unsafe {
-        let now = time(std::ptr::null_mut());
         let mut tm: Tm = std::mem::zeroed();
-        if localtime_r(&now, &mut tm).is_null() {
+        if localtime_r(&secs, &mut tm).is_null() {
             return String::new();
         }
         strftime(

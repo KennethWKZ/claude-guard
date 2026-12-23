@@ -34,6 +34,8 @@ Claude Code's sandbox and permission rules, not instead of them. See [What it do
 | `claude-guard repo edit-lock pre\|post` | PreToolUse and PostToolUse `Edit\|MultiEdit\|Write`, in one repo | Makes Claude's edits to the repo's locked folders take the same per-file lock its scripts take (as a short lease), then records the write in the repo's write ledger and the session's post-read record | allows, logs one line |
 | `claude-guard repo post-read` | PostToolUse `Read\|Bash`, in one repo | Tells a session that a file it read earlier in the repo's tracked folders was changed since by someone else (another session, a script, a person), so it reads it again before relying on it; per-session records shared with `repo edit-lock post` | prints nothing, logs one line |
 | `claude-guard permit` | PermissionRequest `Bash` | Answers a permission prompt with "allow" only when it can prove from your environment map that every target is non-prod: a Serverless deploy to a listed stage (also through a pnpm script), `tofu`/`terraform` `plan` or `apply <saved plan>` in a non-prod stack folder, the same under `terramate run`, or a mapped wrapper script's `apply`. Never denies | prints nothing, so the prompt shows (fail towards the prompt) |
+| `claude-guard away start\|status\|list\|off` | not a hook | While you're away, prompts nobody can answer are refused as "queued" and written to a waiting list, so sessions go on with other work (see below) | not started |
+| `claude-guard away hook` | PreToolUse `Edit\|Write\|NotebookEdit\|AskUserQuestion\|ExitPlanMode` | While you're away, queues Claude's questions and its edits to the guard's own files | queued while you're away; else lets it through |
 | `claude-guard dns-nxdomain` | not a hook | A tiny DNS responder that answers "no such domain" for blocked domains (see below) | skips that reply |
 | `claude-guard dns <command>` | not a hook | Sets up and checks the macOS DNS blocklist that sends those domains to the responder (see below) | stops with the failing command's exit code |
 
@@ -558,7 +560,7 @@ it by `tests/table_dns_blocklist.rs` and `tests/differential_dns_blocklist.rs` o
 
 A PermissionRequest hook: it runs when Claude Code is about to show a permission dialog for a Bash call, whatever
 caused it (a managed or project `ask` rule, or Claude Code's own default-mode prompt), and answers "allow" only for
-the narrow set below. It never answers "deny" and can't override a deny rule. Anything it can't prove prints nothing,
+the narrow set below. It answers "deny" only while you're away (`claude-guard away`), and can't override a deny rule. Anything it can't prove prints nothing,
 and the dialog shows as before.
 
 It allows a call only when all of these hold:
@@ -657,6 +659,62 @@ Limits: the hook trusts the repository's `origin` remote and a saved plan file's
 copied into a non-prod folder would be applied); it reads `package.json` but not `serverless.yml`, `.npmrc` or what
 a plan will change. The log is the record of what it approved.
 
+### `claude-guard away`
+
+For leaving sessions to work overnight. `claude-guard away start 8h` (or `90m`, `1h30m`, `2d`, `until 07:30`) turns
+every prompt into a refusal that says "queued, go on with other work", until that time. Nothing that asks runs in
+between, so the night can't get looser than the day. The reasoning is in `docs/adr/0005-away-mode.md`.
+
+```sh
+claude-guard away start until 07:30   # you type it: the bash guard blocks Claude from starting it
+claude-guard away status              # until when, and how many are waiting (exit 0 away, 1 not, 2 can't be read)
+claude-guard away list                # what is waiting for you, and any named push that ran
+claude-guard away off                 # back early; prints the list
+```
+
+- **What waits:** every ask of the bash guard (subagents' too), every permission dialog that `permit` can't prove
+  non-prod, whatever tool it is for, and Claude's own questions. What blocks still blocks, and what passes still passes.
+- **What never changes while you're away:** `~/.claude/settings.json`, any project's `.claude/settings.json` and
+  `settings.local.json`, `~/.local/bin/claude-guard`, `permit`'s map and the files below.
+- **When in doubt it queues.** `~/.local/state/claude-guard/away.json` and `away.on` hold the end time. If one is
+  missing, damaged or changed, everything waits until `away off`.
+- **It needs three hooks**, and `away start` refuses without them: `claude-guard bash`, `claude-guard permit` (matcher
+  `*`, so other tools' dialogs are answered too) and `claude-guard away hook`:
+
+```json
+"PreToolUse": [
+  { "matcher": "Edit|Write|NotebookEdit|AskUserQuestion|ExitPlanMode",
+    "hooks": [{ "type": "command", "command": "~/.local/bin/claude-guard away hook", "timeout": 5 }] }
+],
+"PermissionRequest": [
+  { "matcher": "*", "hooks": [{ "type": "command", "command": "~/.local/bin/claude-guard permit", "timeout": 10 }] }
+]
+```
+
+**Pushes that may run.** `claude-guard away start 8h --push OWNER/REPO:BRANCH` (repeatable) lets that push run without
+asking. It needs Touch ID on this Mac, and the branch must be on a list you keep in
+`~/.config/claude-guard/away-pushes.toml`:
+
+```toml
+schema = 1
+hosts = ["github.com"]        # optional: git hosts or ssh aliases; github.com and bitbucket.org by default
+
+[[push]]
+repo = "example-org/app"
+branches = ["main"]
+```
+
+It runs only when the main session sends a plain `git push REMOTE BRANCH`, alone or beside `cd`, `git status` and
+`git log`, and the push moves that one branch forward. With `push.followTags` on in git's config, it has to say
+`--no-follow-tags`; the refusal tells Claude so. Tags, force, deletes, `--no-verify`, a remote with another
+address, and commits that touch a pipeline file (`.github/`, `.circleci/`, `.husky/`, `bitbucket-pipelines.yml`,
+`codemagic*.yaml`, `vercel.json` and the like) wait. List only branches whose push starts nothing you'd want to watch:
+a commit can change a script that a workflow runs without touching the workflow.
+
+Limits: it can't answer an MCP server's own dialog or the sandbox's network prompt, a repository whose settings already
+turn hooks off isn't covered, and Claude can still end its turn with a question in plain text, so tell it to carry on. The list (`~/.local/state/claude-guard/away.log`, 30 days) holds commands and
+Claude's questions, with the secrets it recognises masked.
+
 ## What it doesn't cover
 
 - Anything a script fetches by itself: the hook sees `node script.js`, not the URLs inside. Use the DNS responder.
@@ -666,7 +724,7 @@ a plan will change. The log is the record of what it approved.
 - MCP tools the web guard doesn't know, and IP-literal URLs at the DNS layer (they have no name to block).
 - A program that changes Claude Code's settings, `~/.local/bin/claude-guard` or `permit`'s map by itself (`claude
   plugin install`, a binary): only commands, inline code and scripts the guard can read ask. Nor does it stop Claude's
-  Edit and Write tools, or a repository's own `.claude/settings.json`.
+  Edit and Write tools, or a repository's own `.claude/settings.json`, unless you're away (`claude-guard away`).
 - What Claude writes: the prompt guard checks your prompts, not the commands or files Claude produces.
 - A hook that doesn't run at all (binary missing, timed out) lets the call through: Claude Code treats a failed hook
   as a non-blocking error.

@@ -44,6 +44,7 @@
 //! switch a check off.
 
 mod asks;
+mod away;
 mod bash;
 mod dns;
 mod dns_blocklist;
@@ -116,7 +117,7 @@ pub fn home() -> String {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: claude-guard bash [--crash-log F] [--log F | --no-log] | asks [--days N] [--list] [--log F] [--projects DIR] [--policy F] | read | husky | worktree create|remove [--settings F ...] [--no-deps] [--log F] | worktree new <name> [--head] | worktree rm <name|path> | worktree list | worktree ports | worktree run -- <command> | prompt [--strict] [--terms F] [--log F] | web pre|post [--policy F] [--log F] [--guard F] [--terms F] | web --list-hosts | session-name | permit [--map F] [--log F | --no-log] [--crash-log F] | permit --dry-run --command CMD --cwd DIR [--map F] | repo pre-bash [--crash-log F] | repo pre-bash --shadow --reference F [--reference F ...] [--log F] | repo pre-edit [--crash-log F] | repo edit-lock pre|post [--crash-log F] [--shadow [--log F]] | repo post-read [--crash-log F] | repo post-read --shadow --reference F [--records DIR] [--log F] | repo <subcommand> ... --project-dir DIR | dns-nxdomain [--port N] [--log F] | dns list|install|agent|check|status|remove|diagnose|help | <hook> --shadow [pre|post] [--reference F] [--pip-reference F] [--terms F] [--policy F] [--log F] | --version"
+        "usage: claude-guard bash [--crash-log F] [--log F | --no-log] | away start LIMIT [--push OWNER/REPO:BRANCH ...] | away status|list|off|hook | asks [--days N] [--list] [--log F] [--projects DIR] [--policy F] | read | husky | worktree create|remove [--settings F ...] [--no-deps] [--log F] | worktree new <name> [--head] | worktree rm <name|path> | worktree list | worktree ports | worktree run -- <command> | prompt [--strict] [--terms F] [--log F] | web pre|post [--policy F] [--log F] [--guard F] [--terms F] | web --list-hosts | session-name | permit [--map F] [--log F | --no-log] [--crash-log F] | permit --dry-run --command CMD --cwd DIR [--map F] | repo pre-bash [--crash-log F] | repo pre-bash --shadow --reference F [--reference F ...] [--log F] | repo pre-edit [--crash-log F] | repo edit-lock pre|post [--crash-log F] [--shadow [--log F]] | repo post-read [--crash-log F] | repo post-read --shadow --reference F [--records DIR] [--log F] | repo <subcommand> ... --project-dir DIR | dns-nxdomain [--port N] [--log F] | dns list|install|agent|check|status|remove|diagnose|help | <hook> --shadow [pre|post] [--reference F] [--pip-reference F] [--terms F] [--policy F] [--log F] | --version"
     );
     std::process::exit(64);
 }
@@ -323,6 +324,9 @@ fn main() {
     if cmd == "permit" {
         std::process::exit(permit::main(&args[1..]));
     }
+    if cmd == "away" {
+        std::process::exit(away::main(&args[1..]));
+    }
     if cmd == "asks" {
         std::process::exit(asks::main(&args[1..]));
     }
@@ -421,6 +425,21 @@ fn main() {
             if let Some(path) = log.unwrap_or(default) {
                 bash::log_verdict(&path, &input, &v);
             }
+            // As installed only: the test suites pass --crash-log and must not read whether the person is away.
+            let v = if crash_log == bash::default_crash_log() {
+                let asked = bash::needs_the_person(&v).is_some();
+                quiet_panic::guarded(|| away::instead_of_asking(v.clone(), &input)).unwrap_or_else(
+                    |()| match asked && away::on() {
+                        true => bash::Verdict::Deny {
+                            reason: "claude-guard away: the check failed while the user is away, so this waits.".into(),
+                            crash: true,
+                        },
+                        false => v,
+                    },
+                )
+            } else {
+                v
+            };
             bash::emit(&v)
         }
         "read" => read::emit(&read::decide(&input)),

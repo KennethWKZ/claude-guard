@@ -1492,7 +1492,12 @@ fn hook_prints_nothing_otherwise() {
         assert_eq!((h.code, h.stdout.as_str()), (0, ""), "{tag}");
     }
     let lines = std::fs::read_to_string(&log).unwrap();
-    assert_eq!(lines.lines().count(), cases.len());
+    assert_eq!(
+        lines.lines().count(),
+        cases.len() - 1,
+        "all but the other tool's dialog, which was never permit's to answer"
+    );
+    assert!(!lines.contains("not a Bash call"));
     assert!(lines.lines().all(|l| l.contains("\"outcome\":\"prompt\"")));
     assert!(lines.contains("a1b2"), "the subagent's id is logged");
 }

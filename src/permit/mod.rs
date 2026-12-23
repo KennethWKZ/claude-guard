@@ -7,7 +7,7 @@
 //!   claude-guard permit [--map F] [--log F | --no-log] [--crash-log F]
 //!   claude-guard permit --dry-run --command CMD --cwd DIR [--map F] [--crash-log F]   (never writes the log)
 
-mod command;
+pub(crate) mod command;
 pub mod map;
 mod server;
 
@@ -115,7 +115,9 @@ pub fn decide(input: &[u8], opts: &Options) -> Outcome {
         return ids(Outcome::prompt("not a PermissionRequest"));
     }
     if obj.get("tool_name").and_then(Value::as_str) != Some("Bash") {
-        return ids(Outcome::prompt("not a Bash call"));
+        let mut o = Outcome::prompt("not a Bash call");
+        o.quiet = true;
+        return ids(o);
     }
     if obj.get("agent_id").is_some_and(|a| a != &Value::Null) {
         return ids(Outcome::prompt(
@@ -275,6 +277,14 @@ pub fn main(args: &[String]) -> i32 {
         .unwrap_or_else(|()| Outcome::prompt(quiet_panic::panic_error()));
     if o.allow {
         println!("{ALLOW}");
+    } else {
+        // Nothing approved it: while the person is away the dialog would wait for hours.
+        let answer = quiet_panic::guarded(|| crate::away::instead_of_a_dialog(&input, &o.reason));
+        if let Some(line) =
+            answer.unwrap_or_else(|()| crate::away::on().then(|| crate::away::FAILED.into()))
+        {
+            println!("{line}");
+        }
     }
     if let (Some(log), false) = (&opts.log, o.quiet) {
         let _ = quiet_panic::guarded(|| log_outcome(log, &o));
