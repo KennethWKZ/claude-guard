@@ -1,0 +1,71 @@
+# Restarts the jobs of a ci or release run that GitHub cancelled because no runner was free (macOS runners run short).
+# Why, and what it never restarts: docs/adr/0009-restart-jobs-that-got-no-runner.md.
+name: retry no runner
+
+on:
+  workflow_run:
+    workflows: [ci, release]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: retry-no-runner-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    # This job can restart runs, so it checks out no code and skips runs that come from forks.
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    permissions:
+      actions: write # restart the jobs
+      checks: read # read GitHub's reason for each cancelled job
+    steps:
+      - name: Restart jobs that got no runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+          WORKFLOW: ${{ github.event.workflow_run.workflow_id }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          EVENT: ${{ github.event.workflow_run.event }}
+          MAX_ATTEMPTS: "12"
+          POLL: "60"
+        run: |
+          set -euo pipefail
+          api=repos/$GITHUB_REPOSITORY/actions
+          stop() { echo "::notice::run $RUN: $*"; exit 0; }
+
+          # A completion caused by this job's own restart may not start this workflow again, so one job follows the run.
+          last=0
+          while :; do
+            state=$(gh api "$api/runs/$RUN" --jq '"\(.status) \(.conclusion) \(.run_attempt)"') || { sleep "$POLL"; continue; }
+            read -r status conclusion attempt <<<"$state"
+            if [ "$status" != completed ] || [ "$attempt" -le "$last" ]; then sleep "$POLL"; continue; fi
+            [ "$conclusion" = failure ] || stop "attempt $attempt ended with $conclusion"
+
+            failed=$(gh api --paginate "$api/runs/$RUN/jobs?per_page=100" \
+              --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | .id') || { sleep "$POLL"; continue; }
+            [ -n "$failed" ] || stop "attempt $attempt failed without a failed job"
+            for job in $failed; do
+              reasons=$(gh api "repos/$GITHUB_REPOSITORY/check-runs/$job/annotations" \
+                --jq '.[] | select(.annotation_level == "failure") | .message') || { sleep "$POLL"; continue 2; }
+              case "$reasons" in
+                *"was not acquired by Runner"*) ;;
+                *) stop "job $job failed or was cancelled for another reason, so nothing is restarted" ;;
+              esac
+            done
+
+            newest=$(gh api --method GET "$api/workflows/$WORKFLOW/runs" -f branch="$BRANCH" -f event="$EVENT" -f per_page=1 \
+              --jq '.workflow_runs[0].id') || { sleep "$POLL"; continue; }
+            [ "$newest" = "$RUN" ] || stop "run $newest is newer, so this one stays as it is"
+
+            if [ "$attempt" -ge "$MAX_ATTEMPTS" ]; then
+              echo "::error::run $RUN got no runner in $attempt attempts; restart it by hand later"
+              exit 1
+            fi
+            gh api --method POST "$api/runs/$RUN/rerun-failed-jobs" --silent || { sleep "$POLL"; continue; }
+            echo "run $RUN: attempt $attempt got no runner; restarted the jobs"
+            last=$attempt
+          done

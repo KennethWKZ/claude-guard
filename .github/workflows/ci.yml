@@ -20,7 +20,7 @@ jobs:
   lint:
     name: fmt, clippy (Linux arm64, macOS target)
     # Its own job, so a format or lint error shows in about a minute instead of after the tests. Linux arm64, out of
-    # the macOS runner queue (its 15-minute timeout counts queue time, and it timed out there waiting), checking for
+    # the macOS runner queue (GitHub cancels a job that finds no runner in 15 minutes: docs/adr/0009), checking for
     # the macOS target so clippy still reads the macOS-only user-database declarations (src/pwd.rs refuses any other
     # OS). Check only, no linking, so no macOS SDK is needed: the crate has no C dependencies.
     runs-on: ubuntu-24.04-arm
@@ -59,7 +59,7 @@ jobs:
     name: tests (macOS arm64)
     # The user-database calls are declared for macOS's struct layout, so tests run on macOS.
     runs-on: macos-15
-    timeout-minutes: 60 # counts time queued for a macOS runner, not only run time
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
