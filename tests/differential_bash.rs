@@ -1365,6 +1365,7 @@ const KNOWN_KINDS: &[&str] = &[
     "both-crashed",
     "nested-quote-substitution",
     "rust-anything-rule",
+    "skills-cli-rule",
     "zsh-modifier-rule",
     "shell-c-string",
     "eval-string",
@@ -1732,6 +1733,15 @@ fn known_difference(
         && (reference.stdout.is_empty() || reference.stdout.contains("\"deny\""))
     {
         return Some("ok-saved-line-rule");
+    }
+    // The skills CLI rule is Rust only (docs/adr/0008-skills-cli-only-at-a-fixed-commit.md); a later rule's block or
+    // block-pip in Python is the same decision with another reason.
+    if (reference.code == 0 || (reference.code == 2 && reference.stdout.is_empty()))
+        && rust.code == 0
+        && rule(&rust.stdout).starts_with("skills CLI: ")
+        && (reference.stdout.is_empty() || reference.stdout.contains("\"deny\""))
+    {
+        return Some("skills-cli-rule");
     }
     // The zsh MULTIOS rule is Rust only (docs/adr/0003-zsh-multios-discard-before-a-pipe.md) and runs after the
     // zsh modifier rule, so the reference allowed it.

@@ -145,6 +145,169 @@ fn pip_rule() {
     assert!(o.stdout.contains("sudo is blocked"));
 }
 
+/// The skills CLI: a skill comes only from GitHub, at a fixed commit or version tag
+/// (docs/adr/0008-skills-cli-only-at-a-fixed-commit.md). `⏎` stands for a newline.
+#[test]
+fn skills_cli_rule() {
+    let block = [
+        // Whatever the default branch or a branch holds today.
+        "npx skills add GetStream/agent-skills --s stream -y",
+        "npx -y skills@latest add -g -a claude-code -y emilkowalski/skills -s animate",
+        "npx skills add https://github.com/emilkowalski/skills",
+        "npx skills add https://github.com/emilkowalski/skills/tree/main",
+        "npx skills add emilkowalski/skills#main",
+        "npx skills add emilkowalski/skills@animate",
+        "npx skills add git@github.com:emilkowalski/skills.git",
+        // A short commit, and a major-version tag, which projects move.
+        "npx skills add https://github.com/emilkowalski/skills/tree/82d613b",
+        "npx skills add https://github.com/emilkowalski/skills/tree/v1",
+        // The CLI reads `tree/…` as a folder, not a commit, unless github.com is in front.
+        "npx skills add emilkowalski/skills/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95",
+        "npx skills add github:emilkowalski/skills/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95",
+        // The CLI installs main for `@COMMIT#main`, and the guard's words lose what follows a `#`.
+        "npx skills add emilkowalski/skills@82d613b20ae1ef6e8c1951232d8f8edabf784f95",
+        "npx skills add emilkowalski/skills@82d613b20ae1ef6e8c1951232d8f8edabf784f95#main",
+        "npx skills add https://github.com/emilkowalski/skills@82d613b20ae1ef6e8c1951232d8f8edabf784f95",
+        "npx skills add emilkowalski/skills#82d613b20ae1ef6e8c1951232d8f8edabf784f95",
+        "npx skills add 'emilkowalski/skills#82d613b20ae1ef6e8c1951232d8f8edabf784f95'",
+        "npx skills add https://github.com/emilkowalski/skills/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95%2f..%2fmain",
+        // One fixed source doesn't cover a second one.
+        "npx skills add https://github.com/emilkowalski/skills/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95 GetStream/agent-skills",
+        // The CLI takes the word after -a as an agent; the guard still reads it as a source.
+        "npx skills add -a claude-code GetStream/agent-skills",
+        // Not GitHub.
+        "npx skills add https://gitlab.com/acme/skills/-/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95",
+        "npx skills add gitlab:acme/skills#82d613b20ae1ef6e8c1951232d8f8edabf784f95",
+        "npx skills add https://github.com@evil.example/o/r/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95",
+        "npx skills add https://github.com.evil.example/o/r/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95",
+        "npx skills add https://raw.githubusercontent.com/o/r/82d613b20ae1ef6e8c1951232d8f8edabf784f95/SKILL.md",
+        "npx skills add https://github.com/o/r/archive/82d613b20ae1ef6e8c1951232d8f8edabf784f95.zip",
+        "npx skills add skills.example.com",
+        // A source the guard can't read.
+        "npx skills add \"$SRC\"",
+        "npx skills add https://github.com/emilkowalski/skills/tree/$REF",
+        "cat sources.txt | xargs -n1 npx skills add",
+        // A redirect's target isn't a source.
+        "npx skills add > /tmp/out.txt",
+        "npx skills add 2>/dev/null",
+        // `use` fetches a skill too; a bare install restores whatever the lock file names.
+        "npx skills use emilkowalski/skills@animate",
+        "npx skills install",
+        "npx skills experimental_install",
+        // Moves to the newest copy, and the skills.sh search.
+        "npx skills update",
+        "npx -y skills@latest update -g animate",
+        "npx skills upgrade",
+        "npx skills find security",
+        "npx skills search react",
+        // Every security-audit skill, a fixed commit included.
+        "npx skills add https://github.com/cloudflare/security-audit-skill/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95",
+        "npx skills add https://github.com/o/r/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95 -s security-audit",
+        "npx skills add https://github.com/o/r/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95 --skill=stream-security-audit",
+        "npx skills add o/r#82d613b20ae1ef6e8c1951232d8f8edabf784f95@Security-Audit",
+        // Every way to start the CLI.
+        "skills add o/r",
+        "add-skill o/r",
+        "npx add-skill o/r",
+        "npx add-skill@1.10.1 add o/r",
+        "node_modules/.bin/skills add o/r",
+        "npx -p skills skills add o/r",
+        "npx --package=skills@1.10.1 -- skills add o/r",
+        "npx -c 'skills add o/r'",
+        "npx github:vercel-labs/skills add o/r",
+        "npm exec skills add o/r",
+        "npm exec -- skills@latest add o/r",
+        "npm x skills add o/r",
+        "pnpm dlx skills add o/r",
+        "pnpm --silent dlx skills add o/r",
+        "pnpm exec skills add o/r",
+        "pnpx skills add o/r",
+        "yarn dlx skills add o/r",
+        "bunx skills add o/r",
+        "bunx --bun skills add o/r",
+        "bun x skills add o/r",
+        // Behind an assignment, a wrapper, a list, a substitution or a string a shell runs.
+        "DISABLE_TELEMETRY=1 npx -y skills@1.10.1 add o/r",
+        "env DISABLE_TELEMETRY=1 npx skills add o/r",
+        "timeout 60 npx skills add o/r",
+        "cd /tmp && npx skills add o/r",
+        "echo $(npx skills add o/r)",
+        "bash -c 'npx skills add o/r'",
+        "bash <<'EOF'⏎npx skills add o/r⏎EOF",
+        "S=\"npx -y skills@latest add -g\"; $S o/r",
+    ];
+    let allow = [
+        "npx skills add https://github.com/emilkowalski/skills/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95 -s animate apple-design",
+        "DISABLE_TELEMETRY=1 npx -y skills@1.10.1 add -g -a claude-code -y https://github.com/emilkowalski/skills/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95 -s animate",
+        "npx skills add github.com/emilkowalski/skills/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95/skills/animate",
+        "npx skills add https://GitHub.com/emilkowalski/skills/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95",
+        "npx skills add git@github.com:emilkowalski/skills/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95",
+        "npx skills use https://github.com/emilkowalski/skills/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95 --skill animate",
+        // A version tag, also one the installed CLI's version fills in (team runbook, Step 16).
+        "npx skills add https://github.com/kunchenguid/gh-axi/tree/gh-axi-v0.1.55 -s gh-axi",
+        "npx skills add https://github.com/o/r/tree/v2.6.0",
+        "npx skills add https://github.com/o/r/tree/1.2.3-rc.1",
+        "DISABLE_TELEMETRY=1 npx -y skills@1.10.1 add -g -a claude-code -y \"https://github.com/kunchenguid/gh-axi/tree/gh-axi-v$(jq -r .version \"$(npm root -g)/gh-axi/package.json\")\" -s gh-axi",
+        "npx skills add \"https://github.com/o/r/tree/v${VERSION}\"",
+        "npx skills add https://github.com/o/r/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95 > $H/out.txt 2>&1",
+        // A list of folders, not a run.
+        "P=(~/.claude/skills */.claude/skills(N) */.agents/skills(N)); rg -l x $P",
+        // Already on disk.
+        "npx skills add ./my-skill",
+        "npx skills add ../skills -s animate",
+        "npx skills add /tmp/wt/skills",
+        "npx skills add ~/Repositories/skills",
+        "npx skills add \"$HOME/Repositories/skills\"",
+        // Read, remove, scaffold, help.
+        "npx skills list -g",
+        "npx skills ls --json",
+        "npx skills check",
+        "npx skills remove animate",
+        "npx skills rm -g security-audit",
+        "npx skills init my-skill",
+        "npx skills sync",
+        "npx skills --version",
+        "npx skills --help",
+        "npx skills add --help",
+        // Installing or reading about the CLI isn't running it, and other tools have a `skills` subcommand.
+        "npm i -g skills@1.10.1",
+        "npm view skills version",
+        "npx impeccable skills update",
+        "npx lavish-axi skills add",
+        "pnpm skills",
+        "npx @acme/skills add o/r",
+        "ls ~/.claude/skills",
+        "timeout 20 rg skills add",
+        "echo npx skills add o/r",
+        "git commit -m 'block npx skills add o/r'",
+        "rg -n 'npx skills add' docs",
+        "./install-skills.sh --force",
+    ];
+    let mut fails = Vec::new();
+    for c in &block {
+        let c = c.replace('⏎', "\n");
+        let o = run(&["bash"], &bash_input(&c));
+        let ok = o.code == 0
+            && o.stdout.contains("\"permissionDecision\": \"deny\"")
+            && o.stdout.contains("claude-guard bash: skills CLI: ");
+        if !ok {
+            fails.push(format!("want=deny :: {c:?} -> {}", o.stdout.trim()));
+        }
+    }
+    for c in &allow {
+        let o = run(&["bash"], &bash_input(c));
+        if (o.code, o.stdout.as_str()) != (0, "") {
+            fails.push(format!("want=allow :: {c:?} -> {}", o.stdout.trim()));
+        }
+    }
+    assert!(
+        fails.is_empty(),
+        "{} failed:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+}
+
 /// rust-anything: only the read-only subcommands run; every other one (and any added later) is blocked, as its
 /// MCP tools are. Rust-only rule, so these cases stay out of tests/fixtures/corpus/own/cases.jsonl (the differential
 /// test replays that file against the Python guard).

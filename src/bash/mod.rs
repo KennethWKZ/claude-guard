@@ -55,6 +55,8 @@
 //!  23. `ok <6-hex id>` (heeler-kit's runner for a line saved for the person to approve), also after a wrapper or in
 //!      `bash -c`: the guard can't see what the saved line runs. `ok`, `ok --save …` and `ok --help` pass. Rust only
 //!      (`ok_run_reason`).
+//!  24. The skills CLI (`npx skills`) taking a skill that isn't on GitHub at a full commit or version tag, or one named
+//!      `security-audit`, and its `update` and `find`: Rust only (`skills_cli`).
 //!
 //! Asks for approval instead (Claude Code shows a dialog), when no rule above blocks; Rust only:
 //!   - git commands that would lose work: discards and cleans only when `git status` shows something to lose,
@@ -140,6 +142,7 @@ mod revshell;
 mod scripts;
 mod secrets;
 mod shellvals;
+mod skills_cli;
 mod ssm;
 mod unseen;
 mod values;
@@ -4638,6 +4641,11 @@ fn check_mode(
         if let Some(r) = ok_run_reason(&seg) {
             block!(r);
         }
+        if !ssm::server_mode() {
+            if let Some(r) = skills_cli::reason(&seg) {
+                block!(r);
+            }
+        }
         if verb == "rm" {
             let flags: Vec<&String> = args.iter().filter(|a| a.starts_with('-')).collect();
             let short: String = flags
@@ -5500,6 +5508,8 @@ pub fn rule_of(reason: &str) -> &'static str {
         "ssm-unreadable"
     } else if r.starts_with("rust-anything ") {
         "rust-anything"
+    } else if r.starts_with(skills_cli::REASON) {
+        "skills-cli"
     } else if r.starts_with("zsh reads ") {
         "zsh-modifier"
     } else if r.starts_with("claude-guard bash crashed") || r.starts_with("guard-bash crashed") {
