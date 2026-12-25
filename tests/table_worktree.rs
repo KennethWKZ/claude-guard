@@ -1,7 +1,5 @@
-//! Tests for `claude-guard worktree create|remove` on real git repositories in a temp folder.
-//!
-//! Each test builds an `origin` repository and a clone, then feeds the hook the JSON Claude Code sends. Git runs
-//! with no global or system config, and the installs run fake `pnpm`, `composer` and `php` scripts from `bin/`.
+//! Tests for `claude-guard worktree create|remove` on real git repositories in a temp folder, with no global or system
+//! git config and fake `pnpm`, `composer`, `php` and `docker` scripts from `bin/`.
 
 mod common;
 use common::*;

@@ -1,16 +1,5 @@
-//! `claude-guard worktree create|remove`: Claude Code's WorktreeCreate and WorktreeRemove hooks.
-//!
-//! A WorktreeCreate hook replaces Claude Code's own worktree creation, and with it `worktree.baseRef`,
-//! `worktree.symlinkDirectories` and `.worktreeinclude`. `create` does those the way Claude Code does
-//! (`<repo>/.claude/worktrees/<name>` on branch `worktree-<name>`), then gets the worktree ready to run:
-//! husky's `.husky/_` and GraphMind hooks (the `husky` hook's copy), `pnpm install --frozen-lockfile
-//! --prefer-offline` for a pnpm lockfile, and for a Composer lockfile a copy-on-write clone of the main checkout's
-//! `vendor/` followed by `composer install --no-scripts` (and `package:discover` in a Laravel app).
-//!
-//! Failure: a worktree that can't be created exits 1, and Claude Code reports the failure. Setup steps fail open:
-//! each problem is a line on stderr and in ~/.local/state/claude-guard/worktree.log, and the path is still printed
-//! as the last stdout line. Installs write their output to stderr, never stdout. `remove` exits 1, keeping the
-//! worktree, when it has uncommitted or untracked changes, and keeps a branch whose commits no other ref holds.
+//! `claude-guard worktree create|remove`: Claude Code's WorktreeCreate and WorktreeRemove hooks, which replace its own
+//! worktree creation. What they set up, and what fails open or exits 1: README.md, "claude-guard worktree create|remove".
 
 use crate::{hookio, husky, quiet_panic};
 use serde_json::Value;
@@ -45,7 +34,6 @@ impl Options {
     }
 }
 
-/// Run one hook call; returns the exit code.
 pub fn main(mode: &str, opts: &Options) -> i32 {
     let input = hookio::read_stdin();
     let Some(Value::Object(data)) = hookio::parse(&input) else {
