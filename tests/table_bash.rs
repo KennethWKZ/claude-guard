@@ -7063,3 +7063,228 @@ fn crash_log_flag_alone_logs_no_decisions() {
     assert!(std::fs::metadata(format!("{dir}/bash.log")).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A wait loop on `pgrep -f` with no time limit is denied everywhere: main session or subagent, foreground or
+/// background. Other waits keep their rules.
+#[test]
+fn pgrep_wait_loops_without_a_limit_are_denied() {
+    let decision = |cmd: &str, background: bool, agent: bool| {
+        let mut v = serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd, "run_in_background": background}});
+        if agent {
+            v["agent_id"] = "a0b5c18b966c168bf".into();
+        }
+        let o = run(&["bash"], &v.to_string());
+        let d = serde_json::from_str::<serde_json::Value>(&o.stdout).map_or_else(
+            |_| "allow".to_string(),
+            |v| {
+                v["hookSpecificOutput"]["permissionDecision"]
+                    .as_str()
+                    .unwrap_or("allow")
+                    .to_string()
+            },
+        );
+        (d, o.stdout)
+    };
+    let denied = [
+        "until ! pgrep -f \"playwright test e2e/x\" >/dev/null; do sleep 10; done; tail -8 /tmp/x.log",
+        "until rg -q 'passed' /tmp/x.log 2>/dev/null && ! pgrep -f \"playwright test\" >/dev/null; do sleep 15; done",
+        "while pgrep -f vitest >/dev/null; do sleep 5; done",
+        "while pgrep -qf vitest; do sleep 5; done",
+        "while /usr/bin/pgrep --full vitest; do sleep 5; done",
+        "while true; do pgrep -f vitest >/dev/null || break; sleep 5; done",
+        "while :; do if pgrep -f vitest; then sleep 5; else break; fi; done",
+        "while [ -n \"$(pgrep -f vitest)\" ]; do sleep 5; done",
+        "while [ $(pgrep -f vitest | wc -l) -gt 0 ]; do sleep 5; done",
+        "while [ \"$(pgrep -f vitest | wc -l)\" -gt 0 ]; do sleep 5; done",
+        "while sleep 5; do pgrep -f vitest || break; done",
+        "until ! pgrep -f \"sweep.mjs --since 2026-12-16T13:30\" >/dev/null; do sleep 5; done",
+        "until [ -f out-2025-12-28.json ] || ! pgrep -f 'recon.mjs --region nz' >/dev/null; do sleep 5; done",
+        "while pgrep -f 'x (( n++ > 3 ))' >/dev/null; do sleep 5; done",
+        "until [ -f out.txt ] && ! pgrep -f compare.sh >/dev/null; do python3 -c 'import time; time.sleep(9)'; done",
+        "while pgrep -f vitest > /tmp/p.log 2>&1; do echo \"at $(date +%H:%M)\"; sleep 5; done",
+        "until ! pgrep -f '[v]itest'; do sleep 5; done",
+        "zsh -c 'until ! pgrep -f vitest; do sleep 5; done'",
+        "eval 'until ! pgrep -f vitest; do sleep 5; done'",
+        "bash <<'EOF'\nuntil ! pgrep -f vitest; do sleep 1; done\nEOF",
+        "(until ! pgrep -f vitest; do sleep 5; done; echo ok) &",
+    ];
+    // Allowed in the background and in subagents; the main session's foreground still has its own rule.
+    let allowed = [
+        "while kill -0 4242 2>/dev/null; do sleep 5; done",
+        "SECONDS=0; until ! pgrep -f 'vitest' >/dev/null || (( SECONDS > 1800 )); do sleep 10; done",
+        "n=0; until ! pgrep -f vitest || (( ++n > 60 )); do sleep 5; done",
+        "n=0; while pgrep -f vitest && [ $n -lt 60 ]; do n=$((n+1)); sleep 5; done",
+        "n=60; while pgrep -f vitest && (( n-- > 0 )); do sleep 5; done",
+        "n=0; while pgrep -f vitest; do n=$((n + 1)); [ \"$n\" -gt 60 ] && break; sleep 5; done",
+        "n=0; until ! pgrep -f vitest; do ((n++)); if [[ $n -ge 60 ]]; then exit 1; fi; sleep 5; done",
+        "end=$(( $(date +%s) + 600 )); while pgrep -f vitest && [ $(date +%s) -lt $end ]; do sleep 5; done",
+        "timeout 1800 zsh -c 'until ! pgrep -f vitest; do sleep 5; done'",
+        "timeout 1800 bash <<'EOF'\nuntil ! pgrep -f vitest; do sleep 1; done\nEOF",
+        "for i in $(seq 60); do pgrep -f vitest || break; sleep 5; done",
+        "while pgrep -x node; do sleep 5; done",
+        "while pgrep -P 4242 -u firefox; do sleep 5; done",
+        "until grep -q done /tmp/x.log; do sleep 5; done",
+        "pgrep -f vitest; sleep 2; pgrep -f vitest",
+        "echo 'until ! pgrep -f vitest; do sleep 5; done'",
+        "rg -n 'while pgrep -f x; do sleep 1; done' src",
+        "cat > w.sh <<'EOF'\nuntil ! pgrep -f vitest; do sleep 1; done\nEOF",
+        "git commit -m \"wait: no until pgrep -f loops with sleep\"",
+    ];
+    let mut fails = Vec::new();
+    for (background, agent) in [(false, false), (true, false), (false, true), (true, true)] {
+        for c in denied {
+            let (d, out) = decision(c, background, agent);
+            if d != "deny" || !out.contains("polls pgrep -f with no time limit") {
+                fails.push(format!(
+                    "want deny :: {c:?} bg={background} agent={agent} -> {out}"
+                ));
+            }
+        }
+        if !background && !agent {
+            continue;
+        }
+        for c in allowed {
+            let (d, out) = decision(c, background, agent);
+            if d != "allow" {
+                fails.push(format!(
+                    "want allow :: {c:?} bg={background} agent={agent} -> {out}"
+                ));
+            }
+        }
+    }
+    assert!(
+        fails.is_empty(),
+        "{} failed:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+}
+
+/// The same rule inside script files the command runs, at any depth; a `timeout` around the run is a limit.
+#[test]
+fn pgrep_wait_loops_in_scripts_are_denied() {
+    let dir = std::env::temp_dir().join(format!("cg-pgrep-scripts-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let at = dir.to_str().unwrap();
+    let wait = "#!/bin/zsh\nset -e\nuntil ! pgrep -f \"vitest run\" >/dev/null; do\n  sleep 10\ndone\ntail -5 x.log\n";
+    for (name, body) in [
+        ("wait.sh", wait),
+        ("sub/w.sh", wait),
+        ("outer.sh", "cd \"$(dirname \"$0\")\"\nbash wait.sh\n"),
+        (
+            "function.sh",
+            "wait_done() {\n  while pgrep -f \"$1\" >/dev/null; do sleep 5; done\n}\nwait_done vitest\n",
+        ),
+        (
+            "limited.sh",
+            "SECONDS=0\nuntil ! pgrep -f vitest >/dev/null || (( SECONDS > 1800 )); do\n  sleep 10\ndone\n",
+        ),
+        (
+            "counted.sh",
+            "n=0\nwhile pgrep -f vitest; do\n  n=$((n + 1))\n  if [ \"$n\" -gt 60 ]; then exit 1; fi\n  sleep 5\ndone\n",
+        ),
+        (
+            "bounded.sh",
+            "for i in $(seq 60); do pgrep -f vitest || break; sleep 5; done\n",
+        ),
+        (
+            "pid.sh",
+            "bash job.sh & p=$!\nwhile kill -0 $p 2>/dev/null; do sleep 5; done\n",
+        ),
+        ("outer-timeout.sh", "timeout 1800 bash wait.sh\n"),
+        (
+            "comment.sh",
+            "# never: until ! pgrep -f vitest; do sleep 5; done\npgrep -f vitest\nsleep 1\n",
+        ),
+        (
+            "usage.sh",
+            "cat <<'EOF'\nuntil ! pgrep -f vitest; do sleep 5; done\nEOF\n",
+        ),
+    ] {
+        std::fs::write(dir.join(name), body).unwrap();
+    }
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(dir.join("wait.sh"), mode).unwrap();
+    let decision = |cmd: &str, background: bool, agent: bool| {
+        let mut v = serde_json::json!({"tool_name": "Bash", "cwd": at, "tool_input": {"command": cmd, "run_in_background": background}});
+        if agent {
+            v["agent_id"] = "a0b5c18b966c168bf".into();
+        }
+        run(&["bash"], &v.to_string()).stdout
+    };
+    let denied: Vec<String> = [
+        "bash wait.sh",
+        "zsh ./wait.sh; echo done",
+        "./wait.sh",
+        "source wait.sh",
+        ". ./wait.sh",
+        "bash DIR/wait.sh",
+        "D=DIR; bash \"$D/wait.sh\"",
+        "bash wait.sh > /tmp/w.log 2>&1 &",
+        "nohup bash wait.sh >/dev/null 2>&1 &",
+        "nice -n 10 bash wait.sh",
+        "cd sub && bash w.sh",
+        "cat wait.sh | bash",
+        "bash < wait.sh",
+        "zsh -c 'bash wait.sh'",
+        "if true; then bash wait.sh; fi",
+        "bash outer.sh",
+        "bash function.sh",
+        "cat > new.sh <<'EOF'\nuntil ! pgrep -f vitest; do sleep 1; done\nEOF\nbash new.sh",
+        "echo 'while pgrep -f vitest; do sleep 1; done' > new.sh; bash new.sh",
+        "timeout 5 true; bash wait.sh",
+    ]
+    .iter()
+    .map(|c| c.replace("DIR", at))
+    .collect();
+    let allowed = [
+        "timeout 1800 bash wait.sh",
+        "nohup timeout 1800 bash wait.sh &",
+        "timeout 1800 bash outer.sh",
+        "timeout 1800 zsh -c 'bash wait.sh'",
+        "cat wait.sh | timeout 1800 bash",
+        "bash limited.sh",
+        "bash counted.sh",
+        "bash bounded.sh",
+        "bash pid.sh",
+        "bash outer-timeout.sh",
+        "bash comment.sh",
+        "bash usage.sh",
+        "bash -n wait.sh",
+        "cat wait.sh",
+        "rg -n pgrep wait.sh",
+        "chmod +x wait.sh",
+        "bash missing.sh",
+        "ssh build-host bash wait.sh",
+        "echo bash wait.sh",
+    ];
+    let mut fails = Vec::new();
+    for (background, agent) in [(false, false), (true, false), (false, true), (true, true)] {
+        for c in &denied {
+            let out = decision(c, background, agent);
+            if !out.contains("\"deny\"") || !out.contains("polls pgrep -f with no time limit") {
+                fails.push(format!(
+                    "want deny :: {c:?} bg={background} agent={agent} -> {out}"
+                ));
+            }
+        }
+        for c in allowed {
+            let out = decision(c, background, agent);
+            if out.contains("polls pgrep -f") {
+                fails.push(format!(
+                    "want allow :: {c:?} bg={background} agent={agent} -> {out}"
+                ));
+            }
+        }
+    }
+    let named = decision("bash outer.sh", true, true);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(
+        fails.is_empty(),
+        "{} failed:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
+    assert!(named.contains("wait.sh"), "names the file: {named}");
+}

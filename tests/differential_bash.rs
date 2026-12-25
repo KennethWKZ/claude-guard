@@ -1776,6 +1776,16 @@ fn known_difference(
     {
         return Some("foreground-wait-rule");
     }
+    // So is the block of a `pgrep -f` wait loop with no time limit.
+    if (reference.code == 0 || (reference.code == 2 && reference.stdout.is_empty()))
+        && reference.stdout.is_empty()
+        && rust.code == 0
+        && rust
+            .stdout
+            .contains("a wait loop polls pgrep -f with no time limit")
+    {
+        return Some("pgrep-wait-rule");
+    }
     // The git push target rule is Rust only (added after the port): Python allowed pushes and deletes it asks for or
     // blocks.
     if (reference.code == 0 || (reference.code == 2 && reference.stdout.is_empty()))

@@ -5404,6 +5404,8 @@ pub fn rule_of(reason: &str) -> &'static str {
         "wrapped-write"
     } else if r.starts_with(waiter::REASON) {
         "foreground-wait"
+    } else if r.starts_with(waiter::PGREP_REASON) {
+        "pgrep-wait"
     } else if r.starts_with(unseen::CHARS_REASON) {
         "hidden-chars"
     } else if r.starts_with(lookalike::REASON) {
@@ -5630,17 +5632,24 @@ pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
         }
     }
     // A wait loop in the main session's foreground: once past the 10-minute limit it runs on in the background and
-    // gets duplicated. Subagents are left alone.
+    // gets duplicated. Subagents are left alone. A loop on `pgrep -f` with no time limit is denied everywhere.
     let subagent = matches!(obj.get("agent_id"), Some(Value::String(id)) if !id.is_empty());
     let background = matches!(ti.get("run_in_background"), Some(Value::Bool(true)));
-    if !subagent && !background {
-        if let Value::String(c) = &command {
-            if let Ok(Some(reason)) = quiet_panic::guarded(|| waiter::reason(c)) {
-                return Verdict::Deny {
-                    reason: format!("claude-guard bash: {reason}"),
-                    crash: false,
-                };
-            }
+    if let Value::String(c) = &command {
+        let wait = quiet_panic::guarded(|| {
+            waiter::pgrep_reason(c, &cwd).or_else(|| {
+                if subagent || background {
+                    None
+                } else {
+                    waiter::reason(c)
+                }
+            })
+        });
+        if let Ok(Some(reason)) = wait {
+            return Verdict::Deny {
+                reason: format!("claude-guard bash: {reason}"),
+                crash: false,
+            };
         }
     }
     // No rule blocked: a noted approval reason makes Claude Code ask. A subagent's call (`agent_id` set) blocks
