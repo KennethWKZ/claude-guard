@@ -74,7 +74,9 @@ fn source_problem(source: &str) -> Option<&'static str> {
 }
 
 /// The reason to block one simple command, if it runs the skills CLI in a way that takes a skill nobody has fixed.
-pub(super) fn reason(seg: &[String]) -> Option<String> {
+/// `lines`: the newline pass, the only one that keeps `add \` and an address on the next line in one command, so only
+/// it can tell that no source is named.
+pub(super) fn reason(seg: &[String], lines: bool) -> Option<String> {
     let (program, args) = seg.split_first()?;
     if !is_cli(program) {
         return None;
@@ -122,11 +124,13 @@ pub(super) fn reason(seg: &[String]) -> Option<String> {
             continue;
         }
         named = true;
+        // The first pass keeps the line break of `add \` in front of an address that starts the next line.
+        let word = word.trim_start_matches('\n');
         if let Some(problem) = source_problem(word) {
             return blocked(&format!("`{word}` {problem}."));
         }
     }
-    if named {
+    if named || !lines {
         return None;
     }
     blocked(&format!(

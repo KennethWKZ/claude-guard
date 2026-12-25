@@ -150,6 +150,14 @@ fn pip_rule() {
 #[test]
 fn skills_cli_rule() {
     let block = [
+        // Broken over lines with a backslash.
+        "npx skills add \\\n  emilkowalski/skills",
+        "npx skills \\\n  update -p",
+        "npx \\\n  skills \\\nfind x",
+        "npx skills add https://github.com/emilkowalski/skills/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95 \\\n  GetStream/agent-skills",
+        "npx skills add https://github.com/emilkowalski/skills/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95 \\\nGetStream/agent-skills",
+        "npx skills add https://github.com/emilkowalski/skills/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95 \\\n  --skill security-audit",
+        "echo hi\nnpx skills add \\\n  emilkowalski/skills",
         // Whatever the default branch or a branch holds today.
         "npx skills add GetStream/agent-skills --s stream -y",
         "npx -y skills@latest add -g -a claude-code -y emilkowalski/skills -s animate",
@@ -237,6 +245,10 @@ fn skills_cli_rule() {
         "S=\"npx -y skills@latest add -g\"; $S o/r",
     ];
     let allow = [
+        // Broken over lines with a backslash.
+        "npx skills add \\\n  https://github.com/emilkowalski/skills/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95 -y",
+        "npx skills add \\\nhttps://github.com/emilkowalski/skills/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95 -y",
+        "DISABLE_TELEMETRY=1 npx skills@1.7.0 add \\\n  https://github.com/emilkowalski/skills/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95 \\\n  --skill animate -y   # refreshes the lock",
         "npx skills add https://github.com/emilkowalski/skills/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95 -s animate apple-design",
         "DISABLE_TELEMETRY=1 npx -y skills@1.10.1 add -g -a claude-code -y https://github.com/emilkowalski/skills/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95 -s animate",
         "npx skills add github.com/emilkowalski/skills/tree/82d613b20ae1ef6e8c1951232d8f8edabf784f95/skills/animate",

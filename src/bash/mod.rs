@@ -4642,7 +4642,7 @@ fn check_mode(
             block!(r);
         }
         if !ssm::server_mode() {
-            if let Some(r) = skills_cli::reason(&seg) {
+            if let Some(r) = skills_cli::reason(&seg, lines) {
                 block!(r);
             }
         }
