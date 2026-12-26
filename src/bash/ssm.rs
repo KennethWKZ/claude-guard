@@ -18,6 +18,7 @@
 //! since nobody watches the server; the reason hands the command to the user. Commands the guard can't read (python
 //! that builds the JSON, a `$CMD` line, a file it can't open, a payload it can't decode) ask. Port forwarding and SSH
 //! session documents run no command and pass. The pip rule, which reads the raw text, skips what is sent (`mask`).
+//! Bash's network paths (`/dev/tcp/…`, `/dev/udp/…`) block in every text sent (`shell_socket`).
 
 use std::cell::Cell;
 use std::sync::LazyLock;
@@ -211,6 +212,24 @@ pub(super) fn server_reason(what: &str, inner: &str) -> String {
         .unwrap_or(inner)
         .trim_end_matches('.');
     format!("runs on a server through SSM ({what}) a command the guard stops: {first}. {HANDOVER}")
+}
+
+/// The block reason for bash's own network paths in a text sent to a server, a comment aside: the shell then holds the
+/// socket, which threat detection reports as a reverse shell (docs/adr/0011-no-shell-sockets-through-ssm.md).
+pub(super) fn shell_socket(what: &str, text: &str) -> Option<String> {
+    static PATH: LazyLock<Regex> = LazyLock::new(|| re(r"/dev/(?:tcp|udp)/"));
+    if !PATH.is_match(text) {
+        return None;
+    }
+    // Line by line as well: a comment inside a quoted `bash -c` script is still quoted text to `strip_comments`.
+    crate::shell_words::strip_comments(text)
+        .lines()
+        .any(|l| !l.trim_start().starts_with('#') && PATH.is_match(l))
+        .then(|| {
+            format!(
+                "sends a server bash's own network paths, /dev/tcp or /dev/udp ({what}). The shell then holds a network socket, which GuardDuty reports as a reverse shell (severity 8). To test a TCP port, let another program open the connection: `timeout 7 python3 -I -c 'import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=5).close()' HOST PORT` exits 0 when it opens. Without python3: `curl -s -o /dev/null --connect-timeout 5 -m 2 -w '%{{time_connect}}' telnet://HOST:PORT </dev/null` prints 0.000000 when it doesn't."
+            )
+        })
 }
 
 /// The approval reason when what an SSM call sends can't be read.
@@ -1134,6 +1153,8 @@ mod tests {
         );
         let seg = super::super::lex_lines("ssm web-1 app -- id").unwrap();
         assert_eq!(id(&user_block(&seg).unwrap()), "ssm-user");
+        let socket = shell_socket("aws ssm send-command", "exec 3<>/dev/tcp/db-1/3306");
+        assert_eq!(id(&socket.unwrap()), "ssm-shell-socket");
     }
 
     #[test]

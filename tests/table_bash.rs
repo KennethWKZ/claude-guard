@@ -7463,3 +7463,216 @@ fn pgrep_wait_loops_in_scripts_are_denied() {
     );
     assert!(named.contains("wait.sh"), "names the file: {named}");
 }
+
+/// Bash's network paths in what an SSM call sends (docs/adr/0011-no-shell-sockets-through-ssm.md). A failure names
+/// the case and its verdict only, never the command.
+#[test]
+fn shell_sockets_sent_through_ssm() {
+    let dir = format!("{}/cg-shell-socket-{}", tmpdir(), std::process::id());
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(format!("{dir}/project/private")).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(format!("{dir}/{name}"), text).unwrap();
+    let probe = "#!/bin/bash\nfor h in db-1 db-2; do\n  timeout 5 bash -c \"</dev/tcp/$h/3306\" && echo \"$h open\"\ndone\n";
+    let clean = concat!(
+        "#!/bin/bash\n",
+        "# Never /dev/tcp/HOST/PORT here: it's reported as a reverse shell.\n",
+        "timeout 7 python3 -I -c 'import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=5).close()' db-1 3306 2>/dev/null && echo open\n",
+        "curl -s -o /dev/null --connect-timeout 5 -m 2 -w '%{time_connect}' telnet://db-1:3306 </dev/null 2>/dev/null\n",
+        "openssl s_client -connect db-1:443 </dev/null # not </dev/tcp/db-1/443\n",
+    );
+    let json = |script: &str| serde_json::json!({ "commands": [script] }).to_string();
+    let input = |script: &str| {
+        serde_json::json!({"DocumentName": "AWS-RunShellScript", "InstanceIds": ["i-1"], "Parameters": {"commands": [script]}})
+            .to_string()
+    };
+    for (kind, script) in [("probe", probe), ("clean", clean)] {
+        write(&format!("{kind}.sh"), script);
+        write(&format!("project/private/{kind}.sh"), script);
+        write(&format!("{kind}.json"), &json(script));
+        write(&format!("{kind}-input.json"), &input(script));
+    }
+    const SEND: &str =
+        "aws ssm send-command --instance-ids i-1 --document-name AWS-RunShellScript --parameters";
+    let run_b64 = r#""commands=[\"echo $b | base64 -d | bash\"]""#;
+    // Each form a payload can be read in, sending the probe (refused) and the clean script (allowed).
+    let forms = [
+        (
+            "base64-temp",
+            format!("b=$(base64 -i {dir}/KIND.sh); {SEND} {run_b64}"),
+        ),
+        (
+            "base64-project",
+            format!("b=$(base64 < private/KIND.sh); {SEND} {run_b64}"),
+        ),
+        ("parameters-file", format!("{SEND} file://{dir}/KIND.json")),
+        (
+            "cli-input-file",
+            format!("aws ssm send-command --cli-input-json file://{dir}/KIND-input.json"),
+        ),
+        (
+            "jq-rawfile",
+            format!(r#"{SEND} "$(jq -n --rawfile s {dir}/KIND.sh '{{commands:[$s]}}')""#),
+        ),
+        (
+            "jq-raw-input",
+            format!(r#"{SEND} "{{\"commands\":[$(jq -Rs . < {dir}/KIND.sh)]}}""#),
+        ),
+    ];
+    let mut cases: Vec<(String, bool, String)> = Vec::new();
+    for (id, command) in &forms {
+        for (kind, refused) in [("probe", true), ("clean", false)] {
+            cases.push((
+                format!("{id}.{kind}"),
+                refused,
+                command.replace("KIND", kind),
+            ));
+        }
+    }
+    let inline = [
+        (
+            "inline.read",
+            true,
+            r#"'commands=["timeout 5 bash -c \"</dev/tcp/$h/3306\""]'"#,
+        ),
+        (
+            "inline.descriptor",
+            true,
+            r#"'commands=["exec 3<>/dev/tcp/db-1/3306","echo ok >&3"]'"#,
+        ),
+        (
+            "inline.write",
+            true,
+            r#"'commands=["echo > /dev/tcp/db-1/3306 && echo open"]'"#,
+        ),
+        (
+            "inline.udp",
+            true,
+            r#"'commands=["echo x > /dev/udp/dns-1/53"]'"#,
+        ),
+        (
+            "inline.json",
+            true,
+            r#"'{"commands":["uptime","(</dev/tcp/db-1/3306) && echo open"]}'"#,
+        ),
+        (
+            "inline.path-in-variable",
+            true,
+            r#"'commands=["p=/dev/tcp/db-1/3306; exec 3<>$p"]'"#,
+        ),
+        (
+            "inline.after-comment",
+            true,
+            r##"'commands=["# probe","echo > /dev/tcp/db-1/3306"]'"##,
+        ),
+        (
+            "inline.case-branch",
+            true,
+            r#"'commands=["case $x in","*) echo > /dev/tcp/db-1/22;;","esac"]'"#,
+        ),
+        (
+            "inline.comment-line",
+            false,
+            r##"'commands=["# not </dev/tcp/db-1/3306","uptime"]'"##,
+        ),
+        (
+            "inline.comment-at-end",
+            false,
+            r#"'commands=["uptime # not </dev/tcp/db-1/3306"]'"#,
+        ),
+        (
+            "inline.dev-null",
+            false,
+            r#"'commands=["curl -s telnet://db-1:3306 </dev/null"]'"#,
+        ),
+        (
+            "inline.openssl",
+            false,
+            r#"'commands=["openssl s_client -connect db-1:443 </dev/null"]'"#,
+        ),
+    ];
+    for (id, refused, parameters) in inline {
+        cases.push((id.into(), refused, format!("{SEND} {parameters}")));
+    }
+    let others = [
+        ("variable", true, format!(r#"P='commands=["echo > /dev/tcp/db-1/3306"]'; {SEND} "$P""#)),
+        ("wrapper", true, "ssm web-1 -- 'echo > /dev/tcp/db-1/3306'".into()),
+        (
+            "session-document",
+            true,
+            r#"aws ssm start-session --target i-1 --document-name AWS-StartInteractiveCommand --parameters 'command=["echo > /dev/tcp/db-1/3306"]'"#.into(),
+        ),
+        // Nothing is sent, or what is sent is something else.
+        ("local.rg", false, "rg -n '/dev/tcp/' private".into()),
+        ("local.git-grep", false, "git grep -n '</dev/tcp/'".into()),
+        ("local.edit", false, "sed -i '' 's#</dev/tcp/$h/3306#tcp_ok $h 3306#' private/probe.sh".into()),
+        ("local.rg-then-send", false, format!("rg -c '/dev/tcp/' private; {SEND} 'commands=[\"uptime\"]'")),
+    ];
+    cases.extend(others.map(|(id, refused, command)| (id.to_string(), refused, command)));
+
+    // A project script that does the sending is followed; a payload the guard can't read asks.
+    for kind in ["probe", "clean"] {
+        write(
+            &format!("project/private/send-{kind}.sh"),
+            &format!("b=$(base64 < private/{kind}.sh)\n{SEND} {run_b64}\n"),
+        );
+        cases.push((
+            format!("sending-script.{kind}"),
+            kind == "probe",
+            format!("bash private/send-{kind}.sh"),
+        ));
+    }
+    let unreadable = [
+        (
+            "unreadable.gzip",
+            format!(
+                r#"b=$(gzip -c {dir}/probe.sh | base64); {SEND} "commands=[\"echo $b | base64 -d | gunzip | bash\"]""#
+            ),
+        ),
+        (
+            "unreadable.python",
+            format!(r#"{SEND} "$(python3 private/build.py)""#),
+        ),
+        (
+            "unreadable.yaml",
+            format!("aws ssm send-command --cli-input-yaml file://{dir}/probe.yaml"),
+        ),
+    ];
+
+    let mut fails = Vec::new();
+    let wanted = cases
+        .iter()
+        .map(|(id, refused, command)| {
+            (
+                id.as_str(),
+                if *refused { "refused" } else { "allow" },
+                command,
+            )
+        })
+        .chain(unreadable.iter().map(|(id, command)| (*id, "ask", command)));
+    for (id, want, command) in wanted {
+        let input = serde_json::json!({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": format!("{dir}/project")});
+        let out = run_raw(
+            &["bash", "--no-log", "--crash-log", &crash_log()],
+            &input.to_string(),
+        )
+        .stdout;
+        let got = match () {
+            _ if out.trim().is_empty() => "allow",
+            _ if out.contains("\"deny\"") && out.contains("bash's own network paths") => "refused",
+            _ if out.contains("\"deny\"") => "denied by another rule",
+            _ if out.contains("\"ask\"") => "ask",
+            _ => "something else",
+        };
+        if got != want {
+            fails.push(format!("{id}: want {want}, got {got}"));
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(
+        fails.is_empty(),
+        "{} of {} failed:\n{}",
+        fails.len(),
+        cases.len() + unreadable.len(),
+        fails.join("\n")
+    );
+}
