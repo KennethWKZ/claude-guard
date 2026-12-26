@@ -5169,6 +5169,9 @@ fn check_mode(
                         if let Some(r) = check_server(&t, depth)? {
                             return Ok(Some(ssm::server_reason(&sent.what, &r)));
                         }
+                        if let Some(r) = ssm::shell_socket(&sent.what, &t) {
+                            return Ok(Some(r));
+                        }
                     }
                 }
             }
@@ -5498,6 +5501,8 @@ pub fn rule_of(reason: &str) -> &'static str {
         "ssm-server"
     } else if r.starts_with("runs a script it decodes to a file on a server") {
         "ssm-decoded-file"
+    } else if r.starts_with("sends a server bash's own network paths") {
+        "ssm-shell-socket"
     } else if r.starts_with("runs a command on a server as another user") {
         "ssm-user"
     } else if r.starts_with("runs sudo on a server") {
