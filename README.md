@@ -395,6 +395,9 @@ starts. A `WorktreeCreate` hook replaces Claude Code's own worktree creation, an
   `HEAD` (`"head"`); with no `origin/HEAD` it falls back to `HEAD`. The branch tracks nothing;
 - `symlinkDirectories` from the user, project, local and managed settings are linked to the main checkout's folders;
 - `.worktreeinclude` entries that git ignores are copied, whole folders as one APFS clone;
+- a folder in either list that holds the worktrees, such as `.claude`, is made as a real folder with each entry linked
+  or copied except `worktrees`, so no path in a worktree leads back to it
+  ([0010](docs/adr/0010-worktrees-never-link-back.md));
 - husky's `.husky/_` and GraphMind's hook files, as `claude-guard husky` copies them;
 - a `pnpm-lock.yaml`: `pnpm install --frozen-lockfile --prefer-offline`. A `composer.lock`: the main checkout's
   `vendor/` cloned (copy-on-write, so it takes no space until a file changes), then

@@ -5,7 +5,7 @@ use crate::{hookio, husky, quiet_panic};
 use serde_json::Value;
 use std::fs;
 use std::os::fd::AsFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -15,6 +15,9 @@ const FETCH_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 const LOCK_WAIT: Duration = Duration::from_secs(360);
 const NICE: &str = "10";
 const STALE_AGENT: Duration = Duration::from_secs(24 * 3600);
+
+/// Every untracked file by name: a folder of our own links would otherwise show as one untracked folder.
+const STATUS: [&str; 4] = ["status", "--porcelain", "-z", "--untracked-files=all"];
 
 type R<T> = Result<T, String>;
 
@@ -155,7 +158,7 @@ fn cli_list() -> R<()> {
             .lines()
             .find_map(|l| l.strip_prefix("branch refs/heads/"))
             .unwrap_or("(detached)");
-        let state = match git(path, &["status", "--porcelain", "-z"]) {
+        let state = match git(path, &STATUS) {
             // Our own symlinkDirectories links aren't changes (as in `remove_worktree`).
             Ok(st)
                 if st.split('\0').filter(|e| !e.is_empty()).all(|e| {
@@ -512,18 +515,52 @@ fn symlink_dirs(main: &str, dir: &str, list: &[String], warnings: &mut Vec<Strin
             continue;
         }
         let d = d.trim_end_matches('/');
-        let (src, dst) = (format!("{main}/{d}"), format!("{dir}/{d}"));
-        if !Path::new(&src).is_dir() || Path::new(&dst).symlink_metadata().is_ok() {
+        if !Path::new(&format!("{main}/{d}")).is_dir()
+            || Path::new(&format!("{dir}/{d}")).symlink_metadata().is_ok()
+        {
             continue;
         }
-        let made = Path::new(&dst)
-            .parent()
-            .map_or(Ok(()), fs::create_dir_all)
-            .and_then(|()| std::os::unix::fs::symlink(&src, &dst));
-        if let Err(e) = made {
-            warnings.push(format!("symlinkDirectories {d}: {e}"));
+        for p in without_worktrees(main, d) {
+            let (src, dst) = (format!("{main}/{p}"), format!("{dir}/{p}"));
+            let made = Path::new(&dst)
+                .parent()
+                .map_or(Ok(()), fs::create_dir_all)
+                .and_then(|()| std::os::unix::fs::symlink(&src, &dst));
+            if let Err(e) = made {
+                warnings.push(format!("symlinkDirectories {p}: {e}"));
+            }
         }
     }
+}
+
+/// `rel` (in the main checkout) as the paths a worktree may link or copy: itself, or its entries when it holds
+/// `.claude/worktrees`, and never that folder or anything in it (docs/adr/0010-worktrees-never-link-back.md).
+fn without_worktrees(main: &str, rel: &str) -> Vec<String> {
+    // Two real paths when `.claude/worktrees` is itself a link: where it sits and where it leads.
+    let worktrees: Vec<PathBuf> = [
+        fs::canonicalize(format!("{main}/.claude")).map(|c| c.join("worktrees")),
+        fs::canonicalize(format!("{main}/.claude/worktrees")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let real = |p: &str| fs::canonicalize(format!("{main}/{p}")).ok();
+    let holds = |p: &str| real(p).is_some_and(|r| worktrees.iter().any(|w| w.starts_with(&r)));
+    let inside = |p: &str| real(p).is_some_and(|r| worktrees.iter().any(|w| r.starts_with(w)));
+    if inside(rel) {
+        return Vec::new();
+    }
+    if !holds(rel) {
+        return vec![rel.to_string()];
+    }
+    fs::read_dir(format!("{main}/{rel}"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .map(|name| format!("{rel}/{name}"))
+        .filter(|p| !holds(p) && !inside(p))
+        .collect()
 }
 
 /// Copy what `.worktreeinclude` names and git ignores, as Claude Code does; whole folders are cloned at once.
@@ -556,19 +593,24 @@ fn worktree_include(main: &str, dir: &str) -> R<()> {
         &candidates.join("\0"),
     )?;
     let mut errors = Vec::new();
-    for p in ignored.split('\0').filter(|p| !p.is_empty()) {
-        let p = p.trim_end_matches('/');
-        let (src, dst) = (format!("{main}/{p}"), format!("{dir}/{p}"));
-        if Path::new(&dst).symlink_metadata().is_ok() {
+    for listed in ignored.split('\0').filter(|p| !p.is_empty()) {
+        let listed = listed.trim_end_matches('/');
+        if Path::new(&format!("{dir}/{listed}"))
+            .symlink_metadata()
+            .is_ok()
+        {
             continue;
         }
-        if let Err(e) = Path::new(&dst)
-            .parent()
-            .map_or(Ok(()), fs::create_dir_all)
-            .map_err(|e| e.to_string())
-            .and_then(|()| clone_path(&src, &dst))
-        {
-            errors.push(format!("{p}: {e}"));
+        for p in without_worktrees(main, listed) {
+            let (src, dst) = (format!("{main}/{p}"), format!("{dir}/{p}"));
+            if let Err(e) = Path::new(&dst)
+                .parent()
+                .map_or(Ok(()), fs::create_dir_all)
+                .map_err(|e| e.to_string())
+                .and_then(|()| clone_path(&src, &dst))
+            {
+                errors.push(format!("{p}: {e}"));
+            }
         }
     }
     if errors.is_empty() {
@@ -676,7 +718,7 @@ fn remove(data: &serde_json::Map<String, Value>, _opts: &Options) -> R<Option<St
 /// holds commits no other ref has; with `only_if_no_commits`, such a worktree is left whole instead.
 pub(crate) fn remove_worktree(main: &str, p: &str, only_if_no_commits: bool) -> R<Option<String>> {
     // Our own symlinkDirectories links show as untracked: they don't count as work, and go before the remove.
-    let status = git(p, &["status", "--porcelain", "-z"])?;
+    let status = git(p, &STATUS)?;
     let (ours, work): (Vec<&str>, Vec<&str>) = status
         .split('\0')
         .filter(|e| !e.is_empty())

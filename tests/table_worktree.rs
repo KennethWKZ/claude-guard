@@ -256,6 +256,221 @@ fn symlink_directories_from_settings() {
     assert!(o.stderr.contains("skipped \"../out\""), "{}", o.stderr);
 }
 
+/// Folders under `dir`, links followed, that hold `dir` itself: a scan that follows links goes round through each.
+fn ways_back(dir: &str) -> Vec<String> {
+    let me = fs::canonicalize(dir).unwrap();
+    let mut found = Vec::new();
+    let mut todo = vec![Path::new(dir).to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            let Ok(real) = fs::canonicalize(&p) else {
+                continue;
+            };
+            if me.starts_with(&real) {
+                found.push(p.to_string_lossy().into_owned());
+            } else if real.is_dir() {
+                todo.push(p);
+            }
+        }
+    }
+    found
+}
+
+fn link_settings(r: &Repo, dirs: &str) {
+    fs::write(
+        &r.settings,
+        format!(r#"{{"worktree":{{"symlinkDirectories":{dirs}}}}}"#),
+    )
+    .unwrap();
+}
+
+/// The main checkout's own `.claude` files, beside the `worktrees` folder claude-guard makes there.
+fn claude_files(r: &Repo) {
+    let c = format!("{}/.claude", r.main);
+    fs::create_dir_all(format!("{c}/skills/x")).unwrap();
+    fs::write(format!("{c}/skills/x/SKILL.md"), "skill\n").unwrap();
+    fs::write(format!("{c}/settings.local.json"), "{}\n").unwrap();
+}
+
+fn assert_claude_files(r: &Repo) {
+    let c = format!("{}/.claude", r.main);
+    for (f, text) in [
+        ("skills/x/SKILL.md", "skill\n"),
+        ("settings.local.json", "{}\n"),
+    ] {
+        assert_eq!(fs::read_to_string(format!("{c}/{f}")).unwrap(), text, "{f}");
+    }
+}
+
+#[test]
+fn a_claude_folder_with_only_worktrees_is_not_linked() {
+    let r = repo("claude-only-worktrees");
+    link_settings(&r, r#"[".claude"]"#);
+    for n in ["one", "two"] {
+        assert_eq!(create(&r, n, false).code, 0);
+        let dir = format!("{}/.claude/worktrees/{n}", r.main);
+        assert_eq!(ways_back(&dir), [""; 0]);
+        assert_eq!(git(&dir, &["status", "--porcelain"]), "");
+    }
+}
+
+#[test]
+fn an_untracked_claude_folder_reaches_the_worktree_without_its_worktrees() {
+    let r = repo("claude-untracked");
+    claude_files(&r);
+    std::os::unix::fs::symlink("..", format!("{}/.claude/checkout", r.main)).unwrap();
+    link_settings(&r, r#"[".claude"]"#);
+    let o = create(&r, "u", false);
+    assert_eq!(
+        (o.code, o.stderr.contains("symlinkDirectories")),
+        (0, false),
+        "{o:?}"
+    );
+    let dir = format!("{}/.claude/worktrees/u", r.main);
+    assert_eq!(ways_back(&dir), [""; 0]);
+    assert_eq!(
+        fs::read_to_string(format!("{dir}/.claude/skills/x/SKILL.md")).unwrap(),
+        "skill\n"
+    );
+    assert!(Path::new(&format!("{dir}/.claude/settings.local.json")).exists());
+    assert!(!Path::new(&format!("{dir}/.claude/worktrees")).exists());
+    assert_eq!(git(&dir, &["status", "--porcelain"]), "?? .claude/");
+    let list = wt(&r, &r.main, &["list"]);
+    assert!(list.stdout.contains("clean"), "{}", list.stdout);
+
+    // A file of the worktree's own beside the links is work: kept, links and all.
+    let own = format!("{dir}/.claude/notes.md");
+    fs::write(&own, "work\n").unwrap();
+    let list = wt(&r, &r.main, &["list"]);
+    assert!(list.stdout.contains("changes"), "{}", list.stdout);
+    assert_eq!(remove(&r, &dir).code, 1);
+    assert!(Path::new(&format!("{dir}/.claude/skills/x/SKILL.md")).exists());
+    fs::remove_file(&own).unwrap();
+
+    let o = remove(&r, &dir);
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(!Path::new(&dir).exists());
+    assert_claude_files(&r);
+}
+
+#[test]
+fn removing_a_worktree_with_ignored_links_keeps_their_targets() {
+    let r = repo("claude-ignored");
+    fs::write(format!("{}/.gitignore", r.main), ".claude/\n").unwrap();
+    git(&r.main, &["commit", "-qam", "ignore .claude"]);
+    claude_files(&r);
+    fs::write(
+        &r.settings,
+        r#"{"worktree":{"baseRef":"head","symlinkDirectories":[".claude"]}}"#,
+    )
+    .unwrap();
+    let dir = create(&r, "i", false).stdout.trim().to_string();
+    assert!(Path::new(&format!("{dir}/.claude/skills/x/SKILL.md")).exists());
+    assert_eq!(git(&dir, &["status", "--porcelain"]), "");
+    let o = remove(&r, &dir);
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(!Path::new(&dir).exists());
+    assert_claude_files(&r);
+}
+
+#[test]
+fn a_tracked_claude_folder_gets_no_links() {
+    let r = repo("claude-tracked");
+    fs::create_dir_all(format!("{}/.claude", r.main)).unwrap();
+    fs::write(format!("{}/.claude/settings.json", r.main), "{}\n").unwrap();
+    git(&r.main, &["add", ".claude/settings.json"]);
+    git(&r.main, &["commit", "-qm", "track .claude"]);
+    claude_files(&r);
+    fs::write(
+        &r.settings,
+        r#"{"worktree":{"baseRef":"head","symlinkDirectories":[".claude"]}}"#,
+    )
+    .unwrap();
+    assert_eq!(create(&r, "t", false).code, 0);
+    let dir = format!("{}/.claude/worktrees/t", r.main);
+    let names: Vec<String> = fs::read_dir(format!("{dir}/.claude"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, ["settings.json"]);
+    assert_eq!(git(&dir, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn no_configured_folder_leads_back_to_the_worktree() {
+    let r = repo("links-general");
+    claude_files(&r);
+    let first = create(&r, "first", false).stdout.trim().to_string();
+    std::os::unix::fs::symlink(".claude", format!("{}/shared", r.main)).unwrap();
+    std::os::unix::fs::symlink(format!("{}/.claude", r.main), format!("{first}/.claude")).unwrap();
+    link_settings(&r, r#"["shared",".claude/worktrees"]"#);
+    assert_eq!(create(&r, "g", false).code, 0);
+    let dir = format!("{}/.claude/worktrees/g", r.main);
+    assert_eq!(ways_back(&dir), [""; 0]);
+    assert!(Path::new(&format!("{dir}/shared/skills/x/SKILL.md")).exists());
+    assert!(!Path::new(&format!("{dir}/.claude")).exists());
+
+    // A worktree from before this rule still has the whole-folder link: it goes, the files stay.
+    let o = remove(&r, &first);
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(!Path::new(&first).exists());
+    assert_claude_files(&r);
+}
+
+#[test]
+fn a_worktrees_folder_that_is_a_link_is_left_out_too() {
+    let r = repo("links-worktrees-elsewhere");
+    claude_files(&r);
+    let elsewhere = format!("{}/elsewhere", r.root);
+    fs::create_dir_all(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, format!("{}/.claude/worktrees", r.main)).unwrap();
+    link_settings(&r, r#"[".claude"]"#);
+    assert_eq!(create(&r, "e", false).code, 0);
+    let dir = format!("{elsewhere}/e");
+    assert_eq!(ways_back(&dir), [""; 0]);
+    assert!(Path::new(&format!("{dir}/.claude/skills/x/SKILL.md")).exists());
+    assert!(!Path::new(&format!("{dir}/.claude/worktrees")).exists());
+}
+
+#[test]
+fn worktreeinclude_leaves_a_claude_folder_the_branch_tracks_alone() {
+    let r = repo("include-claude-tracked");
+    let origin = format!("{}/origin", r.root);
+    fs::create_dir_all(format!("{origin}/.claude")).unwrap();
+    fs::write(format!("{origin}/.claude/settings.json"), "{}\n").unwrap();
+    git(&origin, &["add", ".claude/settings.json"]);
+    git(&origin, &["commit", "-qm", "track .claude"]);
+    git(&r.main, &["fetch", "-q"]);
+    fs::write(format!("{}/.gitignore", r.main), ".claude/\n").unwrap();
+    fs::write(format!("{}/.worktreeinclude", r.main), ".claude/\n").unwrap();
+    claude_files(&r);
+    assert_eq!(create(&r, "ct", false).code, 0);
+    let dir = format!("{}/.claude/worktrees/ct", r.main);
+    assert!(Path::new(&format!("{dir}/.claude/settings.json")).exists());
+    assert!(!Path::new(&format!("{dir}/.claude/skills")).exists());
+}
+
+#[test]
+fn worktreeinclude_copies_an_ignored_claude_folder_without_its_worktrees() {
+    let r = repo("include-claude");
+    fs::write(format!("{}/.gitignore", r.main), ".claude/\n").unwrap();
+    fs::write(format!("{}/.worktreeinclude", r.main), ".claude/\n").unwrap();
+    claude_files(&r);
+    let o = create(&r, "c", false);
+    assert_eq!(
+        (o.code, o.stderr.contains(".worktreeinclude")),
+        (0, false),
+        "{o:?}"
+    );
+    let dir = format!("{}/.claude/worktrees/c", r.main);
+    let copy = format!("{dir}/.claude/skills/x/SKILL.md");
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "skill\n");
+    assert!(!Path::new(&format!("{dir}/.claude/worktrees")).exists());
+    fs::write(&copy, "changed\n").unwrap();
+    assert_claude_files(&r);
+}
+
 #[test]
 fn worktreeinclude_copies_only_ignored_matches() {
     let r = repo("include");
