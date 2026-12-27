@@ -16,10 +16,13 @@ const MANAGED_DIR: &str = "/Library/Application Support/ClaudeCode/managed-setti
 const LIST_CHARS: usize = 160;
 const TOP: usize = 15;
 
-/// Words before the command a policy rule names: `VAR=value` assignments, `time`, `nice -n N`, `timeout N`.
-static LEAD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)|time|nice(?: -n ?-?[0-9]+)?|timeout [0-9.]+[smh]?)\s+)+"#).unwrap()
-});
+/// Shell words that start a command without being part of it (`then git push`, `do gh run cancel`).
+const KEYWORDS: &[&str] = &[
+    "if", "then", "elif", "else", "while", "until", "do", "!", "{",
+];
+static ASSIGN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*\+?=").unwrap());
+static DURATION_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9.]+[smhd]?$").unwrap());
 static OP_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(aws|gh|git|terraform|terragrunt|kubectl|docker|pnpm|npm|node|ssm|mysql|psql)((?:\s+[a-z0-9][\w.:-]*){1,2})").unwrap()
 });
@@ -113,9 +116,27 @@ fn policy_rules(files: &[String]) -> Vec<(String, Regex)> {
     out
 }
 
-/// The simple commands in `command` as Claude Code splits them for rule matching: quoting honoured, split at
-/// operators, commands inside `$(…)`, backticks and process substitutions included, leading assignments and
-/// `time`/`nice`/`timeout` wrappers dropped.
+/// `words` from the command a policy rule names: without the shell keywords, `VAR=value` assignments and
+/// `time`/`nice`/`timeout` wrappers before it. An assignment is one word whatever its value holds (`T="$(gh auth token)"`).
+fn command_words(words: &[String]) -> &[String] {
+    let mut w = words;
+    while let Some(first) = w.first() {
+        let word = |i: usize| w.get(i).map_or("", String::as_str);
+        let skip = match first.as_str() {
+            k if KEYWORDS.contains(&k) || ASSIGN_RE.is_match(k) => 1,
+            "time" => 1,
+            "nice" if word(1) == "-n" => 3,
+            "nice" => 1,
+            "timeout" if DURATION_RE.is_match(word(1)) => 2,
+            _ => break,
+        };
+        w = &w[skip.min(w.len())..];
+    }
+    w
+}
+
+/// The simple commands in `command` (heredoc bodies already removed) as Claude Code splits them for rule matching:
+/// quoting honoured, split at operators, commands inside `$(…)`, backticks and process substitutions included.
 fn simple_commands(command: &str, depth: usize, out: &mut Vec<String>) {
     use crate::shell_words;
     if depth > 8 {
@@ -124,33 +145,34 @@ fn simple_commands(command: &str, depth: usize, out: &mut Vec<String>) {
     for inner in shell_words::substitutions(command, "$`<>") {
         simple_commands(&inner, depth + 1, out);
     }
-    let mut cur: Vec<String> = Vec::new();
-    let mut flush = |cur: &mut Vec<String>| {
-        if !cur.is_empty() {
-            let joined = cur.join(" ");
-            let lead = LEAD_RE.replace(&joined, "").into_owned();
-            if !lead.is_empty() {
-                out.push(lead);
-            }
-            cur.clear();
-        }
-    };
-    for w in shell_words::words(command) {
-        if shell_words::is_operator(&w) || w == "\n" {
-            flush(&mut cur);
-        } else {
-            cur.push(w);
-        }
-    }
-    flush(&mut cur);
+    let words = shell_words::words(command);
+    out.extend(
+        words
+            .split(|w| shell_words::is_operator(w) || w == "\n")
+            .map(|c| command_words(c).join(" "))
+            .filter(|c| !c.is_empty()),
+    );
 }
 
 /// The rules `command` matches as Claude Code matches them (seen in transcripts, not documented): one that starts with
 /// `*` against the whole command without heredoc bodies, any other against each simple command.
 fn matched_rules(command: &str, rules: &[(String, Regex)]) -> Vec<String> {
+    use crate::shell_words;
+    let mut bodies = Vec::new();
+    let whole = shell_words::heredocs(command, Some(&mut bodies), &|_| true);
     let mut parts = Vec::new();
-    simple_commands(command, 0, &mut parts);
-    let whole = crate::shell_words::heredocs(command, None, &|_| false);
+    simple_commands(&whole, 0, &mut parts);
+    // The shell runs the substitutions in a body unless its delimiter is quoted (`<<'EOF'`).
+    let quoted = whole.lines().flat_map(|line| {
+        shell_words::heredoc_marks(line)
+            .into_iter()
+            .map(|(start, end, ..)| line[start..end].contains(['\'', '"', '\\']))
+    });
+    for (body, _) in bodies.iter().zip(quoted).filter(|(_, quoted)| !quoted) {
+        for inner in shell_words::substitutions(body, "$`") {
+            simple_commands(&inner, 1, &mut parts);
+        }
+    }
     rules
         .iter()
         .filter(|(p, rx)| {
@@ -525,6 +547,67 @@ mod tests {
         ] {
             assert!(!matched_rules(c, &rules).contains(&star[0]), "{c}");
         }
+    }
+
+    /// The rules without a leading `*` that `command` matches, out of three.
+    fn matches(command: &str) -> Vec<String> {
+        let rules: Vec<(String, Regex)> = ["git push *:master", "gh run cancel*", "gh auth token*"]
+            .iter()
+            .map(|p| {
+                let rx = regex::escape(p).replace(r"\*", ".*");
+                (p.to_string(), Regex::new(&format!("(?s)^{rx}$")).unwrap())
+            })
+            .collect();
+        matched_rules(command, &rules)
+    }
+
+    #[test]
+    fn heredoc_bodies_are_dropped_before_the_command_is_split() {
+        // The apostrophe in the body would open a quote that swallows the command after it.
+        assert_eq!(
+            matches("cat > n.md <<'E'\nit's here\nE\ngh run cancel 1"),
+            ["gh run cancel*"]
+        );
+        assert!(matches("cat > n.md <<'E'\ngh run cancel 1\nE\nls").is_empty());
+        // The shell runs a substitution in a body whose delimiter isn't quoted.
+        assert_eq!(
+            matches("cat <<'A' <<B\n$(gh auth token)\nA\n$(gh run cancel 1)\nB"),
+            ["gh run cancel*"]
+        );
+    }
+
+    #[test]
+    fn shell_words_before_a_command_are_skipped() {
+        for c in [
+            "if true; then gh run cancel 1; fi",
+            "if gh run cancel 1; then ls; fi",
+            "if a; then b; elif ! gh run cancel 1; then c; fi",
+            "if a; then b; else gh run cancel 1; fi",
+            "for i in 1 2; do gh run cancel $i; done",
+            "until gh run cancel 1; do sleep 1; done",
+            "f() { gh run cancel 1; }",
+            "if true; then X=1 timeout 9 gh run cancel 1; fi",
+        ] {
+            assert_eq!(matches(c), ["gh run cancel*"], "{c}");
+        }
+        for c in ["echo then gh run cancel 1", "rg do gh run cancel 1"] {
+            assert!(matches(c).is_empty(), "{c}");
+        }
+    }
+
+    #[test]
+    fn an_assignment_from_a_substitution_is_one_piece() {
+        for c in [
+            r#"GH_TOKEN="$(gh auth token --user x)" gh run cancel 1"#,
+            "GH_TOKEN=$(gh auth token --user x) gh run cancel 1",
+            r#"A=1 GH_TOKEN="$(gh auth token --user x)" B='c d' nice -n 10 gh run cancel 1"#,
+        ] {
+            assert_eq!(matches(c), ["gh run cancel*", "gh auth token*"], "{c}");
+        }
+        assert_eq!(
+            matches(r#"T="$(gh auth token --user x)"; ls"#),
+            ["gh auth token*"]
+        );
     }
 
     #[test]
