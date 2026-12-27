@@ -14,6 +14,7 @@ use push::Asked;
 use serde_json::{Map, Value, json};
 use state::{Lease, State};
 
+pub(crate) use push::is_pipeline_file;
 pub use state::on;
 
 const USAGE: &str = "usage: claude-guard away start LIMIT [--push OWNER/REPO:BRANCH ... | --no-push] | away status | away list | away off | away hook

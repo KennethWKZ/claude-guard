@@ -578,7 +578,8 @@ and the dialog shows as before.
 It allows a call only when all of these hold:
 
 1. The map loaded and is valid, `enabled` isn't `false`, and `CLAUDE_GUARD_PERMIT` isn't `off`.
-2. The call comes from the main session (no `agent_id`): subagents' calls keep prompting.
+2. The call comes from the main session (no `agent_id`): subagents' calls keep prompting, except for GitHub writes an
+   entry names for them (below).
 3. The command reads completely: simple commands joined by `&&`, `;`, newlines and pipes into `tail`, `head`, `grep`
    or `wc`, with `2>&1` allowed. Variables, substitutions, globs, comments, `~`, other redirections, `||`, `&`,
    subshells, `eval` and `bash -c` all prompt. A leading `rtk` (and `rtk bypass`/`err`), `command`, `time` and `noglob`
@@ -694,7 +695,10 @@ workflows = ["ci.yml"]             # what `gh workflow run` may start
   `run`: `gh run rerun|cancel` and the listed workflows. `merge`: `gh pr merge`, without `--admin` or `--delete-branch`.
 - Tags, releases, force pushes, deletes, secrets, repository settings and other owners' repositories always ask.
 - The rest of the command is judged on its own: if anything else in it would ask, so does the whole command.
-- Only in `bypassPermissions` mode, for the main session, and not while you're away.
+- Only in `bypassPermissions` mode, and not while you're away.
+- For the main session only, unless the entry lists actions in `subagents` (`subagents = ["pr"]`): each must be in `allow`
+  too, and never `merge`. Where it lists `push`, a subagent's push goes in a command of its own, and one that changes
+  `.github/` or another file that decides what a push starts is blocked, to any branch.
 - With git's `push.followTags` on, a push that could send a tag is blocked with the form to use: `--no-follow-tags`.
 
 ### `claude-guard away`

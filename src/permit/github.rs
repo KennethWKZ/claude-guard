@@ -199,6 +199,25 @@ fn moves_tools(name: &str) -> bool {
             | "XDG_CONFIG_HOME"
     ) || name.starts_with("GIT_")
 }
+/// Why a subagent's push is blocked, after the file it changes.
+pub const STARTS_PIPELINES: &str = "which decides what a push starts";
+/// The other reason: the hook can't see what the push will hold.
+pub const ON_ITS_OWN: &str =
+    "a subagent's push goes in a command of its own, with only reads beside it";
+/// Beside a subagent's push, only what can't add a commit after the hook has read what the push holds.
+const BESIDE_A_PUSH: &[&str] = &[
+    "cd", "export", "[", "test", "fi", "done", "}", "cut", "sort", "uniq",
+];
+const GIT_READS: &[&str] = &[
+    "status",
+    "log",
+    "show",
+    "diff",
+    "rev-parse",
+    "rev-list",
+    "merge-base",
+    "ls-remote",
+];
 /// Why a push that is otherwise fine asks: the bash hook tells the agent how to send it instead.
 pub const FOLLOWS_TAGS: &str = "git's push.followTags would send tags with it";
 static WRITE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -673,6 +692,7 @@ struct Reader<'a> {
     c: Vec<char>,
     moves_head: bool,
     makes_tags: bool,
+    subagent: bool,
 }
 
 impl Reader<'_> {
@@ -710,11 +730,13 @@ impl Reader<'_> {
             .map
             .github(repo)
             .ok_or_else(|| format!("{repo} isn't in the [[github]] entries"))?;
-        if rule.allow.contains(&action) {
-            Ok(rule)
-        } else {
-            Err(format!("{} doesn't allow this", rule.label))
+        if !rule.allow.contains(&action) {
+            return Err(format!("{} doesn't allow this", rule.label));
         }
+        if self.subagent && !rule.subagents.contains(&action) {
+            return Err(format!("{} doesn't allow this to a subagent", rule.label));
+        }
+        Ok(rule)
     }
 
     /// `git [-C DIR] push REMOTE REFSPEC…` run in `dir`: every branch it moves, when each may move without asking.
@@ -862,12 +884,37 @@ impl Reader<'_> {
             if tagged {
                 return Err(FOLLOWS_TAGS.into());
             }
+            if self.subagent {
+                self.no_pipeline_change(&dir, remote, &src, &branch)?;
+            }
             found.push(Found {
                 rule: rule.label.clone(),
                 target: format!("{repo}:{branch}"),
             });
         }
         Ok(found)
+    }
+
+    /// A subagent's push may not change what a push starts, in any commit it adds: a workflow runs with the repository's
+    /// secrets.
+    fn no_pipeline_change(&self, dir: &Path, remote: &str, src: &str, branch: &str) -> R<()> {
+        let known = format!("refs/remotes/{remote}/{branch}");
+        let on_remote = format!("--remotes={remote}");
+        let new: Vec<&str> = match self.git(dir, &["show-ref", "--verify", "-q", &known]) {
+            Some(_) => vec![src, "--not", &known],
+            None => vec![src, "--not", &on_remote],
+        };
+        let mut args = vec!["log", "--format=", "--name-only", "-m", "-z"];
+        args.extend(new);
+        args.push("--");
+        let changed = self.git(dir, &args).ok_or("what it adds can't be read")?;
+        match changed
+            .split(['\0', '\n'])
+            .find(|f| !f.is_empty() && crate::away::is_pipeline_file(f))
+        {
+            Some(f) => Err(format!("it changes {f}, {STARTS_PIPELINES}")),
+            None => Ok(()),
+        }
     }
 
     /// The one GitHub repository the remotes of `dir` name. A fork's clone has two, and gh may pick either.
@@ -982,16 +1029,51 @@ impl Reader<'_> {
     }
 }
 
+/// The statement can't change what a push in the same command sends.
+fn reads_only(s: &Stmt) -> bool {
+    if s.words
+        .iter()
+        .any(|w| w.raw.contains("$(") || w.raw.contains('`'))
+    {
+        return false;
+    }
+    let (own, at) = command_at(&s.words);
+    let raw = |i: usize| s.words.get(i).map_or("", |w| w.raw.as_str());
+    match raw(at) {
+        "" => own > 0,
+        "git" => {
+            let mut k = at + 1;
+            // `-c` can make a read run something; on the push itself it was checked already.
+            let mut set = false;
+            while matches!(raw(k), "-C" | "-c") {
+                set |= raw(k) == "-c";
+                k += 2;
+            }
+            raw(k) == "push" || !set && GIT_READS.contains(&raw(k))
+        }
+        "gh" => {
+            is_gh_write(&s.words[at + 1..])
+                || matches!(raw(at + 2), "view" | "list" | "status" | "checks")
+        }
+        n => BESIDE_A_PUSH.contains(&n) || super::command::INERT.contains(&n),
+    }
+}
+
 /// The GitHub writes in `command` the configuration lets through, and the command without them. Err when there is none,
 /// with the reason if it holds a push or a gh write it couldn't prove.
-pub fn settle(map: &Map, command: &str, cwd: &str) -> Result<Settled, Option<String>> {
+pub fn settle(
+    map: &Map,
+    command: &str,
+    cwd: &str,
+    subagent: bool,
+) -> Result<Settled, Option<String>> {
     if map.github.is_empty() || !WRITE.is_match(command) {
         return Err(None);
     }
-    prove(map, command, cwd).map_err(Some)
+    prove(map, command, cwd, subagent).map_err(Some)
 }
 
-fn prove(map: &Map, command: &str, cwd: &str) -> R<Settled> {
+fn prove(map: &Map, command: &str, cwd: &str, subagent: bool) -> R<Settled> {
     if REBINDS.is_match(command) {
         return Err("it changes what git or gh does".into());
     }
@@ -1001,6 +1083,7 @@ fn prove(map: &Map, command: &str, cwd: &str) -> R<Settled> {
         map,
         moves_head: MOVES_HEAD.is_match(command),
         makes_tags: MAKES_TAGS.is_match(command),
+        subagent,
         c,
     };
     // Names something other than one plain assignment can set.
@@ -1051,6 +1134,7 @@ fn prove(map: &Map, command: &str, cwd: &str) -> R<Settled> {
     let mut vars: HashMap<String, String> = HashMap::new();
     let mut dir = std::fs::canonicalize(cwd).ok();
     let (mut found, mut why, mut cuts) = (Vec::new(), None, Vec::new());
+    let mut pushes = false;
     for (n, s) in stmts.iter().enumerate() {
         // Runs for certain, and in this shell: not after `&&`, in a loop, in a pipe or in the background.
         let straight =
@@ -1132,6 +1216,7 @@ fn prove(map: &Map, command: &str, cwd: &str) -> R<Settled> {
         };
         match proved {
             Ok(f) => {
+                pushes |= name == "git";
                 found.extend(f);
                 // What the shell still fills in, and where the output goes, is judged with the rest.
                 let mut keep = vec!["true".to_string()];
@@ -1146,6 +1231,9 @@ fn prove(map: &Map, command: &str, cwd: &str) -> R<Settled> {
             }
             Err(e) => why = Some(e),
         }
+    }
+    if subagent && pushes && stmts.iter().any(|s| !reads_only(s)) {
+        return Err(ON_ITS_OWN.into());
     }
     if found.is_empty() {
         return Err(why.unwrap_or_else(|| "no GitHub write in it".into()));

@@ -579,3 +579,226 @@ fn unreadable_settings_keep_the_prompt() {
     );
     assert_eq!(out, "");
 }
+
+/// What a subagent's call gets: the dialog hook's answer, and the bash hook's.
+fn subagent(tag: &str, entry: &str, repo: &str, command: &str) -> (&'static str, &'static str) {
+    let f = fixture();
+    let map = format!("{}/{tag}.toml", f.root);
+    std::fs::write(
+        &map,
+        "schema = 1\n[serverless]\nnonprod_stages = [\"stg\"]\n",
+    )
+    .unwrap();
+    std::fs::write(format!("{}/{tag}.local.toml", f.root), entry).unwrap();
+    let crash = format!("{}/crash.log", f.root);
+    let policy = format!("{}/policy.json", f.root);
+    let call = |event: &str| {
+        let mut v: serde_json::Value =
+            serde_json::from_str(&input(event, command, repo, "bypassPermissions")).unwrap();
+        v["agent_id"] = "a1".into();
+        v["agent_type"] = "general-purpose".into();
+        v.to_string()
+    };
+    let dialog = run(
+        &[
+            "permit",
+            "--map",
+            &map,
+            "--settings",
+            &policy,
+            "--no-log",
+            "--crash-log",
+            &crash,
+        ],
+        &call("PermissionRequest"),
+        &[],
+    );
+    let bash = run(
+        &["bash", "--no-log", "--crash-log", &crash, "--map", &map],
+        &call("PreToolUse"),
+        &[],
+    );
+    (
+        if dialog.contains(r#""behavior":"allow""#) {
+            "allow"
+        } else {
+            "prompt"
+        },
+        if bash.contains("decides what a push starts") {
+            "pipeline"
+        } else if bash.contains(r#""deny""#) {
+            "deny"
+        } else {
+            "pass"
+        },
+    )
+}
+
+const PR_ONLY: &str = "[[github]]\nrepo = \"example-me/*\"\nallow = [\"push\", \"pr\", \"run\", \"merge\"]\nsubagents = [\"pr\"]\n";
+const PUSH_TOO: &str = "[[github]]\nrepo = \"example-me/*\"\nallow = [\"push\", \"pr\", \"run\"]\nsubagents = [\"push\", \"pr\"]\nask_branches = [\"release/**\"]\n";
+
+#[test]
+fn subagents_get_nothing_until_an_entry_names_it() {
+    let off =
+        "[[github]]\nrepo = \"example-me/*\"\nallow = [\"push\", \"pr\", \"run\", \"merge\"]\n";
+    for (entry, cmd, want) in [
+        (off, "gh pr edit 7 --title x", ("prompt", "pass")),
+        (off, "git push origin main", ("prompt", "deny")),
+        (PR_ONLY, "gh pr edit 7 --title x", ("allow", "pass")),
+        (PR_ONLY, "git push origin main", ("prompt", "deny")),
+        (PR_ONLY, "gh run cancel 5", ("prompt", "pass")),
+        (PR_ONLY, "gh pr merge 7 --squash", ("prompt", "pass")),
+        (
+            PR_ONLY,
+            "gh pr edit 7 --title x; gh run cancel 5",
+            ("prompt", "pass"),
+        ),
+        (
+            PR_ONLY,
+            "gh pr edit 7 --title x && npm publish",
+            ("prompt", "pass"),
+        ),
+        (
+            PR_ONLY,
+            "gh pr edit 7 -R someone-else/lib --title x",
+            ("prompt", "pass"),
+        ),
+        // Deploys and applies stay the main session's.
+        (PR_ONLY, "npx sls deploy --stage stg", ("prompt", "deny")),
+        (
+            PR_ONLY,
+            "gh pr edit 7 --title x; npx sls deploy --stage stg",
+            ("prompt", "deny"),
+        ),
+        (PUSH_TOO, "git push origin main", ("allow", "pass")),
+        (PUSH_TOO, "git push origin release/1", ("prompt", "pass")),
+        (PUSH_TOO, "git push origin main v1", ("prompt", "deny")),
+        (
+            PUSH_TOO,
+            "git push origin --delete feature/x",
+            ("prompt", "pass"),
+        ),
+        (PUSH_TOO, "git push --force origin main", ("prompt", "deny")),
+    ] {
+        assert_eq!(
+            subagent("sub", entry, "tool", cmd),
+            want,
+            "{cmd} with {entry}"
+        );
+    }
+}
+
+#[test]
+fn a_subagents_push_changes_no_pipeline_file() {
+    let d = format!("{}/piped", fixture().root);
+    std::fs::create_dir_all(&d).unwrap();
+    git(&d, &["init", "-q", "-b", "main"]);
+    git(
+        &d,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "git@github.com:example-me/piped.git",
+        ],
+    );
+    let commit = |file: &str, text: &str| {
+        let p = format!("{d}/{file}");
+        std::fs::create_dir_all(std::path::Path::new(&p).parent().unwrap()).unwrap();
+        std::fs::write(&p, text).unwrap();
+        git(&d, &["add", "-A"]);
+        git(&d, &["commit", "-qm", file]);
+    };
+    // A workflow the remote already has is no change.
+    commit(".github/workflows/ci.yml", "on: push\n");
+    git(&d, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    commit("src/a.ts", "1\n");
+    let push = |cmd: &str| subagent("pipe", PUSH_TOO, "piped", cmd);
+    assert_eq!(push("git push origin main"), ("allow", "pass"));
+    assert_eq!(
+        push("git push origin main 2>&1 | tail -2; git status -sb"),
+        ("allow", "pass")
+    );
+    // It could commit one after the hook has looked.
+    for cmd in [
+        "git commit -qam x && git push origin main",
+        "./build.sh; git push origin main",
+        "git merge other; git push origin main",
+        "echo \"$(./build.sh)\"; git push origin main",
+        "f() { ./build.sh; }; f; git push origin main",
+        "git -c core.fsmonitor=./build.sh status; git push origin main",
+        // A branch that never asks, too.
+        "git commit -qam x && git push origin HEAD:refs/heads/feature/y",
+    ] {
+        assert_eq!(push(cmd), ("prompt", "deny"), "{cmd}");
+    }
+    for file in [
+        ".github/workflows/ci.yml",
+        ".github/CODEOWNERS",
+        "app/.github/x",
+        ".husky/pre-push",
+        "bitbucket-pipelines.yml",
+        "codemagic.yaml",
+    ] {
+        git(
+            &d,
+            &["checkout", "-q", "-B", "main", "refs/remotes/origin/main"],
+        );
+        commit(file, "changed\n");
+        // Undone in a later commit, it still went through the history that is pushed.
+        git(&d, &["revert", "--no-edit", "HEAD"]);
+        assert_eq!(
+            push("git push origin main"),
+            ("prompt", "pipeline"),
+            "{file}"
+        );
+        // A branch the remote doesn't have yet.
+        git(&d, &["branch", "-f", "develop"]);
+        assert_eq!(
+            push("git push origin develop"),
+            ("prompt", "pipeline"),
+            "{file}, new branch"
+        );
+    }
+    let feature = "git push origin HEAD:refs/heads/feature/y";
+    assert_eq!(push(feature), ("prompt", "pipeline"));
+    // With no push for subagents in the entry, theirs are judged as they always were.
+    assert_eq!(
+        subagent("pipe2", PR_ONLY, "piped", feature),
+        ("prompt", "pass")
+    );
+    // The main session's push is judged as before.
+    git(&d, &["config", "push.followTags", "false"]);
+    assert_eq!(dialog("piped", "git push origin main"), "allow");
+}
+
+#[test]
+fn a_subagents_entry_that_says_too_much_turns_the_map_off() {
+    let entry = |allow: &str, sub: &str| {
+        format!("[[github]]\nrepo = \"example-me/*\"\nallow = [{allow}]\nsubagents = [{sub}]\n")
+    };
+    let pr = "gh pr edit 7 --title x";
+    for (allow, sub) in [
+        // Not in allow.
+        ("\"pr\"", "\"pr\", \"push\""),
+        ("", "\"pr\""),
+        // Never a merge, allowed or not.
+        ("\"pr\", \"merge\"", "\"pr\", \"merge\""),
+        ("\"pr\"", "\"merge\""),
+        ("\"pr\"", "\"force\""),
+    ] {
+        assert_eq!(
+            subagent("over", &entry(allow, sub), "tool", pr).0,
+            "prompt",
+            "{allow} / {sub}"
+        );
+    }
+    assert_eq!(
+        subagent("fine", &entry("\"pr\"", "\"pr\""), "tool", pr).0,
+        "allow"
+    );
+    assert_eq!(
+        subagent("empty", &entry("\"pr\"", ""), "tool", pr).0,
+        "prompt"
+    );
+}

@@ -136,7 +136,7 @@ pub fn chosen(asked: Asked) -> R<Vec<(String, String)>> {
 }
 
 /// Files that decide what a push starts.
-fn is_pipeline_file(path: &str) -> bool {
+pub(crate) fn is_pipeline_file(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
     let name = p.rsplit('/').next().unwrap_or(&p);
     let folder = |d: &str| p.starts_with(&format!("{d}/")) || p.contains(&format!("/{d}/"));

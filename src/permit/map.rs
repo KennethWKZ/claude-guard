@@ -54,6 +54,8 @@ impl ScriptRule {
 pub struct GithubRule {
     pub repo: String,
     pub allow: Vec<super::github::Action>,
+    /// The part of `allow` a subagent gets too.
+    pub subagents: Vec<super::github::Action>,
     pub label: String,
     ask_branches: Vec<Glob>,
     workflows: Vec<Glob>,
@@ -410,7 +412,10 @@ fn stack_rule(t: &Table) -> Result<StackRule, String> {
 }
 
 fn github_rule(t: &Table) -> Result<GithubRule, String> {
-    only_keys(t, &["repo", "allow", "ask_branches", "workflows"])?;
+    only_keys(
+        t,
+        &["repo", "allow", "subagents", "ask_branches", "workflows"],
+    )?;
     let repo = get_str(t, "repo")?.ok_or("repo is missing")?;
     check_repo(&repo.replace("/*", "/any"))?;
     if repo == "*" || repo.matches('/').count() != 1 {
@@ -425,16 +430,27 @@ fn github_rule(t: &Table) -> Result<GithubRule, String> {
     if !t.iter().any(|(k, _)| k == "allow") {
         return Err("allow is missing (an empty list keeps every prompt)".into());
     }
-    let allow = list("allow")?
-        .iter()
-        .map(|a| {
-            super::github::Action::parse(a)
-                .ok_or_else(|| format!("allow: {a:?} is not push, pr, merge or run"))
-        })
-        .collect::<Result<_, _>>()?;
+    use super::github::Action;
+    let actions = |k: &str| -> Result<Vec<Action>, String> {
+        list(k)?
+            .iter()
+            .map(|a| {
+                Action::parse(a).ok_or_else(|| format!("{k}: {a:?} is not push, pr, merge or run"))
+            })
+            .collect()
+    };
+    let allow = actions("allow")?;
+    let subagents = actions("subagents")?;
+    if subagents.contains(&Action::Merge) {
+        return Err("subagents: merge is never a subagent's".into());
+    }
+    if subagents.iter().any(|a| !allow.contains(a)) {
+        return Err("subagents: it must also be in allow".into());
+    }
     Ok(GithubRule {
         repo: repo.to_string(),
         allow,
+        subagents,
         label: String::new(),
         ask_branches: globs("ask_branches")?,
         workflows: globs("workflows")?,

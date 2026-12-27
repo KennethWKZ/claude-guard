@@ -124,11 +124,6 @@ pub fn decide(input: &[u8], opts: &Options) -> Outcome {
         o.quiet = true;
         return ids(o);
     }
-    if obj.get("agent_id").is_some_and(|a| a != &Value::Null) {
-        return ids(Outcome::prompt(
-            "a subagent's call (only the main session's are approved)",
-        ));
-    }
     let command = obj
         .get("tool_input")
         .and_then(|t| t.get("command"))
@@ -166,6 +161,14 @@ fn decide_command(command: &str, cwd: &str, input: &[u8], opts: &Options) -> Out
     };
     if !map.enabled {
         return Outcome::prompt("enabled = false in the map");
+    }
+    if is_subagent(input) {
+        return match github_writes(command, cwd, input, &map, opts) {
+            Ok(found) => allowed("GitHub writes the map lets a subagent make", &found),
+            Err(why) => Outcome::prompt(why.unwrap_or_else(|| {
+                "a subagent's call (only GitHub writes the map names are approved)".into()
+            })),
+        };
     }
     let mut ctx = command::Ctx::new(&map);
     let found = match command::analyse(&mut ctx, command, std::path::Path::new(cwd)) {
@@ -216,6 +219,10 @@ fn allowed(reason: &str, found: &[command::Found]) -> Outcome {
     }
 }
 
+fn is_subagent(input: &[u8]) -> bool {
+    hookio::parse(input).is_none_or(|v| v.get("agent_id").is_some_and(|a| !a.is_null()))
+}
+
 fn with_command(input: &[u8], command: &str) -> Option<Vec<u8>> {
     let mut payload = hookio::parse(input)?;
     payload["tool_input"]["command"] = Value::String(command.to_string());
@@ -233,7 +240,7 @@ fn github_writes(
     map: &map::Map,
     opts: &Options,
 ) -> Result<Vec<command::Found>, Option<String>> {
-    let settled = github::settle(map, command, cwd)?;
+    let settled = github::settle(map, command, cwd, is_subagent(input))?;
     let no = |why: &str| Some(why.to_string());
     if crate::away::on() {
         return Err(no("the person is away, so only the pushes they named run"));
@@ -245,10 +252,10 @@ fn github_writes(
             "a GitHub write, but the session isn't in bypassPermissions mode",
         ));
     }
-    if matches!(
-        crate::bash::decide(input, &opts.crash_log),
-        crate::bash::Verdict::Deny { .. }
-    ) {
+    let v = crate::bash::decide(input, &opts.crash_log);
+    // A subagent's ask comes as a block: that one is what the entries answer.
+    if matches!(v, crate::bash::Verdict::Deny { .. }) && crate::bash::needs_the_person(&v).is_none()
+    {
         return Err(no("claude-guard bash would not let it through"));
     }
     let rest = with_command(input, &settled.rest).ok_or_else(|| no("input isn't a JSON object"))?;
@@ -273,7 +280,8 @@ fn github_writes(
 }
 
 /// For the bash hook: the ask `v` with the GitHub writes the map lets through taken out of it. Allow when it was about
-/// nothing else; a block with the form to send when only `push.followTags` stands in the way.
+/// nothing else; a block with the form to send when only `push.followTags` stands in the way. Where an entry lets
+/// subagents push, their push of a pipeline file is blocked, to any branch.
 pub fn settled(
     v: crate::bash::Verdict,
     input: &[u8],
@@ -286,7 +294,9 @@ pub fn settled(
         "git-deploy-push" | "git-push-unknown" | "wrapped-write"
     );
     let off = std::env::var("CLAUDE_GUARD_PERMIT").is_ok_and(|v| v == "off");
-    if !push || off || !matches!(v, Verdict::Ask { .. }) || crate::away::on() {
+    let subagent = is_subagent(input);
+    let asks = push && crate::bash::needs_the_person(&v).is_some();
+    if off || !(asks || subagent && v == Verdict::Allow) || crate::away::on() {
         return v;
     }
     let path = map.map_or_else(|| Options::defaults().map, str::to_string);
@@ -303,7 +313,20 @@ pub fn settled(
         .and_then(|t| t.get("command"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    match github::settle(&map, command, &str_field(&obj, "cwd")) {
+    match github::settle(&map, command, &str_field(&obj, "cwd"), subagent) {
+        Err(Some(e)) if e.ends_with(github::STARTS_PIPELINES) => Verdict::Deny {
+            reason: format!(
+                "claude-guard bash: {e}. A subagent doesn't push that: report it, and the main session pushes it."
+            ),
+            crash: false,
+        },
+        Err(Some(e)) if e == github::ON_ITS_OWN => Verdict::Deny {
+            reason: format!(
+                "claude-guard bash: {e}. Do the rest first, then send the push by itself."
+            ),
+            crash: false,
+        },
+        _ if !asks => v,
         Ok(s) => match with_command(input, &s.rest) {
             Some(rest) if crate::bash::decide(&rest, crash_log) == Verdict::Allow => Verdict::Allow,
             _ => v,

@@ -19,6 +19,11 @@ from a rule; in other modes it could be about any part of the command.
 
 Tags, releases, force pushes, deletes, secrets, repository settings and `gh api` writes have no setting, so they always ask.
 
+Subagents get none of this unless an entry names actions for them in `subagents`, a part of `allow` that can't hold
+`merge`. Nobody watches a subagent, and text it reads can steer it, so its pushes have two more limits: no change to a file
+that decides what a push starts, since workflows run with the repository's secrets, and nothing beside the push that could
+add a commit after the hook has looked.
+
 ## Alternatives
 
 - **Relax the managed rules:** changes them for the whole team, and for repositories that deploy production.
