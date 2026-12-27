@@ -428,6 +428,25 @@ fn a_target_it_cant_be_sure_of_still_asks() {
                 "tool",
                 "git -c credential.helper=x -c remote.origin.pushurl=x push origin main",
             ),
+            // git runs what a credential helper names.
+            ("tool", "git -c credential.helper='!evil' push origin main"),
+            (
+                "tool",
+                "git -c credential.helper=/tmp/x/evil push origin main",
+            ),
+            (
+                "tool",
+                "git -c credential.helper= -c 'credential.helper=!gh auth git-credential; evil' push origin main",
+            ),
+            (
+                "tool",
+                "git config credential.helper '!evil'; git push origin main",
+            ),
+            (
+                "tool",
+                "git config credential.https://github.com.helper '!evil' && git push origin main",
+            ),
+            ("tool", "SSH_ASKPASS=/tmp/x/evil git push origin main"),
             ("tool", "gh pr edit 7 -Rsomeone-else/lib --title x"),
             (
                 "tool",
@@ -720,6 +739,16 @@ fn subagents_get_nothing_until_an_entry_names_it() {
             ("prompt", "deny"),
         ),
         (PUSH_TOO, "git push origin main", ("allow", "pass")),
+        (
+            PUSH_TOO,
+            "git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin main",
+            ("allow", "pass"),
+        ),
+        (
+            PUSH_TOO,
+            "git -c credential.helper='!evil' push origin main",
+            ("prompt", "deny"),
+        ),
         (PUSH_TOO, "git push origin release/1", ("prompt", "pass")),
         (PUSH_TOO, "git push origin main v1", ("prompt", "deny")),
         (

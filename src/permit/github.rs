@@ -249,6 +249,8 @@ const PUSH_FLAGS: &[&str] = &[
     NO_TAGS,
 ];
 const NO_TAGS: &str = "--no-follow-tags";
+/// git runs what a credential helper names, so only no helper and gh's own.
+const HELPERS: &[&str] = &["", "!gh auth git-credential"];
 const KEYWORDS: &[&str] = &[
     "if", "then", "elif", "else", "while", "until", "do", "!", "{",
 ];
@@ -259,7 +261,7 @@ static REBINDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| 
         r"(?x)
         \bset-url\b | \binsteadOf\b | \bset-default\b
         | \bremote\s+(?:add|rename|remove|rm|set-head)\b
-        | \bconfig\b[^;&|\n]*\b(?:remote|push|url|include|includeIf|submodule|branch|core|alias)\.
+        | \bconfig\b[^;&|\n]*\b(?:remote|push|url|include|includeIf|submodule|branch|core|alias|credential)\.
         | \b(?:git|gh|cd|rtk)\s*\(\)",
     )
     .unwrap()
@@ -284,6 +286,7 @@ fn moves_tools(name: &str) -> bool {
             | "GH_CONFIG_DIR"
             | "GH_ENTERPRISE_TOKEN"
             | "XDG_CONFIG_HOME"
+            | "SSH_ASKPASS"
     ) || name.starts_with("GIT_")
 }
 /// Why a subagent's push is blocked, after the file it changes.
@@ -848,7 +851,8 @@ impl<'a> Reader<'a> {
                 && args
                     .get(1)
                     .and_then(|w| w.text.as_deref())
-                    .is_some_and(|v| v.starts_with("credential.helper="))
+                    .and_then(|v| v.strip_prefix("credential.helper="))
+                    .is_some_and(|h| HELPERS.contains(&h))
             {
                 args = &args[2..];
                 continue;
