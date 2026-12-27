@@ -65,7 +65,7 @@ const IDS: &[&str] = &[
 ];
 const OWN_NAMES: &[&str] = &[
     "notes-app-f9",
-    "mmt-0c",
+    "shop-0c",
     "a-bcdef",
     "noprefix",
     "web-admin-aap-e1",

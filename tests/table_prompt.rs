@@ -193,7 +193,7 @@ fn guard_prompt_cases() {
         ("allow", "IC mixed dashes", "900115-105821".into(), String::new()),
         ("allow", "code reading a password", r#"const password = req.body.password; $pw = request.input("password");"#.into(), String::new()),
         ("allow", "env reference", "DB_PASSWORD=${DB_PASSWORD} and secret: ${{ secrets.DEPLOY_KEY }}".into(), String::new()),
-        ("allow", "secret name, not value", r#"aws secretsmanager get-secret-value --secret-id prod/mmt/db; SecretId=prod/mmt/db; secret_name = "prod/db-creds""#.into(), String::new()),
+        ("allow", "secret name, not value", r#"aws secretsmanager get-secret-value --secret-id prod/shop/db; SecretId=prod/shop/db; secret_name = "prod/db-creds""#.into(), String::new()),
         ("allow", "path value", "DB_PASSWORD=/run/secrets/db_password".into(), String::new()),
         ("allow", "Secrets Manager ARN, prod db", "arn:aws:secretsmanager:ap-southeast-1:123456789012:secret:app-prod-db-credentials-20250101120000123400000005-AbCdEf".into(), String::new()),
         ("allow", "Secrets Manager ARNs, two lines and prose", "arn:aws:secretsmanager:ap-southeast-1:123456789012:secret:app-prod-db-credentials-20250101120000123400000005-AbCdEf\narn:aws:secretsmanager:ap-southeast-1:123456789012:secret:app-stg-db-credentials-20250102120000123400000003-GhIjKl\n\nsame for the cache credentials in aws secret manager".into(), String::new()),

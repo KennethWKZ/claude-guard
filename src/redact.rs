@@ -212,14 +212,14 @@ mod tests {
         let key = format!("{}{}", "aB3dE6gH", "9".repeat(30));
         for path in [
             "/Users/_me/Repositories/app-2/src/components/list",
-            "~/Repositories/app-2/src/components/list/items",
+            "~/code/app-2/src/components/list/items",
             "/private/tmp/claude-502/away-live/project/notes",
             "/Users/_me/Repositories/app/.claude/worktrees/list-2/src/components",
             "/Users/_me/Repositories/app.example/src/components/list-2/items",
             "FIN=/Users/_me/Repositories/app-2/src/components/list",
-            "--out=~/Repositories/app-2/src/components/list/items",
-            "\"$HOME/Repositories/app-2/src/components/list/items",
-            "${HOME}/Repositories/app-2/src/components/list/items",
+            "--out=~/code/app-2/src/components/list/items",
+            "\"$HOME/code/app-2/src/components/list/items",
+            "${HOME}/code/app-2/src/components/list/items",
             "/usr/bin:/Users/_me/Repositories/app-2/src/components/bin",
         ] {
             assert_eq!(command(&format!("cp {path} x")), format!("cp {path} x"));

@@ -60,7 +60,7 @@ EOF
 
 name=$slug
 if taken "$name"; then
-  # This session's default name ends in its own suffix ("mmt-0c" -> "0c").
+  # This session's default name ends in its own suffix ("shop-0c" -> "0c").
   own_name=""
   case "$session_id" in *[!a-z0-9-]*|"") ;; *)
     for f in $(grep -lF "\"$session_id\"" "$registry"/*.json 2>/dev/null); do

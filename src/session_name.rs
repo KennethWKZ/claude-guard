@@ -194,7 +194,7 @@ impl Registry {
         false
     }
 
-    /// The name Claude derived for this session ("mmt-0c"), from the first file that has one.
+    /// The name Claude derived for this session ("shop-0c"), from the first file that has one.
     fn own_name(&self, session_id: &str) -> String {
         let needle = format!("\"{session_id}\"");
         for (_, text) in self.files.iter().filter(|(_, t)| t.contains(&needle)) {
@@ -344,7 +344,7 @@ mod tests {
         assert_eq!(slug("  a b c d e"), "b-c-d");
         assert_eq!(slug("İstanbul KELVİN"), "istanbul-kelvin");
         assert_eq!(slug("ÉCOLE École"), "cole-cole");
-        assert_eq!(suffix_of("mmt-0c"), "0c");
+        assert_eq!(suffix_of("shop-0c"), "0c");
         assert_eq!(suffix_of("a-bcdef"), "");
         for (p, want) in [
             ("+5", Some(5)),

@@ -268,8 +268,8 @@ fn skills_cli_rule() {
         "npx skills add ./my-skill",
         "npx skills add ../skills -s animate",
         "npx skills add /tmp/wt/skills",
-        "npx skills add ~/Repositories/skills",
-        "npx skills add \"$HOME/Repositories/skills\"",
+        "npx skills add ~/code/skills",
+        "npx skills add \"$HOME/code/skills\"",
         // Read, remove, scaffold, help.
         "npx skills list -g",
         "npx skills ls --json",
@@ -382,7 +382,7 @@ fn rust_anything_rule() {
     let allow = [
         "rust-anything analyze",
         "rust-anything analyze . --json",
-        "rust-anything analyze ~/Repositories/app -o /tmp/plan.md",
+        "rust-anything analyze ~/code/app -o /tmp/plan.md",
         "rust-anything analyze --whole-app --lang ts",
         "rust-anything map",
         "rust-anything map --write",
