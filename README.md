@@ -691,8 +691,9 @@ allow = ["push", "pr", "run"]
 workflows = ["ci.yml"]             # what `gh workflow run` may start
 ```
 
-- `push`: `git push REMOTE BRANCH…` with the branches named; the only `-c` settings are `credential.helper=` and gh's own
-  helper, since git runs what a helper names. `pr`: `gh pr create|edit|comment|ready|reopen|update-branch`.
+- `push`: `git push REMOTE BRANCH…` with the branches named. git runs what a credential helper names, so a push asks when
+  `-c` or git's configuration holds one other than gh's own or `osxkeychain`.
+  `pr`: `gh pr create|edit|comment|ready|reopen|update-branch`.
   `run`: `gh run rerun|cancel` and the listed workflows. `merge`: `gh pr merge`, without `--admin` or `--delete-branch`.
   `close`: `gh pr close`. `review`: `gh pr review`. `issue`: `gh issue create|edit|comment|close|reopen`.
 - Tags, releases, force pushes, deletes, secrets, repository settings and other owners' repositories always ask.

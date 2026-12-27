@@ -249,8 +249,14 @@ const PUSH_FLAGS: &[&str] = &[
     NO_TAGS,
 ];
 const NO_TAGS: &str = "--no-follow-tags";
-/// git runs what a credential helper names, so only no helper and gh's own.
-const HELPERS: &[&str] = &["", "!gh auth git-credential"];
+/// git runs what a credential helper names, so only none, macOS's own, and gh's as `gh auth setup-git` writes it.
+const HELPERS: &[&str] = &[
+    "",
+    "osxkeychain",
+    "!gh auth git-credential",
+    "!/opt/homebrew/bin/gh auth git-credential",
+    "!/usr/local/bin/gh auth git-credential",
+];
 const KEYWORDS: &[&str] = &[
     "if", "then", "elif", "else", "while", "until", "do", "!", "{",
 ];
@@ -259,7 +265,7 @@ const KEYWORDS: &[&str] = &[
 static REBINDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(
         r"(?x)
-        \bset-url\b | \binsteadOf\b | \bset-default\b
+        \bset-url\b | \binsteadOf\b | \bset-default\b | \bgit/config\b | \.gitconfig\b
         | \bremote\s+(?:add|rename|remove|rm|set-head)\b
         | \bconfig\b[^;&|\n]*\b(?:remote|push|url|include|includeIf|submodule|branch|core|alias|credential)\.
         | \b(?:git|gh|cd|rtk)\s*\(\)",
@@ -917,6 +923,23 @@ impl<'a> Reader<'a> {
             {
                 return Err(format!("git's {key} makes it push more than the branch"));
             }
+        }
+        let configured = self
+            .git(
+                &dir,
+                &[
+                    "config",
+                    "-z",
+                    "--get-regexp",
+                    r"^credential\.(.*\.)?helper$",
+                ],
+            )
+            .unwrap_or_default();
+        if configured
+            .split_terminator('\0')
+            .any(|c| !HELPERS.contains(&c.split_once('\n').map_or("", |(_, value)| value)))
+        {
+            return Err("git's configuration names a credential helper it doesn't know".into());
         }
         let tags_follow = !no_tags
             && self

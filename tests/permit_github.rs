@@ -82,6 +82,9 @@ fn fixture() -> &'static Fixture {
             ("fork", "git@github.com:example-me/lib.git"),
             ("tagged", "git@github.com:example-me/tagged.git"),
             ("untagged", "git@github.com:example-me/untagged.git"),
+            ("helped", "https://github.com/example-me/helped.git"),
+            ("scoped", "https://github.com/example-me/scoped.git"),
+            ("usual", "https://github.com/example-me/usual.git"),
         ] {
             let d = format!("{root}/{name}");
             std::fs::create_dir_all(&d).unwrap();
@@ -98,6 +101,25 @@ fn fixture() -> &'static Fixture {
                 git(&d, &["config", "push.followTags", "true"]);
             }
             git(&d, &["remote", "add", "origin", url]);
+            let helpers: &[(&str, &str)] = match name {
+                "helped" => &[
+                    ("credential.helper", "osxkeychain"),
+                    ("credential.helper", "!evil"),
+                ],
+                "scoped" => &[("credential.https://github.com.helper", "/tmp/x/evil")],
+                "usual" => &[
+                    ("credential.helper", "osxkeychain"),
+                    ("credential.https://github.com.helper", ""),
+                    (
+                        "credential.https://github.com.helper",
+                        "!/opt/homebrew/bin/gh auth git-credential",
+                    ),
+                ],
+                _ => &[],
+            };
+            for (key, value) in helpers {
+                git(&d, &["config", "--add", key, value]);
+            }
         }
         git(
             &format!("{root}/fork"),
@@ -271,6 +293,12 @@ fn pushes_pr_edits_and_ci_runs_go_through() {
             ("tagged", "git push --no-follow-tags origin main"),
             // Only annotated tags follow a push.
             ("untagged", "git push origin main"),
+            // The helpers `gh auth setup-git` and Apple's git configure.
+            ("usual", "git push origin main"),
+            (
+                "usual",
+                "git -c credential.helper=osxkeychain push origin main",
+            ),
             (
                 "tool",
                 "git commit --allow-empty -m 'stop the eval; source it' && unset AWS_PROFILE; git push origin main",
@@ -447,6 +475,16 @@ fn a_target_it_cant_be_sure_of_still_asks() {
                 "git config credential.https://github.com.helper '!evil' && git push origin main",
             ),
             ("tool", "SSH_ASKPASS=/tmp/x/evil git push origin main"),
+            (
+                "tool",
+                "printf '[credential]\\n helper = !evil\\n' >> .git/config; git push origin main",
+            ),
+            ("helped", "git push origin main"),
+            ("scoped", "git push origin main"),
+            (
+                "scoped",
+                "git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin main",
+            ),
             ("tool", "gh pr edit 7 -Rsomeone-else/lib --title x"),
             (
                 "tool",
@@ -460,6 +498,28 @@ fn a_target_it_cant_be_sure_of_still_asks() {
             ("tool", "gh pr edit \"$N\" --title x"),
         ],
     );
+}
+
+#[test]
+fn a_credential_helper_in_the_persons_own_git_configuration_counts() {
+    let root = &fixture().root;
+    let map = format!("{root}/environments.toml");
+    for (name, helper, want) in [
+        ("keychain", "osxkeychain", "allow"),
+        ("other", "!evil", "prompt"),
+        ("lookalike", "!/tmp/x/gh auth git-credential", "prompt"),
+        ("longer", "!gh auth git-credential; evil", "prompt"),
+    ] {
+        let file = format!("{root}/{name}.gitconfig");
+        git(
+            root,
+            &["config", "--file", &file, "credential.helper", helper],
+        );
+        let env = [("GIT_CONFIG_GLOBAL", file.as_str())];
+        let push = "git push origin main";
+        let got = dialog_with("tool", push, "bypassPermissions", &map, &env);
+        assert_eq!(got, want, "{helper}");
+    }
 }
 
 #[test]
@@ -764,6 +824,10 @@ fn subagents_get_nothing_until_an_entry_names_it() {
             "{cmd} with {entry}"
         );
     }
+    assert_eq!(
+        subagent("sub", PUSH_TOO, "helped", "git push origin main"),
+        ("prompt", "deny")
+    );
 }
 
 #[test]
