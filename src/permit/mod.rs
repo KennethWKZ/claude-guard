@@ -10,6 +10,7 @@
 pub(crate) mod command;
 pub mod github;
 pub mod map;
+mod public;
 mod server;
 
 use crate::{hookio, quiet_panic};
@@ -266,6 +267,9 @@ fn github_writes(
             v.rule()
         )));
     }
+    if public::problem(map, command, cwd).is_some() {
+        return Err(no("the text it posts needs a look first"));
+    }
     let files = opts
         .settings
         .clone()
@@ -340,6 +344,52 @@ pub fn settled(
         Err(_) => v,
     }
 }
+
+/// For the bash hook: `v`, or what the person's check says about the text the command posts in public.
+pub fn public_text(
+    v: crate::bash::Verdict,
+    input: &[u8],
+    map: Option<&str>,
+) -> crate::bash::Verdict {
+    use crate::bash::Verdict;
+    let path = map.map_or_else(|| Options::defaults().map, str::to_string);
+    let (map::Load::Ready(map), Some(Value::Object(obj))) =
+        (map::load(&path), hookio::parse(input))
+    else {
+        return v;
+    };
+    let command = obj
+        .get("tool_input")
+        .and_then(|t| t.get("command"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if matches!(v, Verdict::Deny { .. } | Verdict::Pip) {
+        return v;
+    }
+    let block = |why: String| Verdict::Deny {
+        reason: format!("claude-guard bash: {PUBLIC_TEXT}: {why}"),
+        crash: false,
+    };
+    match public::problem(&map, command, &str_field(&obj, "cwd")) {
+        None => v,
+        Some(public::Problem::Refused(said)) => block(format!(
+            "{said}. Reword it. If the repository is private, name it with -R owner/repo or have the user add it to [public_text]."
+        )),
+        Some(public::Problem::Unread(what)) => block(format!(
+            "{what} can't be read before it is posted. Write the text to a file first, then post it with --body-file in a second command."
+        )),
+        Some(public::Problem::Failed(e)) if is_subagent(input) => {
+            block(format!("{e}. Report it; the main session posts it."))
+        }
+        Some(public::Problem::Failed(e)) => Verdict::Ask {
+            reason: format!(
+                "claude-guard bash: {PUBLIC_TEXT}: {e}. Read the text before you approve."
+            ),
+        },
+    }
+}
+
+pub const PUBLIC_TEXT: &str = "text for a public GitHub page";
 
 /// The map error once per distinct message (a stamp file next to the log), so a broken map doesn't fill the log.
 fn log_map_error(log: &str, error: &str) {

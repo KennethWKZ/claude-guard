@@ -425,7 +425,8 @@ fn main() {
             // As installed, or with a map named: the test suites must not read the person's own.
             let v = if map.is_some() || crash_log == bash::default_crash_log() {
                 quiet_panic::guarded(|| {
-                    permit::settled(v.clone(), &input, map.as_deref(), &crash_log)
+                    let v = permit::settled(v.clone(), &input, map.as_deref(), &crash_log);
+                    permit::public_text(v, &input, map.as_deref())
                 })
                 .unwrap_or(v)
             } else {

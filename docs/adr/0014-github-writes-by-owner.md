@@ -25,6 +25,9 @@ can be answered by a stray key. Subagents get none of this unless an entry names
 that decides what a push starts, since workflows run with the repository's secrets, and nothing beside the push that could
 add a commit after the hook has looked.
 
+With no dialog, nobody reads the text of a pull request or issue before it is public. `[public_text]` hands it to a check
+the person names, so their patterns stay in their own file. An unknown repository counts as public.
+
 ## Alternatives
 
 - **Relax the managed rules:** changes them for the whole team, and for repositories that deploy production.

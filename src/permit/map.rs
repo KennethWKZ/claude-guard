@@ -71,6 +71,23 @@ impl GithubRule {
     }
 }
 
+/// `[public_text]`: the check for text posted in public, and the repositories (`owner/repo`, `owner/*`) that aren't.
+#[derive(Debug, Clone)]
+pub struct PublicText {
+    pub check: String,
+    pub private: Vec<String>,
+}
+
+/// Whether `rule` (`owner/repo`, or `owner/*`) names the repository `slug`.
+pub fn names(rule: &str, slug: &str) -> bool {
+    match rule.strip_suffix("/*") {
+        Some(owner) => slug
+            .split_once('/')
+            .is_some_and(|(o, _)| o.eq_ignore_ascii_case(owner)),
+        None => rule.eq_ignore_ascii_case(slug),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Map {
     pub enabled: bool,
@@ -83,6 +100,7 @@ pub struct Map {
     pub github: Vec<GithubRule>,
     /// SSH aliases of github.com (`Host` entries in ~/.ssh/config): only ever from the local file.
     pub github_hosts: Vec<String>,
+    pub public: Option<PublicText>,
 }
 
 #[derive(Debug)]
@@ -105,14 +123,7 @@ impl Map {
     }
 
     pub fn github(&self, slug: &str) -> Option<&GithubRule> {
-        self.github
-            .iter()
-            .find(|r| match r.repo.strip_suffix("/*") {
-                Some(owner) => slug
-                    .split_once('/')
-                    .is_some_and(|(o, _)| o.eq_ignore_ascii_case(owner)),
-                None => r.repo.eq_ignore_ascii_case(slug),
-            })
+        self.github.iter().find(|r| names(&r.repo, slug))
     }
 
     pub fn script(&self, slug: &str, rel: &str) -> Option<&ScriptRule> {
@@ -172,6 +183,7 @@ struct Part {
     ssm_read: Vec<String>,
     github: Vec<GithubRule>,
     github_hosts: Vec<String>,
+    public: Option<PublicText>,
 }
 
 /// The team map and the local file merged. The local file only adds: its `prod` and `shared` stack rules go before
@@ -187,6 +199,7 @@ pub fn build(team: &str, local: Option<&str>) -> Result<Map, (bool, String)> {
         ssm_read: Vec::new(),
         github: Vec::new(),
         github_hosts: Vec::new(),
+        public: None,
     };
     if let Some(local) = local {
         let l = part(local, "environments.local.toml", true).map_err(|e| (true, e))?;
@@ -197,6 +210,7 @@ pub fn build(team: &str, local: Option<&str>) -> Result<Map, (bool, String)> {
         map.ssm_read = l.ssm_read;
         map.github = l.github;
         map.github_hosts = l.github_hosts;
+        map.public = l.public;
         for s in l.stages {
             if !map.stages.contains(&s) {
                 map.stages.push(s);
@@ -216,6 +230,7 @@ fn part(text: &str, file: &str, local: bool) -> Result<Part, String> {
         ssm_read: Vec::new(),
         github: Vec::new(),
         github_hosts: Vec::new(),
+        public: None,
     };
     let mut schema = None;
     for (k, v) in &doc.root {
@@ -242,6 +257,28 @@ fn part(text: &str, file: &str, local: bool) -> Result<Part, String> {
     for (name, table) in &doc.tables {
         if name == "ssm" {
             p.ssm_read = ssm_read(table, local)?;
+            continue;
+        }
+        if name == "public_text" {
+            if !local {
+                return Err("[public_text] can only be set in environments.local.toml".into());
+            }
+            only_keys(table, &["check", "private"])?;
+            let check = get_str(table, "check")?.ok_or("public_text.check is missing")?;
+            if !(check.starts_with('/') || check.starts_with("~/")) {
+                return Err("public_text.check must be an absolute path or start with ~/".into());
+            }
+            let private = match table.iter().find(|(k, _)| k == "private") {
+                Some((_, v)) => strings(v, "public_text.private")?,
+                None => Vec::new(),
+            };
+            for r in &private {
+                check_repo(&r.replace("/*", "/any"))?;
+            }
+            p.public = Some(PublicText {
+                check: check.to_string(),
+                private,
+            });
             continue;
         }
         if name == "github_ssh" {

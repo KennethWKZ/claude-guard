@@ -851,3 +851,131 @@ fn a_subagents_entry_that_says_too_much_turns_the_map_off() {
         "prompt"
     );
 }
+
+/// `[public_text]`: a stand-in for the person's own checker refuses text with SECRET in it.
+#[test]
+fn text_posted_in_public_goes_through_the_persons_check() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture();
+    let script = |name: &str, text: &str| {
+        let p = format!("{}/{name}", f.root);
+        std::fs::write(&p, text).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    let check = script(
+        "check.sh",
+        "#!/bin/sh\n[ \"$1 $2\" = '--check-text -' ] || exit 64\nif grep -q SECRET; then echo 'personal details on line(s) 1' >&2; exit 1; fi\n",
+    );
+    let broken = script("broken.sh", "#!/bin/sh\nexit 3\n");
+    std::fs::write(format!("{}/tool/good.md", f.root), "fine\n").unwrap();
+    std::fs::write(format!("{}/tool/bad.md", f.root), "one\nSECRET\n").unwrap();
+    let verdict = |check: &str, repo: &str, command: &str| {
+        let map = format!("{}/public.toml", f.root);
+        std::fs::write(&map, "schema = 1\n").unwrap();
+        let local = format!(
+            "[github_ssh]\nhosts = [\"work-github.com\"]\n[public_text]\ncheck = \"{check}\"\nprivate = [\"example-shop/*\"]\n"
+        );
+        std::fs::write(format!("{}/public.local.toml", f.root), local).unwrap();
+        let out = run(
+            &[
+                "bash",
+                "--no-log",
+                "--crash-log",
+                &format!("{}/crash.log", f.root),
+                "--map",
+                &map,
+            ],
+            &input("PreToolUse", command, repo, "bypassPermissions"),
+            &[],
+        );
+        if out.contains("personal details on line") {
+            "caught"
+        } else if out.contains("can't be read before it is posted") {
+            "unread"
+        } else if out.contains(r#""ask""#) {
+            "ask"
+        } else {
+            "pass"
+        }
+    };
+    for (repo, cmd, want) in [
+        (
+            "tool",
+            "gh pr create --title x --body 'has SECRET'",
+            "caught",
+        ),
+        ("tool", "gh pr create --title 'SECRET x' --body y", "caught"),
+        ("tool", "gh pr edit 4 --title=SECRET", "caught"),
+        ("tool", "gh pr edit 4 --body-file bad.md", "caught"),
+        ("tool", "gh pr edit 4 -F bad.md 2>&1 | tail -1", "caught"),
+        ("tool", "gh issue comment 9 -b SECRET", "caught"),
+        ("tool", "gh pr review 4 --approve -b SECRET", "caught"),
+        ("tool", "gh pr close 4 -c SECRET", "caught"),
+        (
+            "tool",
+            "gh issue create -t x -b \"$(cat <<'E'\nSECRET\nE\n)\"",
+            "caught",
+        ),
+        (
+            "tool",
+            "git status && gh issue create -t x -b SECRET",
+            "caught",
+        ),
+        (
+            "tool",
+            "U=$(gh issue create -t x -b SECRET); echo $U",
+            "caught",
+        ),
+        ("theirs", "gh issue create -t x -b SECRET", "caught"),
+        (
+            "shop",
+            "gh issue create -R someone-else/lib -t x -b SECRET",
+            "caught",
+        ),
+        // The repository can't be told, so the text is checked.
+        (
+            "tool",
+            "cd \"$D\"; gh issue create -t x -b SECRET",
+            "caught",
+        ),
+        // Text the hook can't see.
+        ("tool", "gh pr edit 4 --body \"$B\"", "unread"),
+        ("tool", "gh pr edit 4 --body \"$(cat bad.md)\"", "unread"),
+        ("tool", "gh pr edit 4 --body-file missing.md", "unread"),
+        (
+            "tool",
+            "echo SECRET > good.md; gh pr edit 4 --body-file good.md",
+            "unread",
+        ),
+        // Private repositories, clean text, and commands that post none.
+        ("shop", "gh pr create --title x --body 'has SECRET'", "pass"),
+        (
+            "tool",
+            "gh pr edit 4 --title x -R example-shop/web --body SECRET",
+            "pass",
+        ),
+        ("tool", "gh pr create --title x --body 'all fine'", "pass"),
+        ("tool", "gh pr edit 4 --body-file good.md", "pass"),
+        (
+            "tool",
+            "gh issue create -t x -b \"$(cat <<'E'\nfine\nE\n)\"",
+            "pass",
+        ),
+        ("tool", "gh pr edit 4 --add-label SECRET-label", "pass"),
+        ("tool", "gh pr view 4; echo SECRET", "pass"),
+        ("tool", "gh pr merge 4 --squash", "pass"),
+        (
+            "tool",
+            "git commit --allow-empty -m 'gh pr create -b SECRET'",
+            "pass",
+        ),
+    ] {
+        assert_eq!(verdict(&check, repo, cmd), want, "{cmd} in {repo}");
+    }
+    // The check itself fails: the person decides.
+    let post = "gh pr create --title x --body y";
+    assert_eq!(verdict(&broken, "tool", post), "ask");
+    assert_eq!(verdict("/nonexistent/check", "tool", post), "ask");
+    assert_eq!(verdict(&broken, "shop", post), "pass");
+}

@@ -327,17 +327,17 @@ enum Sep {
 
 /// One word: its text with quotes removed, or None where the shell fills part of it in. `raw` is as written.
 #[derive(Debug, Clone)]
-struct Word {
-    text: Option<String>,
-    raw: String,
+pub(super) struct Word {
+    pub(super) text: Option<String>,
+    pub(super) raw: String,
     /// It can't become several words or none: everything the shell fills in is inside double quotes.
     whole: bool,
-    start: usize,
+    pub(super) start: usize,
     end: usize,
 }
 
-struct Stmt {
-    words: Vec<Word>,
+pub(super) struct Stmt {
+    pub(super) words: Vec<Word>,
     redirects: Vec<String>,
     end: usize,
     before: Sep,
@@ -445,7 +445,7 @@ fn skip_body(c: &[char], mut i: usize, tabs: bool, delim: &str) -> R<usize> {
 }
 
 /// The simple commands of `c`, in order, heredoc bodies skipped. Commands inside `$(…)` stay part of their word.
-fn statements(c: &[char]) -> R<Vec<Stmt>> {
+pub(super) fn statements(c: &[char]) -> R<Vec<Stmt>> {
     let mut out = Vec::new();
     let mut words: Vec<Word> = Vec::new();
     let mut redirects: Vec<String> = Vec::new();
@@ -623,7 +623,7 @@ fn statements(c: &[char]) -> R<Vec<Stmt>> {
 }
 
 /// The word at `i`, with the variables in `vars` filled in.
-fn word(c: &[char], start: usize, vars: &HashMap<String, String>) -> R<Word> {
+pub(super) fn word(c: &[char], start: usize, vars: &HashMap<String, String>) -> R<Word> {
     let mut text = Some(String::new());
     let mut whole = true;
     let mut i = start;
@@ -751,7 +751,7 @@ fn assignment(w: &Word) -> Option<(&str, usize)> {
 }
 
 /// The words before the command itself: keywords, assignments, and wrappers that run it unchanged.
-fn command_at(words: &[Word]) -> (usize, usize) {
+pub(super) fn command_at(words: &[Word]) -> (usize, usize) {
     let raw = |i: usize| words.get(i).map_or("", |w| w.raw.as_str());
     let mut i = 0;
     while KEYWORDS.contains(&raw(i)) || words.get(i).is_some_and(|w| assignment(w).is_some()) {
@@ -774,7 +774,7 @@ fn is_gh_write(args: &[Word]) -> bool {
     (raw(0), raw(1)) == ("workflow", "run") || GH.iter().any(|g| (g.0, g.1) == (raw(0), raw(1)))
 }
 
-struct Reader<'a> {
+pub(super) struct Reader<'a> {
     map: &'a Map,
     c: Vec<char>,
     moves_head: bool,
@@ -782,7 +782,18 @@ struct Reader<'a> {
     subagent: bool,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    /// For questions about a folder only, with no command text.
+    pub(super) fn new(map: &'a Map) -> Self {
+        Reader {
+            map,
+            c: Vec::new(),
+            moves_head: false,
+            makes_tags: false,
+            subagent: false,
+        }
+    }
+
     fn git(&self, dir: &Path, args: &[&str]) -> Option<String> {
         let out = std::process::Command::new(git_program()?)
             .arg("-C")
@@ -1005,7 +1016,7 @@ impl Reader<'_> {
     }
 
     /// The one GitHub repository the remotes of `dir` name. A fork's clone has two, and gh may pick either.
-    fn repo_of(&self, dir: Option<&Path>) -> R<String> {
+    pub(super) fn repo_of(&self, dir: Option<&Path>) -> R<String> {
         let dir = dir.ok_or("a folder it can't follow")?;
         let list = self
             .git(

@@ -5432,6 +5432,8 @@ pub fn rule_of(reason: &str) -> &'static str {
         "remote-script"
     } else if r.starts_with(unseen::HIDDEN_REASON) {
         "hidden-payload"
+    } else if r.starts_with(crate::permit::PUBLIC_TEXT) {
+        "public-text"
     } else if r.starts_with(MERGE_REASON) {
         "subagent-merge"
     } else if r.starts_with(UNREAD_SCRIPT_REASON) {

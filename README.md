@@ -702,6 +702,20 @@ workflows = ["ci.yml"]             # what `gh workflow run` may start
   `.github/` or another file that decides what a push starts is blocked, to any branch.
 - With git's `push.followTags` on, a push that could send a tag is blocked with the form to use: `--no-follow-tags`.
 
+**Text posted in public.** Once writes post without a prompt, nobody reads the text first. Name your own check in
+`environments.local.toml`, and titles, bodies and comments of `gh pr` and `gh issue` go through it before they are posted,
+in any repository that isn't listed as private, other people's included:
+
+```toml
+[public_text]
+check = "~/bin/check-text"         # run as: check-text --check-text -, the text on stdin; exit 0 clean, 1 refused
+private = ["you/secret-repo", "your-company/*"]
+```
+
+Refused text blocks the command with what the check printed. So does text the hook can't read (a variable, or a file the
+same command writes), with the form to use: `--body-file`, in a second command. If the check doesn't run, you are asked.
+`gh api`, `--fill` and posts made from code aren't read.
+
 ### `claude-guard away`
 
 For leaving sessions to work overnight. `claude-guard away start 8h` (or `90m`, `1h30m`, `2d`, `until 07:30`) turns
