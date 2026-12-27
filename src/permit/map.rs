@@ -49,6 +49,26 @@ impl ScriptRule {
     }
 }
 
+/// What runs without a prompt in the GitHub repositories `repo` names (`owner/repo`, or `owner/*` for all of an owner's).
+#[derive(Debug, Clone)]
+pub struct GithubRule {
+    pub repo: String,
+    pub allow: Vec<super::github::Action>,
+    pub label: String,
+    ask_branches: Vec<Glob>,
+    workflows: Vec<Glob>,
+}
+
+impl GithubRule {
+    pub fn asks_for(&self, branch: &str) -> bool {
+        self.ask_branches.iter().any(|g| g.matches(branch))
+    }
+
+    pub fn runs(&self, workflow: &str) -> bool {
+        self.workflows.iter().any(|g| g.matches(workflow))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Map {
     pub enabled: bool,
@@ -57,6 +77,10 @@ pub struct Map {
     pub stages: Vec<String>,
     /// EC2 instances whose read-only SSM commands are approved: only ever from the local file.
     pub ssm_read: Vec<String>,
+    /// GitHub writes that don't ask, the first match for a repository counting: only ever from the local file.
+    pub github: Vec<GithubRule>,
+    /// SSH aliases of github.com (`Host` entries in ~/.ssh/config): only ever from the local file.
+    pub github_hosts: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -76,6 +100,17 @@ impl Map {
         self.stacks
             .iter()
             .find(|r| repo_matches(&r.repo, slug) && r.glob.matches(rel))
+    }
+
+    pub fn github(&self, slug: &str) -> Option<&GithubRule> {
+        self.github
+            .iter()
+            .find(|r| match r.repo.strip_suffix("/*") {
+                Some(owner) => slug
+                    .split_once('/')
+                    .is_some_and(|(o, _)| o.eq_ignore_ascii_case(owner)),
+                None => r.repo.eq_ignore_ascii_case(slug),
+            })
     }
 
     pub fn script(&self, slug: &str, rel: &str) -> Option<&ScriptRule> {
@@ -133,6 +168,8 @@ struct Part {
     scripts: Vec<ScriptRule>,
     stages: Vec<String>,
     ssm_read: Vec<String>,
+    github: Vec<GithubRule>,
+    github_hosts: Vec<String>,
 }
 
 /// The team map and the local file merged. The local file only adds: its `prod` and `shared` stack rules go before
@@ -146,6 +183,8 @@ pub fn build(team: &str, local: Option<&str>) -> Result<Map, (bool, String)> {
         scripts: t.scripts,
         stages: t.stages,
         ssm_read: Vec::new(),
+        github: Vec::new(),
+        github_hosts: Vec::new(),
     };
     if let Some(local) = local {
         let l = part(local, "environments.local.toml", true).map_err(|e| (true, e))?;
@@ -154,6 +193,8 @@ pub fn build(team: &str, local: Option<&str>) -> Result<Map, (bool, String)> {
         map.stacks = tight.into_iter().chain(map.stacks).chain(loose).collect();
         map.scripts.extend(l.scripts);
         map.ssm_read = l.ssm_read;
+        map.github = l.github;
+        map.github_hosts = l.github_hosts;
         for s in l.stages {
             if !map.stages.contains(&s) {
                 map.stages.push(s);
@@ -171,6 +212,8 @@ fn part(text: &str, file: &str, local: bool) -> Result<Part, String> {
         scripts: Vec::new(),
         stages: Vec::new(),
         ssm_read: Vec::new(),
+        github: Vec::new(),
+        github_hosts: Vec::new(),
     };
     let mut schema = None;
     for (k, v) in &doc.root {
@@ -197,6 +240,16 @@ fn part(text: &str, file: &str, local: bool) -> Result<Part, String> {
     for (name, table) in &doc.tables {
         if name == "ssm" {
             p.ssm_read = ssm_read(table, local)?;
+            continue;
+        }
+        if name == "github_ssh" {
+            if !local {
+                return Err("[github_ssh] can only be set in environments.local.toml".into());
+            }
+            only_keys(table, &["hosts"])?;
+            for (_, v) in table {
+                p.github_hosts = strings(v, "github_ssh.hosts")?;
+            }
             continue;
         }
         if name != "serverless" {
@@ -242,6 +295,16 @@ fn part(text: &str, file: &str, local: bool) -> Result<Part, String> {
                     let n = p.scripts.len();
                     let path = &p.scripts[n - 1].path;
                     p.scripts[n - 1].label = format!("{file} scripts[{}] {path}", i + 1);
+                }
+            }
+            "github" if !local => {
+                return Err("[[github]] can only be set in environments.local.toml".into());
+            }
+            "github" => {
+                for (i, t) in tables.iter().enumerate() {
+                    let mut r = github_rule(t).map_err(|e| format!("github[{}]: {e}", i + 1))?;
+                    r.label = format!("{file} github[{}] {}", i + 1, r.repo);
+                    p.github.push(r);
                 }
             }
             _ => return Err(format!("unknown table [[{name}]]")),
@@ -343,6 +406,38 @@ fn stack_rule(t: &Table) -> Result<StackRule, String> {
         env,
         label: path.to_string(),
         glob,
+    })
+}
+
+fn github_rule(t: &Table) -> Result<GithubRule, String> {
+    only_keys(t, &["repo", "allow", "ask_branches", "workflows"])?;
+    let repo = get_str(t, "repo")?.ok_or("repo is missing")?;
+    check_repo(&repo.replace("/*", "/any"))?;
+    if repo == "*" || repo.matches('/').count() != 1 {
+        return Err(format!("repo {repo:?} is not owner/repo or owner/*"));
+    }
+    let list = |k: &str| match t.iter().find(|(key, _)| key == k) {
+        Some((_, v)) => strings(v, k),
+        None => Ok(Vec::new()),
+    };
+    let globs =
+        |k: &str| -> Result<Vec<Glob>, String> { list(k)?.iter().map(|g| Glob::new(g)).collect() };
+    if !t.iter().any(|(k, _)| k == "allow") {
+        return Err("allow is missing (an empty list keeps every prompt)".into());
+    }
+    let allow = list("allow")?
+        .iter()
+        .map(|a| {
+            super::github::Action::parse(a)
+                .ok_or_else(|| format!("allow: {a:?} is not push, pr, merge or run"))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(GithubRule {
+        repo: repo.to_string(),
+        allow,
+        label: String::new(),
+        ask_branches: globs("ask_branches")?,
+        workflows: globs("workflows")?,
     })
 }
 

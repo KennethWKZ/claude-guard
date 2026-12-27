@@ -34,7 +34,7 @@
 //!                         run next to the old hook: never blocks or copies, logs agreement
 //!                         (starts `<hook> --shadow-compare` detached and returns at once). Default reference:
 //!                         tests/reference/ in the build's checkout, or $CLAUDE_GUARD_REFERENCE_DIR
-//!   claude-guard permit [--map F] [--log F | --no-log] [--crash-log F]
+//!   claude-guard permit [--map F] [--settings F ...] [--log F | --no-log] [--crash-log F]
 //!                         PermissionRequest Bash hook: allows a deploy or apply it can prove non-prod from the map
 //!   claude-guard permit --dry-run --command CMD --cwd DIR [--map F]
 //!                         prints allow or prompt and the reason
@@ -117,7 +117,7 @@ pub fn home() -> String {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: claude-guard bash [--crash-log F] [--log F | --no-log] | away start LIMIT [--push OWNER/REPO:BRANCH ... | --no-push] | away status|list|off|hook | asks [--days N] [--list] [--log F] [--projects DIR] [--policy F] | read | husky | worktree create|remove [--settings F ...] [--no-deps] [--log F] | worktree new <name> [--head] | worktree rm <name|path> | worktree list | worktree ports | worktree run -- <command> | prompt [--strict] [--terms F] [--log F] | web pre|post [--policy F] [--log F] [--guard F] [--terms F] | web --list-hosts | session-name | permit [--map F] [--log F | --no-log] [--crash-log F] | permit --dry-run --command CMD --cwd DIR [--map F] | repo pre-bash [--crash-log F] | repo pre-bash --shadow --reference F [--reference F ...] [--log F] | repo pre-edit [--crash-log F] | repo edit-lock pre|post [--crash-log F] [--shadow [--log F]] | repo post-read [--crash-log F] | repo post-read --shadow --reference F [--records DIR] [--log F] | repo <subcommand> ... --project-dir DIR | dns-nxdomain [--port N] [--log F] | dns list|install|agent|check|status|remove|diagnose|help | <hook> --shadow [pre|post] [--reference F] [--pip-reference F] [--terms F] [--policy F] [--log F] | --version"
+        "usage: claude-guard bash [--crash-log F] [--map F] [--log F | --no-log] | away start LIMIT [--push OWNER/REPO:BRANCH ... | --no-push] | away status|list|off|hook | asks [--days N] [--list] [--log F] [--projects DIR] [--policy F] | read | husky | worktree create|remove [--settings F ...] [--no-deps] [--log F] | worktree new <name> [--head] | worktree rm <name|path> | worktree list | worktree ports | worktree run -- <command> | prompt [--strict] [--terms F] [--log F] | web pre|post [--policy F] [--log F] [--guard F] [--terms F] | web --list-hosts | session-name | permit [--map F] [--settings F ...] [--log F | --no-log] [--crash-log F] | permit --dry-run --command CMD --cwd DIR [--map F] | repo pre-bash [--crash-log F] | repo pre-bash --shadow --reference F [--reference F ...] [--log F] | repo pre-edit [--crash-log F] | repo edit-lock pre|post [--crash-log F] [--shadow [--log F]] | repo post-read [--crash-log F] | repo post-read --shadow --reference F [--records DIR] [--log F] | repo <subcommand> ... --project-dir DIR | dns-nxdomain [--port N] [--log F] | dns list|install|agent|check|status|remove|diagnose|help | <hook> --shadow [pre|post] [--reference F] [--pip-reference F] [--terms F] [--policy F] [--log F] | --version"
     );
     std::process::exit(64);
 }
@@ -403,6 +403,7 @@ fn main() {
     // suites) logs no decisions, so corpus commands never land in a file.
     let mut crash_log = bash::default_crash_log();
     let mut log: Option<Option<String>> = None;
+    let mut map: Option<String> = None;
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
         match flag.as_str() {
@@ -413,6 +414,7 @@ fn main() {
                 log = Some(Some(it.next().cloned().unwrap_or_else(|| usage())))
             }
             "--no-log" if cmd == "bash" => log = Some(None),
+            "--map" if cmd == "bash" => map = Some(it.next().cloned().unwrap_or_else(|| usage())),
             _ => usage(),
         }
     }
@@ -420,6 +422,15 @@ fn main() {
     let code = match cmd {
         "bash" => {
             let v = bash::decide(&input, &crash_log);
+            // As installed, or with a map named: the test suites must not read the person's own.
+            let v = if map.is_some() || crash_log == bash::default_crash_log() {
+                quiet_panic::guarded(|| {
+                    permit::settled(v.clone(), &input, map.as_deref(), &crash_log)
+                })
+                .unwrap_or(v)
+            } else {
+                v
+            };
             let default =
                 (crash_log == bash::default_crash_log()).then(|| bash::default_log(&crash_log));
             if let Some(path) = log.unwrap_or(default) {

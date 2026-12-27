@@ -8,6 +8,7 @@
 //!   claude-guard permit --dry-run --command CMD --cwd DIR [--map F] [--crash-log F]   (never writes the log)
 
 pub(crate) mod command;
+pub mod github;
 pub mod map;
 mod server;
 
@@ -23,6 +24,8 @@ pub struct Options {
     pub dry_run: bool,
     pub command: Option<String>,
     pub cwd: Option<String>,
+    /// Settings files whose ask rules count, instead of the session's own (tests).
+    pub settings: Option<Vec<String>>,
 }
 
 impl Options {
@@ -40,6 +43,7 @@ impl Options {
             dry_run: false,
             command: None,
             cwd: None,
+            settings: None,
         }
     }
 
@@ -52,6 +56,7 @@ impl Options {
                 "--log" => o.log = Some(it.next()?.clone()),
                 "--no-log" => o.log = None,
                 "--crash-log" => o.crash_log = it.next()?.clone(),
+                "--settings" => o.settings.get_or_insert_default().push(it.next()?.clone()),
                 "--dry-run" => o.dry_run = true,
                 "--command" => o.command = Some(it.next()?.clone()),
                 "--cwd" => o.cwd = Some(it.next()?.clone()),
@@ -165,7 +170,14 @@ fn decide_command(command: &str, cwd: &str, input: &[u8], opts: &Options) -> Out
     let mut ctx = command::Ctx::new(&map);
     let found = match command::analyse(&mut ctx, command, std::path::Path::new(cwd)) {
         Ok(f) => f,
-        Err(e) => return Outcome::prompt(e),
+        Err(e) => {
+            return match github_writes(command, cwd, input, &map, opts) {
+                Ok(found) => allowed("GitHub writes the map lets through", &found),
+                // The command is about something else: the first reason says more.
+                Err(None) => Outcome::prompt(e),
+                Err(Some(why)) => Outcome::prompt(why),
+            };
+        }
     };
     let mut v = crate::bash::decide(input, &opts.crash_log);
     let plain = command::without_rtk(command);
@@ -183,6 +195,13 @@ fn decide_command(command: &str, cwd: &str, input: &[u8], opts: &Options) -> Out
         o.flagged = true;
         return o;
     }
+    allowed(
+        "every target is non-prod, or a listed server it only reads",
+        &found,
+    )
+}
+
+fn allowed(reason: &str, found: &[command::Found]) -> Outcome {
     let join = |f: &dyn Fn(&command::Found) -> &str| {
         let mut v: Vec<&str> = found.iter().map(f).collect();
         v.dedup();
@@ -190,10 +209,112 @@ fn decide_command(command: &str, cwd: &str, input: &[u8], opts: &Options) -> Out
     };
     Outcome {
         allow: true,
-        reason: "every target is non-prod, or a listed server it only reads".into(),
+        reason: reason.into(),
         rule: join(&|f| &f.rule),
         target: join(&|f| &f.target),
         ..Outcome::default()
+    }
+}
+
+fn with_command(input: &[u8], command: &str) -> Option<Vec<u8>> {
+    let mut payload = hookio::parse(input)?;
+    payload["tool_input"]["command"] = Value::String(command.to_string());
+    Some(payload.to_string().into_bytes())
+}
+
+/// The GitHub writes behind a permission dialog, when the map lets each through and nothing else in the command would
+/// have asked: not claude-guard, and no ask rule in the settings the session obeys. Only under `bypassPermissions`,
+/// where a dialog can come from nothing but a rule; in other modes it may be about any part of the command.
+/// Err holds the reason, or None when the command has no GitHub write the map covers.
+fn github_writes(
+    command: &str,
+    cwd: &str,
+    input: &[u8],
+    map: &map::Map,
+    opts: &Options,
+) -> Result<Vec<command::Found>, Option<String>> {
+    let settled = github::settle(map, command, cwd)?;
+    let no = |why: &str| Some(why.to_string());
+    if crate::away::on() {
+        return Err(no("the person is away, so only the pushes they named run"));
+    }
+    let mode = hookio::parse(input)
+        .and_then(|v| Some(v.get("permission_mode")?.as_str()? == "bypassPermissions"));
+    if mode != Some(true) {
+        return Err(no(
+            "a GitHub write, but the session isn't in bypassPermissions mode",
+        ));
+    }
+    if matches!(
+        crate::bash::decide(input, &opts.crash_log),
+        crate::bash::Verdict::Deny { .. }
+    ) {
+        return Err(no("claude-guard bash would not let it through"));
+    }
+    let rest = with_command(input, &settled.rest).ok_or_else(|| no("input isn't a JSON object"))?;
+    let v = crate::bash::decide(&rest, &opts.crash_log);
+    if v != crate::bash::Verdict::Allow {
+        return Err(Some(format!(
+            "besides the GitHub write, claude-guard bash would stop it ({})",
+            v.rule()
+        )));
+    }
+    let files = opts
+        .settings
+        .clone()
+        .unwrap_or_else(|| github::settings_files(cwd));
+    match crate::asks::rule_for(&files, &settled.rest) {
+        Ok(None) => Ok(settled.found),
+        Ok(Some(r)) => Err(Some(format!(
+            "besides the GitHub write, the ask rule {r} matches"
+        ))),
+        Err(e) => Err(Some(e)),
+    }
+}
+
+/// For the bash hook: the ask `v` with the GitHub writes the map lets through taken out of it. Allow when it was about
+/// nothing else; a block with the form to send when only `push.followTags` stands in the way.
+pub fn settled(
+    v: crate::bash::Verdict,
+    input: &[u8],
+    map: Option<&str>,
+    crash_log: &str,
+) -> crate::bash::Verdict {
+    use crate::bash::Verdict;
+    let push = matches!(
+        v.rule(),
+        "git-deploy-push" | "git-push-unknown" | "wrapped-write"
+    );
+    let off = std::env::var("CLAUDE_GUARD_PERMIT").is_ok_and(|v| v == "off");
+    if !push || off || !matches!(v, Verdict::Ask { .. }) || crate::away::on() {
+        return v;
+    }
+    let path = map.map_or_else(|| Options::defaults().map, str::to_string);
+    let (map::Load::Ready(map), Some(Value::Object(obj))) =
+        (map::load(&path), hookio::parse(input))
+    else {
+        return v;
+    };
+    if !map.enabled {
+        return v;
+    }
+    let command = obj
+        .get("tool_input")
+        .and_then(|t| t.get("command"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match github::settle(&map, command, &str_field(&obj, "cwd")) {
+        Ok(s) => match with_command(input, &s.rest) {
+            Some(rest) if crate::bash::decide(&rest, crash_log) == Verdict::Allow => Verdict::Allow,
+            _ => v,
+        },
+        Err(Some(e)) if e == github::FOLLOWS_TAGS => Verdict::Deny {
+            reason: format!(
+                "claude-guard bash: {e}, and a tag can start a release. Send the same push with --no-follow-tags: git push --no-follow-tags REMOTE BRANCH. It then runs without asking."
+            ),
+            crash: false,
+        },
+        Err(_) => v,
     }
 }
 
@@ -259,6 +380,7 @@ pub fn main(args: &[String]) -> i32 {
         let input = serde_json::json!({
             "hook_event_name": "PermissionRequest",
             "tool_name": "Bash",
+            "permission_mode": "bypassPermissions",
             "tool_input": {"command": cmd},
             "cwd": cwd,
         })

@@ -671,6 +671,32 @@ Limits: the hook trusts the repository's `origin` remote and a saved plan file's
 copied into a non-prod folder would be applied); it reads `package.json` but not `serverless.yml`, `.npmrc` or what
 a plan will change. The log is the record of what it approved.
 
+**GitHub writes.** `[[github]]` entries in `environments.local.toml` let writes to your own repositories run without a
+prompt ([0014](docs/adr/0014-github-writes-by-owner.md)). The first entry that matches a repository counts:
+
+```toml
+# SSH names for github.com in ~/.ssh/config, if you use any.
+[github_ssh]
+hosts = ["work-github.com"]
+
+[[github]]
+repo = "you/site"                  # owner/repo, or owner/* for all of an owner's
+allow = ["push", "pr", "run"]      # and "merge"; an empty list keeps every prompt
+ask_branches = ["main"]            # pushes to these still ask, for example where one deploys
+
+[[github]]
+repo = "you/*"
+allow = ["push", "pr", "run"]
+workflows = ["ci.yml"]             # what `gh workflow run` may start
+```
+
+- `push`: `git push REMOTE BRANCH…` with the branches named. `pr`: `gh pr create|edit|comment|ready|reopen|update-branch`.
+  `run`: `gh run rerun|cancel` and the listed workflows. `merge`: `gh pr merge`, without `--admin` or `--delete-branch`.
+- Tags, releases, force pushes, deletes, secrets, repository settings and other owners' repositories always ask.
+- The rest of the command is judged on its own: if anything else in it would ask, so does the whole command.
+- Only in `bypassPermissions` mode, for the main session, and not while you're away.
+- With git's `push.followTags` on, a push that could send a tag is blocked with the form to use: `--no-follow-tags`.
+
 ### `claude-guard away`
 
 For leaving sessions to work overnight. `claude-guard away start 8h` (or `90m`, `1h30m`, `2d`, `until 07:30`) turns

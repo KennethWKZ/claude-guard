@@ -76,18 +76,59 @@ fn parse(args: &[String]) -> Option<Options> {
         }
     }
     if o.policies.is_empty() {
-        o.policies.push(MANAGED.into());
-        if let Ok(rd) = fs::read_dir(MANAGED_DIR) {
-            let mut v: Vec<String> = rd
-                .flatten()
-                .map(|e| e.path().to_string_lossy().into_owned())
-                .filter(|p| p.ends_with(".json"))
-                .collect();
-            v.sort();
-            o.policies.extend(v);
-        }
+        o.policies = managed_files();
     }
     Some(o)
+}
+
+/// The managed policy's files.
+pub(crate) fn managed_files() -> Vec<String> {
+    let mut files = vec![MANAGED.to_string()];
+    if let Ok(rd) = fs::read_dir(MANAGED_DIR) {
+        let mut v: Vec<String> = rd
+            .flatten()
+            .map(|e| e.path().to_string_lossy().into_owned())
+            .filter(|p| p.ends_with(".json"))
+            .collect();
+        v.sort();
+        files.extend(v);
+    }
+    files
+}
+
+/// The first `Bash(…)` ask rule in `files` that `command` may match. Wider than `matched_rules`, since a miss here would
+/// skip a prompt: a rule also counts when it matches from the middle of a piece between separators, quoted or not.
+pub(crate) fn rule_for(files: &[String], command: &str) -> Result<Option<String>, String> {
+    for f in files {
+        let read = fs::read(f);
+        if !matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            && read.ok().and_then(|b| crate::hookio::parse(&b)).is_none()
+        {
+            return Err(format!("{f} can't be read, so its ask rules are unknown"));
+        }
+    }
+    let rules = policy_rules(files);
+    if let Some(r) = matched_rules(command, &rules).into_iter().next() {
+        return Ok(Some(r));
+    }
+    let within = |p: &str| {
+        let glob = p
+            .strip_suffix(":*")
+            .map_or_else(|| p.to_string(), |s| format!("{s}*"));
+        let body = regex::escape(glob.trim_end_matches('*')).replace(r"\*", ".*");
+        // A rule that doesn't end in `*` has to reach the end of the command, a redirection or a closing quote.
+        let end = if glob.ends_with('*') {
+            ""
+        } else {
+            r#"["']?\s*(?:$|[)`}]|[0-9]*[<>])"#
+        };
+        Regex::new(&format!(r"(?:^|[^\w./-]){body}{end}")).is_ok_and(|rx| {
+            command
+                .split(['\n', ';', '&', '|'])
+                .any(|piece| rx.is_match(piece))
+        })
+    };
+    Ok(rules.into_iter().map(|(p, _)| p).find(|p| within(p)))
 }
 
 /// `Bash(…)` ask rules of the managed policy files, as glob patterns (`:*` read as a trailing `*`).

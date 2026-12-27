@@ -1,0 +1,581 @@
+//! GitHub writes without a prompt (`[[github]]` in environments.local.toml): real repositories in a temp folder, one row
+//! per command, through the PermissionRequest hook (`permit`) and the PreToolUse hook (`bash`).
+
+mod common;
+
+use common::BIN;
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+
+const LOCAL: &str = r#"
+[github_ssh]
+hosts = ["work-github.com"]
+
+# The first match wins.
+[[github]]
+repo = "example-me/site"
+allow = ["push", "pr", "run"]
+ask_branches = ["main", "release/**"]
+
+[[github]]
+repo = "example-me/quiet"
+allow = []
+
+[[github]]
+repo = "example-me/*"
+allow = ["push", "pr", "run"]
+workflows = ["ci.yml"]
+
+[[github]]
+repo = "example-shop/*"
+allow = ["push", "pr", "run", "merge"]
+"#;
+
+/// The kinds of rule a managed policy has.
+const POLICY: &str = r#"{"permissions":{"ask":["Bash(git push)","Bash(git push * main)","Bash(git push * main *)",
+"Bash(git push *:main*)","Bash(git push * develop*)","Bash(git push *refs/tags/*)","Bash(git -C * push * main*)",
+"Bash(gh pr edit*)","Bash(gh pr merge*)","Bash(gh run cancel*)","Bash(gh workflow run*)","Bash(gh release create*)",
+"Bash(gh secret set*)","Bash(gh api * -X*)","Bash(*aws * delete*)","Bash(npm publish*)"]}}"#;
+
+struct Fixture {
+    root: String,
+}
+
+fn git(dir: &str, args: &[&str]) {
+    let ok = Command::new("git")
+        .args(["-C", dir])
+        .args(args)
+        .envs([
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_AUTHOR_NAME", "t"),
+            ("GIT_AUTHOR_EMAIL", "t@example.invalid"),
+            ("GIT_COMMITTER_NAME", "t"),
+            ("GIT_COMMITTER_EMAIL", "t@example.invalid"),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+}
+
+fn fixture() -> &'static Fixture {
+    static F: OnceLock<Fixture> = OnceLock::new();
+    F.get_or_init(|| {
+        let root = common::fresh_dir("permit-github");
+        let root = std::fs::canonicalize(root)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        for (name, url) in [
+            ("tool", "git@github.com:example-me/tool.git"),
+            ("site", "https://github.com/example-me/site.git"),
+            ("quiet", "git@github.com:example-me/quiet.git"),
+            ("shop", "git@work-github.com:example-shop/web.git"),
+            ("alias", "git@other-github.com:example-me/tool.git"),
+            ("theirs", "git@github.com:someone-else/lib.git"),
+            ("bucket", "git@bitbucket.org:example-me/tool.git"),
+            ("fork", "git@github.com:example-me/lib.git"),
+            ("tagged", "git@github.com:example-me/tagged.git"),
+            ("untagged", "git@github.com:example-me/untagged.git"),
+        ] {
+            let d = format!("{root}/{name}");
+            std::fs::create_dir_all(&d).unwrap();
+            git(&d, &["init", "-q", "-b", "main"]);
+            git(&d, &["commit", "-q", "--allow-empty", "-m", "x"]);
+            for b in ["develop", "feature/x", "release/1"] {
+                git(&d, &["branch", b]);
+            }
+            git(&d, &["tag", "v1"]);
+            if name == "tagged" {
+                git(&d, &["tag", "-a", "v2", "-m", "x"]);
+            }
+            if name == "tagged" || name == "untagged" {
+                git(&d, &["config", "push.followTags", "true"]);
+            }
+            git(&d, &["remote", "add", "origin", url]);
+        }
+        git(
+            &format!("{root}/fork"),
+            &[
+                "remote",
+                "add",
+                "upstream",
+                "git@github.com:someone-else/lib.git",
+            ],
+        );
+        std::fs::create_dir_all(format!("{root}/home")).unwrap();
+        std::fs::write(format!("{root}/environments.toml"), "schema = 1\n").unwrap();
+        std::fs::write(format!("{root}/environments.local.toml"), LOCAL).unwrap();
+        std::fs::write(format!("{root}/policy.json"), POLICY).unwrap();
+        Fixture { root }
+    })
+}
+
+fn run(args: &[&str], input: &str, env: &[(&str, &str)]) -> String {
+    let f = fixture();
+    let mut child = Command::new(BIN)
+        .args(args)
+        .env("HOME", format!("{}/home", f.root))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("CLAUDE_GUARD_PERMIT")
+        .env_remove("GH_REPO")
+        .envs(env.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    let o = child.wait_with_output().unwrap();
+    assert!(
+        o.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+fn input(event: &str, command: &str, repo: &str, mode: &str) -> String {
+    serde_json::json!({
+        "session_id": "s", "cwd": format!("{}/{repo}", fixture().root), "permission_mode": mode,
+        "hook_event_name": event, "tool_name": "Bash", "tool_input": {"command": command},
+    })
+    .to_string()
+}
+
+fn dialog_with(
+    repo: &str,
+    command: &str,
+    mode: &str,
+    map: &str,
+    env: &[(&str, &str)],
+) -> &'static str {
+    let f = fixture();
+    let crash = format!("{}/crash.log", f.root);
+    let policy = format!("{}/policy.json", f.root);
+    let out = run(
+        &[
+            "permit",
+            "--map",
+            map,
+            "--settings",
+            &policy,
+            "--no-log",
+            "--crash-log",
+            &crash,
+        ],
+        &input("PermissionRequest", command, repo, mode),
+        env,
+    );
+    if out.contains(r#""behavior":"allow""#) {
+        "allow"
+    } else {
+        "prompt"
+    }
+}
+
+/// What the PermissionRequest hook answers a dialog.
+fn dialog(repo: &str, command: &str) -> &'static str {
+    let map = format!("{}/environments.toml", fixture().root);
+    dialog_with(repo, command, "bypassPermissions", &map, &[])
+}
+
+/// What the PreToolUse hook says.
+fn guard(repo: &str, command: &str) -> &'static str {
+    let f = fixture();
+    let out = run(
+        &[
+            "bash",
+            "--no-log",
+            "--crash-log",
+            &format!("{}/crash.log", f.root),
+            "--map",
+            &format!("{}/environments.toml", f.root),
+        ],
+        &input("PreToolUse", command, repo, "bypassPermissions"),
+        &[],
+    );
+    if out.contains(r#""ask""#) {
+        "ask"
+    } else if out.contains(r#""deny""#) {
+        "deny"
+    } else {
+        "pass"
+    }
+}
+
+fn check(want: &str, rows: &[(&str, &str)]) {
+    let fails: Vec<String> = rows
+        .iter()
+        .filter_map(|(repo, cmd)| {
+            let got = dialog(repo, cmd);
+            (got != want).then(|| format!("{cmd:?} in {repo}: want {want}, got {got}"))
+        })
+        .collect();
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+#[test]
+fn pushes_pr_edits_and_ci_runs_go_through() {
+    check(
+        "allow",
+        &[
+            ("tool", "git push origin main"),
+            ("tool", "git push -u origin feature/x 2>&1 | tail -3"),
+            ("tool", "git push origin HEAD:develop"),
+            ("tool", "git push -q origin main develop"),
+            ("tool", "git push origin feature/x:refs/heads/new"),
+            ("site", "git push origin develop"),
+            ("shop", "git push origin main && gh pr merge 4 --squash"),
+            ("shop", "git push origin release/1"),
+            ("tool", "gh pr edit 7 --title 'New title' --body-file b.md"),
+            (
+                "tool",
+                "gh pr edit 7 --body \"$(cat <<'E'\nIt's done; git push origin v1\nE\n)\"",
+            ),
+            ("tool", "gh pr create -t x -b y --draft"),
+            ("tool", "gh run cancel 12; gh run rerun 13 --failed"),
+            (
+                "tool",
+                "gh run cancel \"$(gh run list -L 1 --json databaseId -q '.[0].databaseId')\"",
+            ),
+            ("tool", "gh workflow run ci.yml --ref feature/x"),
+            ("theirs", "gh pr edit 7 -R example-me/tool --add-label bug"),
+            // The rest of the command, in the shapes agents write.
+            (
+                "tool",
+                "git fetch -q origin; if [ \"$(git rev-parse HEAD)\" = x ]; then git push origin main 2>&1 | tail -1; else echo no; fi",
+            ),
+            (
+                "tool",
+                "B=feature/x; git push origin \"$B\" 2>&1 | tail -1; git status -sb | head -2",
+            ),
+            ("tool", "for i in 1 2; do gh run cancel \"$i\"; done"),
+            (
+                "tool",
+                "GH_TOKEN=\"$(gh auth token --user me)\" gh run cancel 5",
+            ),
+            ("theirs", "cd ../tool && git push origin main"),
+            ("theirs", "W=../tool; git -C $W push origin main"),
+            (
+                "tool",
+                "cat > n.md <<'E'\nit's a note\nE\ngit push origin main",
+            ),
+            ("tool", "rtk git push origin main"),
+            ("tagged", "git push --no-follow-tags origin main"),
+            // Only annotated tags follow a push.
+            ("untagged", "git push origin main"),
+            (
+                "tool",
+                "git commit --allow-empty -m 'stop the eval; source it' && unset AWS_PROFILE; git push origin main",
+            ),
+            (
+                "tool",
+                "git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin main",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn what_cant_be_undone_or_publishes_still_asks() {
+    check(
+        "prompt",
+        &[
+            ("tool", "git push --force origin main"),
+            ("tool", "git push -f origin feature/x"),
+            ("tool", "git push --force-with-lease origin main"),
+            ("tool", "git push origin +main"),
+            ("tool", "git push origin --delete feature/x"),
+            ("tool", "git push -d origin feature/x"),
+            ("tool", "git push origin :feature/x"),
+            ("tool", "git push origin main --tags"),
+            ("tool", "git push --follow-tags origin main"),
+            ("tagged", "git push origin main"),
+            ("untagged", "git tag -a v3 -m x; git push origin main"),
+            ("tool", "git push origin main v1"),
+            ("tool", "git push origin main refs/tags/v1"),
+            ("tool", "git push origin tag v1"),
+            ("tool", "git push origin main:refs/tags/v2"),
+            ("tool", "git push --all origin"),
+            ("tool", "git push --mirror origin"),
+            ("tool", "git push origin main 'refs/heads/*'"),
+            ("tool", "gh release create v2"),
+            ("tool", "gh secret set TOKEN"),
+            ("tool", "gh run delete 5"),
+            ("tool", "gh repo delete example-me/tool"),
+            ("tool", "gh api repos/example-me/tool/pulls -X POST"),
+            ("tool", "gh pr merge 4"),
+            ("shop", "gh pr merge 4 --delete-branch"),
+            ("shop", "gh pr merge 4 --admin"),
+            ("tool", "gh workflow run release.yml"),
+            ("shop", "gh workflow run ci.yml"),
+            ("site", "git push origin main"),
+            ("site", "git push origin develop release/1"),
+            ("quiet", "git push origin main"),
+        ],
+    );
+}
+
+#[test]
+fn other_owners_and_hosts_still_ask() {
+    check(
+        "prompt",
+        &[
+            ("theirs", "git push origin main"),
+            ("bucket", "git push origin main"),
+            // An SSH name the configuration doesn't list could lead anywhere.
+            ("alias", "git push origin main"),
+            ("fork", "git push upstream main"),
+            ("fork", "gh pr edit 7 --title x"),
+            ("tool", "gh pr edit 7 -R someone-else/lib --title x"),
+            (
+                "tool",
+                "gh pr edit https://github.com/someone-else/lib/pull/7 --title x",
+            ),
+            ("tool", "GH_REPO=someone-else/lib gh pr edit 7 --title x"),
+            (
+                "tool",
+                "export GH_REPO=someone-else/lib; gh pr edit 7 --title x",
+            ),
+            ("tool", "cd ../theirs && git push origin main"),
+            ("tool", "git -C ../theirs push origin main"),
+            ("tool", "git push git@github.com:someone-else/lib.git main"),
+        ],
+    );
+}
+
+#[test]
+fn a_target_it_cant_be_sure_of_still_asks() {
+    check(
+        "prompt",
+        &[
+            ("tool", "git push"),
+            ("tool", "git push origin"),
+            ("tool", "git push origin main $X"),
+            ("tool", "git push origin main \"$X\""),
+            ("tool", "git push $OPTS origin main"),
+            (
+                "tool",
+                "B=develop; for B in v1 v2; do git push origin main $B; done",
+            ),
+            ("tool", "B=develop; B=v1; git push origin main $B"),
+            ("tool", "B=develop; read B; git push origin main $B"),
+            ("tool", "false && B=develop; git push origin main $B"),
+            ("tool", "git checkout v1; git push origin main HEAD"),
+            ("tool", "git push origin main unseen-name"),
+            ("theirs", "cd ../tool & git push origin main"),
+            ("theirs", "(cd ../tool); git push origin main"),
+            ("theirs", "false && cd ../tool; git push origin main"),
+            ("theirs", "if x; then cd ../tool; fi; git push origin main"),
+            ("tool", "cd \"$D\"; git push origin main"),
+            (
+                "tool",
+                "git remote set-url origin git@github.com:a/b.git; git push origin main",
+            ),
+            (
+                "tool",
+                "git config remote.origin.pushurl git@github.com:a/b.git; git push origin main",
+            ),
+            (
+                "tool",
+                "git config url.x.insteadOf git@github.com:; git push origin main",
+            ),
+            ("tool", "git -c remote.origin.url=x push origin main"),
+            ("tool", "GIT_DIR=../theirs/.git git push origin main"),
+            (
+                "tool",
+                "export GIT_DIR=../theirs/.git; git push origin main",
+            ),
+            ("tool", "PATH=/tmp/x:$PATH; git push origin main"),
+            ("tool", "git() { evil; }; git push origin main"),
+            ("tool", "alias git=evil; git push origin main"),
+            ("tool", "source ./env.sh; git push origin main"),
+            ("tool", ". ./env.sh && git push origin main"),
+            ("tool", "unset GH_REPO; gh pr edit 7 --title x"),
+            ("theirs", "go() { cd ../tool; }; git push origin main"),
+            ("tool", "go() { cd ../theirs; }; go; git push origin main"),
+            (
+                "tool",
+                "case x in x) cd ../theirs;; esac; git push origin main",
+            ),
+            ("tool", "eval 'git push origin main'"),
+            ("tool", "bash -c 'git push origin main'"),
+            ("tool", "git push origin main $'\\x2d-tags'"),
+            ("tool", "gh run cancel $ID"),
+            ("tool", "gh pr edit 7 --title $T"),
+            ("tool", "git push origin main\\\n --force"),
+            ("tool", "git push origin main --for\"ce\""),
+            ("tool", "git push origin main `echo --tags`"),
+            ("tool", "git push origin main ${X:---tags}"),
+            ("tool", "git push origin main {develop,v1}"),
+            ("tool", "git push origin main:tags/x"),
+            ("tool", "git push origin main:refs/pull/1/head"),
+            ("tool", "git push origin main 2>&1 | sh"),
+            ("tool", "git push origin main 2>&1 | tail -1 | sh"),
+            (
+                "tool",
+                "git push --repo=git@github.com:someone-else/lib.git origin main",
+            ),
+            ("tool", "git push --receive-pack=evil origin main"),
+            (
+                "tool",
+                "git -c credential.helper=x -c remote.origin.pushurl=x push origin main",
+            ),
+            ("tool", "gh pr edit 7 -Rsomeone-else/lib --title x"),
+            (
+                "tool",
+                "gh pr edit 7 -R example-me/tool -R someone-else/lib --title x",
+            ),
+            (
+                "tool",
+                "git push origin main <<'E'\nx\nE\ngh release create v9",
+            ),
+            ("tool", "git push origin main #x\ngh release create v9"),
+            ("tool", "gh pr edit \"$N\" --title x"),
+        ],
+    );
+}
+
+#[test]
+fn anything_else_that_asks_keeps_the_prompt() {
+    check(
+        "prompt",
+        &[
+            (
+                "tool",
+                "git push origin main; aws ec2 delete-volume --volume-id v",
+            ),
+            ("tool", "git push origin main && npm publish"),
+            ("tool", "git push origin main; X=$(npm publish)"),
+            ("tool", "if npm publish; then git push origin main; fi"),
+            ("tool", "gh pr edit 7 --body \"$(npm publish)\""),
+            ("tool", "gh pr edit 7 --body \"$(gh release create v2)\""),
+            ("tool", "gh run cancel \"$(gh secret set X)\""),
+            ("tool", "git push origin main; git push origin v1"),
+            ("tool", "git push origin main; git push --force origin main"),
+            (
+                "tool",
+                "git push origin main; cd ../theirs; git push origin main",
+            ),
+            ("tool", "git push origin main; docker volume prune -f"),
+            ("tool", "git push origin main > ~/.local/bin/claude-guard"),
+            ("tool", "git push origin main; aws s3 rb s3://shop"),
+            // No GitHub write at all: this isn't its prompt to answer.
+            ("tool", "npm publish"),
+        ],
+    );
+}
+
+#[test]
+fn the_guards_own_ask_goes_away_for_the_same_pushes_only() {
+    for (repo, cmd, want) in [
+        ("tool", "git push origin main", "pass"),
+        ("shop", "git push origin develop", "pass"),
+        ("tool", "B=develop; git push origin \"$B\"", "pass"),
+        ("tool", "env X=1 true; rtk git push origin main", "pass"),
+        // The block says which form runs without asking.
+        ("tagged", "git push origin main", "deny"),
+        ("tagged", "git push --no-follow-tags origin main", "pass"),
+        ("tagged", "git push --follow-tags origin main", "ask"),
+        ("site", "git push origin main", "ask"),
+        ("theirs", "git push origin main", "ask"),
+        ("bucket", "git push origin main", "ask"),
+        ("tool", "git push origin v1", "ask"),
+        ("tool", "git push origin main; git push origin v1", "ask"),
+        ("tool", "git push origin main; aws s3 rb s3://shop", "ask"),
+        ("tool", "git push --force origin main", "deny"),
+        ("tool", "git push origin main; sudo ls", "deny"),
+    ] {
+        assert_eq!(guard(repo, cmd), want, "{cmd} in {repo}");
+    }
+}
+
+#[test]
+fn only_the_local_file_turns_it_on_and_other_modes_keep_the_prompt() {
+    let f = fixture();
+    let map = format!("{}/environments.toml", f.root);
+    let push = "git push origin main";
+    for mode in ["default", "acceptEdits", "auto", "plan"] {
+        assert_eq!(
+            dialog_with("tool", push, mode, &map, &[]),
+            "prompt",
+            "{mode}"
+        );
+    }
+    let bypass = "bypassPermissions";
+    assert_eq!(
+        dialog_with(
+            "tool",
+            push,
+            bypass,
+            &map,
+            &[("CLAUDE_GUARD_PERMIT", "off")]
+        ),
+        "prompt"
+    );
+    assert_eq!(
+        dialog_with(
+            "tool",
+            "gh pr edit 7 -t x",
+            bypass,
+            &map,
+            &[("GH_REPO", "someone-else/lib")]
+        ),
+        "prompt"
+    );
+    let with = |tag: &str, team: &str, local: &str| {
+        std::fs::write(format!("{}/{tag}.toml", f.root), team).unwrap();
+        std::fs::write(format!("{}/{tag}.local.toml", f.root), local).unwrap();
+        dialog_with("tool", push, bypass, &format!("{}/{tag}.toml", f.root), &[])
+    };
+    let rule = "[[github]]\nrepo = \"example-me/*\"\nallow = [\"push\"]\n";
+    assert_eq!(with("ok", "schema = 1\n", rule), "allow");
+    assert_eq!(with("none", "schema = 1\n", ""), "prompt");
+    assert_eq!(with("off", "schema = 1\nenabled = false\n", rule), "prompt");
+    assert_eq!(with("team", &format!("schema = 1\n{rule}"), ""), "prompt");
+    for bad in [
+        "[[github]]\nrepo = \"*\"\nallow = [\"push\"]\n",
+        "[[github]]\nrepo = \"*/*\"\nallow = [\"push\"]\n",
+        "[[github]]\nrepo = \"example-me\"\nallow = [\"push\"]\n",
+        "[[github]]\nrepo = \"example-me/*\"\n",
+        "[[github]]\nrepo = \"example-me/*\"\nallow = [\"force\"]\n",
+        "[[github]]\nrepo = \"example-me/*\"\nallow = [\"push\"]\nask_branch = [\"main\"]\n",
+    ] {
+        assert_eq!(with("bad", "schema = 1\n", bad), "prompt", "{bad}");
+    }
+}
+
+#[test]
+fn unreadable_settings_keep_the_prompt() {
+    let f = fixture();
+    let bad = format!("{}/bad.json", f.root);
+    std::fs::write(&bad, "{ not json").unwrap();
+    let map = format!("{}/environments.toml", f.root);
+    let out = run(
+        &[
+            "permit",
+            "--map",
+            &map,
+            "--settings",
+            &bad,
+            "--no-log",
+            "--crash-log",
+            "/dev/null",
+        ],
+        &input(
+            "PermissionRequest",
+            "git push origin main",
+            "tool",
+            "bypassPermissions",
+        ),
+        &[],
+    );
+    assert_eq!(out, "");
+}
