@@ -64,8 +64,8 @@
 //!   - code downloaded and run in the same command (`curl … | sh`, saved, unpacked or captured and then run,
 //!     `fetch().then(eval)`), decoded or clipboard content run (`base64 -d | sh`, `eval "$(pbpaste)"`), and hidden
 //!     Unicode characters (bidi controls; zero-width ones outside quotes) (`unseen`); printing a secret-looking
-//!     variable (`fetch_env`); a script the command writes with sed, awk, cp, tee, `git show` or `sed -i` and then
-//!     runs, since its text is unknown until it runs (`unread_script_ask`); a push, cloud write or deploy behind a
+//!     variable (`fetch_env`); a script on disk that writes another with sed, awk, cp, tee, `git show` or `sed -i`
+//!     and then runs it (`unread_script`; a command that does so itself is blocked, with the way to split it); a push, cloud write or deploy behind a
 //!     wrapper or in a string it runs, which Claude Code's own ask rules miss (`wrapped_writes`);
 //!   - database commands that lose data: SQL `DROP`, `TRUNCATE`, `DELETE` with no or an always-true `WHERE` and
 //!     `ALTER TABLE … DROP COLUMN` read from a client's arguments, stdin and `.sql` files, Mongo `dropDatabase()` and
@@ -327,6 +327,12 @@ const MAX_CHECK_TIME: std::time::Duration = std::time::Duration::from_secs(10);
 thread_local! {
     /// The first approval reason a rule noted in this hook call (`note_ask`): the verdict is "ask" when no rule blocks.
     static ASK: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// A script the command writes unread and runs, which it can do in two commands (`unread_script`): blocked with that
+    /// advice, unless `FOREIGN`.
+    static SPLIT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// A rule noted that the command runs code from outside it (downloaded, decoded or clipboard content). Splitting such
+    /// a command would lose the approval, so it asks.
+    static FOREIGN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static STARTED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
     /// What any piece of this check moved or linked into temp from outside it (`moved_in`), for deletes in every
@@ -3659,15 +3665,20 @@ fn scripts_run(
 pub(crate) const UNREAD_SCRIPT_REASON: &str =
     "runs a script it writes in a way the guard can't follow";
 
+const SPLIT_ADVICE: &str = "Write it first and run it in a second command, so the guard can read it, or write it with a heredoc.";
+const UNSPLIT_ADVICE: &str = "Approve if you know what it will hold.";
+
 /// A script the command runs after writing it with something other than `echo`/`printf` or a heredoc (`sed -n
 /// 1,9p doc.md > x.sh`, `awk … > x.sh`, `cp a x.sh`, `sed -i`, `tee`): the guard can't know what it will hold, and
 /// a copy already on disk may be stale. `runs`: the files the command runs (as written). `heredocs`: the files its
-/// heredocs write. Rust only.
-fn unread_script_ask(
+/// heredocs write. Also whether the command can be split in two, so it's blocked with that advice instead of asking:
+/// not inside a script already on disk, nor when the writer is a bare redirect (conflict markers in a quoted search
+/// pattern read as one). Rust only.
+fn unread_script(
     raw_segs: &[Vec<String>],
     heredocs: &[(String, String)],
     runs: &[String],
-) -> Option<String> {
+) -> Option<(String, bool)> {
     let mut unread: Vec<(String, String)> = Vec::new();
     for rs in raw_segs {
         if printed_to_file(rs).is_some() {
@@ -3687,8 +3698,11 @@ fn unread_script_ask(
             .find(|(w, _)| same_path(w, f))
             .map(|(_, v)| (f.clone(), v.clone()))
     })?;
-    Some(format!(
-        "{UNREAD_SCRIPT_REASON} ({file}, written by {writer}). Approve if you know what it will hold; otherwise write it first and run it in a second command, or write it with a heredoc."
+    let splits = !scripts::inside() && !ssm::server_mode() && !writer.starts_with(['<', '>', '&']);
+    let advice = if splits { SPLIT_ADVICE } else { UNSPLIT_ADVICE };
+    Some((
+        format!("{UNREAD_SCRIPT_REASON} ({file}, written by {writer}). {advice}"),
+        splits,
     ))
 }
 
@@ -4309,6 +4323,8 @@ fn check_from_top(command: &str, cwd: &Cwd) -> Result<Option<String>, Crash> {
         CHECKS.with(|c| c.set(0));
         SCRIPTS_CLEAN.with(|c| c.borrow_mut().clear());
         ASK.with(|a| a.borrow_mut().take());
+        SPLIT.with(|s| s.borrow_mut().take());
+        FOREIGN.with(|f| f.set(false));
         git_rules::reset();
         secrets::reset();
     }
@@ -4559,7 +4575,10 @@ fn check_mode(
             .chain(disk.iter().map(|(f, ..)| f.clone()))
             .chain(scripts::built_from_files(&command))
             .collect();
-        if let Some(r) = unread_script_ask(&raw_segs, &heredocs, &runs) {
+        if let Some((r, splits)) = unread_script(&raw_segs, &heredocs, &runs) {
+            if splits {
+                SPLIT.with(|s| *s.borrow_mut() = Some(r.clone()));
+            }
             note_ask(r);
         }
         // A push, cloud write or deploy behind a wrapper or in a string it runs: Claude Code's ask rules miss those.
@@ -5321,6 +5340,9 @@ fn note_ask(reason: String) {
     if !ssm::applies(rule_of(&reason)) {
         return;
     }
+    if matches!(rule_of(&reason), "remote-script" | "hidden-payload") {
+        FOREIGN.with(|f| f.set(true));
+    }
     ASK.with(|a| {
         let mut a = a.borrow_mut();
         if a.is_none() {
@@ -5667,9 +5689,18 @@ pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
             };
         }
     }
+    if let Some(reason) = SPLIT.with(|s| s.borrow_mut().take()) {
+        if !FOREIGN.with(|f| f.get()) {
+            return Verdict::Deny {
+                reason: format!("claude-guard bash: {reason}"),
+                crash: false,
+            };
+        }
+    }
     // No rule blocked: a noted approval reason makes Claude Code ask. A subagent's call (`agent_id` set) blocks
     // instead: its dialog pops up in the main screen with Yes preselected and can take a keystroke meant elsewhere.
     if let Some(reason) = ASK.with(|a| a.borrow_mut().take()) {
+        let reason = reason.replace(SPLIT_ADVICE, UNSPLIT_ADVICE);
         let subagent = matches!(obj.get("agent_id"), Some(Value::String(id)) if !id.is_empty());
         if subagent {
             return Verdict::Deny {

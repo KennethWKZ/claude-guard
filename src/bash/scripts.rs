@@ -46,6 +46,11 @@ pub(super) fn enter(path: &Path) -> bool {
     OPEN.with(|o| o.borrow_mut().insert(path.to_path_buf()))
 }
 
+/// The text being checked comes from a script on disk, not from the command itself.
+pub(super) fn inside() -> bool {
+    OPEN.with(|o| !o.borrow().is_empty())
+}
+
 pub(super) fn leave(path: &Path) {
     OPEN.with(|o| {
         o.borrow_mut().remove(path);

@@ -5,7 +5,7 @@
 //!
 //! What counts as a write: `git push` (also after `-C DIR`, `-c k=v`, `--git-dir=…`); `aws SERVICE OP` where OP starts
 //! with a write verb (create, delete, put, update, terminate, start, run, send, invoke, …), the data and secret reads
-//! the managed policy also asks for (get-object, get-secret-value, get-parameter, scan, query, assume-role,
+//! the managed policy also asks for (get-object, get-secret-value, get-parameter, assume-role,
 //! get-login, decrypt, generate-data-key), `aws s3 cp|mv|rm|sync|mb|rb|presign` and `aws configure`; Terraform,
 //! Terragrunt and OpenTofu apply, destroy, import, state, taint, untaint, force-unlock, show, output, console and
 //! `workspace delete` (also under `run-all`/`run`); Serverless deploy, remove, invoke, rollback, create-cert,
@@ -78,8 +78,6 @@ const AWS_VERBS: &[&str] = &[
     "get-secret-value",
     "get-parameter",
     "get-object",
-    "scan",
-    "query",
 ];
 const AWS_S3: &[&str] = &["cp", "mv", "rm", "sync", "mb", "rb", "presign"];
 /// AWS CLI global options that take a value.
@@ -519,6 +517,9 @@ mod tests {
             "aws-vault exec prod -- aws s3 ls",
             "timeout 9 aws ec2 describe-instances",
             "timeout 9 aws logs filter-log-events --log-group-name g",
+            "rtk bypass aws dynamodb query --table-name t",
+            "env AWS_PROFILE=x aws dynamodb scan --table-name t",
+            "bash -c 'aws dynamodb scan --table-name t'",
             "npx sls print",
             "npx sls invoke local -f fn",
             "pnpm exec terraform plan",
