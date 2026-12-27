@@ -10,7 +10,7 @@ elsewhere. About 310 of one week's 685 push and `gh` prompts were for GitHub rep
 ## Decision
 
 `[[github]]` entries in `environments.local.toml` name an owner or repository and what runs there without asking: `push`,
-`pr`, `run` (and workflows by file name) and `merge`. Nothing is built in, and the team map can't set it.
+`pr`, `run` (and workflows by file name), `merge`, `close`, `review` and `issue`. Nothing is built in, and the team map can't set it.
 
 A command usually does more than the write. Each write is read strictly, proved against the entries, and taken out. The
 rest is then judged as if the write weren't there, by `claude-guard bash` and by every ask rule the session obeys. The
@@ -19,7 +19,8 @@ from a rule; in other modes it could be about any part of the command.
 
 Tags, releases, force pushes, deletes, secrets, repository settings and `gh api` writes have no setting, so they always ask.
 
-Subagents get none of this unless an entry names actions for them in `subagents`, a part of `allow` that can't hold
+A subagent never merges a pull request: the bash guard blocks it whatever the entries say, since a dialog from a subagent
+can be answered by a stray key. Subagents get none of this unless an entry names actions for them in `subagents`, a part of `allow` that can't hold
 `merge`. Nobody watches a subagent, and text it reads can steer it, so its pushes have two more limits: no change to a file
 that decides what a push starts, since workflows run with the repository's secrets, and nothing beside the push that could
 add a commit after the hook has looked.

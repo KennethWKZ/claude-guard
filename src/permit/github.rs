@@ -1,5 +1,5 @@
 //! GitHub writes that run without a prompt, from the `[[github]]` entries of `environments.local.toml`: branch pushes,
-//! PR edits and merges, CI reruns and cancels, and named workflows, per owner or repository
+//! PR edits, reviews, closes and merges, issues, CI reruns and cancels, and named workflows, per owner or repository
 //! (docs/adr/0014-github-writes-by-owner.md).
 //!
 //! A command often does more than the write, so it isn't approved whole. Each write is read strictly and proved against
@@ -11,11 +11,17 @@ use super::map::Map;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/// What an entry can allow, as `parse` reads it.
+pub const ACTIONS: &str = "push, pr, merge, close, review, issue or run";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Push,
     Pr,
     Merge,
+    Close,
+    Review,
+    Issue,
     Run,
 }
 
@@ -25,6 +31,9 @@ impl Action {
             "push" => Action::Push,
             "pr" => Action::Pr,
             "merge" => Action::Merge,
+            "close" => Action::Close,
+            "review" => Action::Review,
+            "issue" => Action::Issue,
             "run" => Action::Run,
             _ => return None,
         })
@@ -116,6 +125,84 @@ const GH: &[Gh] = &[
     ("pr", "ready", Action::Pr, &[], &["--undo"]),
     ("pr", "reopen", Action::Pr, &["-c", "--comment"], &[]),
     ("pr", "update-branch", Action::Pr, &[], &[]),
+    ("pr", "close", Action::Close, &["-c", "--comment"], &[]),
+    (
+        "pr",
+        "review",
+        Action::Review,
+        &["-b", "--body", "-F", "--body-file"],
+        &[
+            "-a",
+            "--approve",
+            "-c",
+            "--comment",
+            "-r",
+            "--request-changes",
+        ],
+    ),
+    (
+        "issue",
+        "create",
+        Action::Issue,
+        &[
+            "-t",
+            "--title",
+            "-b",
+            "--body",
+            "-F",
+            "--body-file",
+            "-a",
+            "--assignee",
+            "-l",
+            "--label",
+            "-m",
+            "--milestone",
+            "-p",
+            "--project",
+            "-T",
+            "--template",
+            "--type",
+        ],
+        &[],
+    ),
+    (
+        "issue",
+        "edit",
+        Action::Issue,
+        &[
+            "-t",
+            "--title",
+            "-b",
+            "--body",
+            "-F",
+            "--body-file",
+            "-m",
+            "--milestone",
+            "--add-assignee",
+            "--remove-assignee",
+            "--add-label",
+            "--remove-label",
+            "--add-project",
+            "--remove-project",
+            "--type",
+        ],
+        &["--remove-milestone", "--remove-type"],
+    ),
+    (
+        "issue",
+        "comment",
+        Action::Issue,
+        &["-b", "--body", "-F", "--body-file"],
+        &["--edit-last", "--create-if-none"],
+    ),
+    (
+        "issue",
+        "close",
+        Action::Issue,
+        &["-c", "--comment", "-r", "--reason"],
+        &[],
+    ),
+    ("issue", "reopen", Action::Issue, &["-c", "--comment"], &[]),
     (
         "pr",
         "merge",
@@ -221,7 +308,7 @@ const GIT_READS: &[&str] = &[
 /// Why a push that is otherwise fine asks: the bash hook tells the agent how to send it instead.
 pub const FOLLOWS_TAGS: &str = "git's push.followTags would send tags with it";
 static WRITE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"\bgit\b[^;&|\n]*\bpush\b|\bgh\s+(?:pr|run|workflow)\s").unwrap()
+    regex::Regex::new(r"\bgit\b[^;&|\n]*\bpush\b|\bgh\s+(?:pr|issue|run|workflow)\s").unwrap()
 });
 static MAKES_TAGS: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r"\bgit\b[^;&|\n]*\btag\b").unwrap());

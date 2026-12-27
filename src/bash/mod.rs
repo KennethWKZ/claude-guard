@@ -330,6 +330,8 @@ thread_local! {
     /// A script the command writes unread and runs, which it can do in two commands (`unread_script`): blocked with that
     /// advice, unless `FOREIGN`.
     static SPLIT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// What in the command merges a pull request (`ops::merges`): blocked for a subagent.
+    static MERGES: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// A rule noted that the command runs code from outside it (downloaded, decoded or clipboard content). Splitting such
     /// a command would lose the approval, so it asks.
     static FOREIGN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -3665,6 +3667,7 @@ fn scripts_run(
 pub(crate) const UNREAD_SCRIPT_REASON: &str =
     "runs a script it writes in a way the guard can't follow";
 
+pub(crate) const MERGE_REASON: &str = "a subagent doesn't merge pull requests";
 const SPLIT_ADVICE: &str = "Write it first and run it in a second command, so the guard can read it, or write it with a heredoc.";
 const UNSPLIT_ADVICE: &str = "Approve if you know what it will hold.";
 
@@ -4325,6 +4328,7 @@ fn check_from_top(command: &str, cwd: &Cwd) -> Result<Option<String>, Crash> {
         ASK.with(|a| a.borrow_mut().take());
         SPLIT.with(|s| s.borrow_mut().take());
         FOREIGN.with(|f| f.set(false));
+        MERGES.with(|m| m.borrow_mut().take());
         git_rules::reset();
         secrets::reset();
     }
@@ -5025,6 +5029,9 @@ fn check_mode(
         block!(r);
     }
     // Repository deletes, unpublishes, shutdowns (`ops`) and SSM commands with a user (`ssm`) block.
+    if let Some(what) = ops::merges(&segs_seps) {
+        MERGES.with(|m| *m.borrow_mut() = Some(what));
+    }
     if let Some(r) = ops::block(&segs_seps, &command)
         .or_else(|| segs_seps.iter().find_map(|(seg, _)| ssm::user_block(seg)))
         .or_else(|| {
@@ -5425,6 +5432,8 @@ pub fn rule_of(reason: &str) -> &'static str {
         "remote-script"
     } else if r.starts_with(unseen::HIDDEN_REASON) {
         "hidden-payload"
+    } else if r.starts_with(MERGE_REASON) {
+        "subagent-merge"
     } else if r.starts_with(UNREAD_SCRIPT_REASON) {
         "unread-script"
     } else if r.starts_with(git_rules::PUSH_DELETE_REASON) {
@@ -5688,6 +5697,14 @@ pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
                 crash: false,
             };
         }
+    }
+    if let Some(what) = MERGES.with(|m| m.borrow_mut().take()).filter(|_| subagent) {
+        return Verdict::Deny {
+            reason: format!(
+                "claude-guard bash: {MERGE_REASON} ({what}). Report that it's ready; the main session decides on the merge."
+            ),
+            crash: false,
+        };
     }
     if let Some(reason) = SPLIT.with(|s| s.borrow_mut().take()) {
         if !FOREIGN.with(|f| f.get()) {

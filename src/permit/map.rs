@@ -435,7 +435,8 @@ fn github_rule(t: &Table) -> Result<GithubRule, String> {
         list(k)?
             .iter()
             .map(|a| {
-                Action::parse(a).ok_or_else(|| format!("{k}: {a:?} is not push, pr, merge or run"))
+                Action::parse(a)
+                    .ok_or_else(|| format!("{k}: {a:?} is not {}", super::github::ACTIONS))
             })
             .collect()
     };

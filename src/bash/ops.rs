@@ -515,6 +515,49 @@ fn hosted(seg: &[String]) -> Option<Hosted> {
     }
 }
 
+/// What merges a pull request: `gh|gh-axi pr merge`, `glab mr merge`, and the same through `gh api` and GraphQL.
+pub(super) fn merges(segs: &[(Vec<String>, String)]) -> Option<String> {
+    segs.iter().find_map(|(seg, _)| {
+        let tool = verb(seg);
+        if !matches!(tool, "gh" | "gh-axi" | "glab") {
+            return None;
+        }
+        let (pos, vals) = pflag(&seg[1..], GH_SHORT_VAL, GH_LONG_VAL);
+        if asks_help(&vals, &["help", "h"]) {
+            return None;
+        }
+        match pos.as_slice() {
+            ["pr" | "mr", "merge", ..] => Some(format!("{tool} {} merge", pos[0])),
+            ["api", "graphql", ..] => vals
+                .iter()
+                .any(|(_, v)| {
+                    let v = v.to_ascii_lowercase();
+                    v.contains("mergepullrequest")
+                        || v.contains("pullrequestautomerge")
+                        || v.contains("enqueuepullrequest")
+                })
+                .then(|| format!("{tool} api graphql")),
+            ["api", endpoint, ..] => {
+                let method = vals.iter().rev().find(|(k, _)| k == "X" || k == "method");
+                let sends = vals.iter().any(|(k, _)| {
+                    matches!(k.as_str(), "f" | "F" | "field" | "raw-field" | "input")
+                });
+                if method.map_or(!sends, |(_, m)| m.eq_ignore_ascii_case("GET")) {
+                    return None;
+                }
+                let parts = api_path(endpoint);
+                let p: Vec<&str> = parts.iter().map(String::as_str).collect();
+                matches!(
+                    p.as_slice(),
+                    ["repos", _, _, "pulls", _, "merge"] | ["repos", _, _, "merges"]
+                )
+                .then(|| format!("{tool} api {endpoint}"))
+            }
+            _ => None,
+        }
+    })
+}
+
 /// `gh|glab api` with method DELETE: the repository itself, other data, or a branch (allowed).
 fn api_delete(tool: &str, pos: &[&str], vals: &[(String, String)]) -> Option<Hosted> {
     let method = vals

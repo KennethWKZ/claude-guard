@@ -29,13 +29,13 @@ workflows = ["ci.yml"]
 
 [[github]]
 repo = "example-shop/*"
-allow = ["push", "pr", "run", "merge"]
+allow = ["push", "pr", "run", "merge", "close", "issue", "review"]
 "#;
 
 /// The kinds of rule a managed policy has.
 const POLICY: &str = r#"{"permissions":{"ask":["Bash(git push)","Bash(git push * main)","Bash(git push * main *)",
 "Bash(git push *:main*)","Bash(git push * develop*)","Bash(git push *refs/tags/*)","Bash(git -C * push * main*)",
-"Bash(gh pr edit*)","Bash(gh pr merge*)","Bash(gh run cancel*)","Bash(gh workflow run*)","Bash(gh release create*)",
+"Bash(gh pr edit*)","Bash(gh pr merge*)","Bash(gh pr close*)","Bash(gh pr review*)","Bash(gh issue create*)","Bash(gh issue edit*)","Bash(gh issue comment*)","Bash(gh issue close*)","Bash(gh issue reopen*)","Bash(gh run cancel*)","Bash(gh workflow run*)","Bash(gh release create*)",
 "Bash(gh secret set*)","Bash(gh api * -X*)","Bash(*aws * delete*)","Bash(npm publish*)"]}}"#;
 
 struct Fixture {
@@ -580,6 +580,55 @@ fn unreadable_settings_keep_the_prompt() {
     assert_eq!(out, "");
 }
 
+#[test]
+fn closing_reviewing_and_issues_are_options_of_their_own() {
+    let rows = [
+        "gh pr close 4",
+        "gh pr close 4 --comment 'replaced by 5'",
+        "gh issue create --title x --body y --label bug",
+        "gh issue edit 9 --add-label bug --remove-milestone",
+        "gh issue comment 9 --body-file n.md",
+        "gh issue close 9 --reason completed; gh issue reopen 9",
+        "gh pr review 4 --approve",
+        "gh pr review 4 --request-changes --body 'see the notes'",
+        "gh issue comment 9 -b x; gh issue list; git push origin main",
+    ];
+    // The shop's entry names both; the other one has only push, pr and run.
+    check("allow", &rows.map(|c| ("shop", c)));
+    check("prompt", &rows.map(|c| ("tool", c)));
+    check(
+        "prompt",
+        &[
+            ("shop", "gh pr close 4 --delete-branch"),
+            ("shop", "gh pr close 4 -d"),
+            ("shop", "gh issue delete 9 --yes"),
+            ("shop", "gh issue comment 9 --delete-last"),
+            ("shop", "gh issue transfer 9 example-shop/other"),
+            ("shop", "gh issue lock 9"),
+            ("shop", "gh pr review 4 --approve -R someone-else/lib"),
+            (
+                "shop",
+                "gh issue create -R someone-else/lib --title x --body y",
+            ),
+            (
+                "shop",
+                "gh issue comment https://github.com/someone-else/lib/issues/9 -b x",
+            ),
+            (
+                "shop",
+                "gh issue create --title x --body \"$(npm publish)\"",
+            ),
+            ("theirs", "gh issue create --title x --body y"),
+        ],
+    );
+    let entry = "[[github]]\nrepo = \"example-me/*\"\nallow = [\"close\", \"issue\"]\nsubagents = [\"issue\"]\n";
+    assert_eq!(
+        subagent("iss", entry, "tool", "gh issue create -t x -b y").0,
+        "allow"
+    );
+    assert_eq!(subagent("iss", entry, "tool", "gh pr close 4").0, "prompt");
+}
+
 /// What a subagent's call gets: the dialog hook's answer, and the bash hook's.
 fn subagent(tag: &str, entry: &str, repo: &str, command: &str) -> (&'static str, &'static str) {
     let f = fixture();
@@ -647,7 +696,7 @@ fn subagents_get_nothing_until_an_entry_names_it() {
         (PR_ONLY, "gh pr edit 7 --title x", ("allow", "pass")),
         (PR_ONLY, "git push origin main", ("prompt", "deny")),
         (PR_ONLY, "gh run cancel 5", ("prompt", "pass")),
-        (PR_ONLY, "gh pr merge 7 --squash", ("prompt", "pass")),
+        (PR_ONLY, "gh pr merge 7 --squash", ("prompt", "deny")),
         (
             PR_ONLY,
             "gh pr edit 7 --title x; gh run cancel 5",

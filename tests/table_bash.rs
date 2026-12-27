@@ -5918,6 +5918,71 @@ fn git_rules_check_the_working_tree() {
     );
 }
 
+/// A subagent merges no pull request, whatever the settings or the GitHub entries say; the main session's merge is left
+/// to the ask rules.
+#[test]
+fn subagents_never_merge() {
+    let dir = format!("{}/cg-subagent-merge-{}", tmpdir(), std::process::id());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(format!("{dir}/m.sh"), "#!/bin/sh\ngh pr merge 4 --squash\n").unwrap();
+    let verdict = |cmd: &str, agent: bool| {
+        let mut v =
+            serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": dir});
+        if agent {
+            v["agent_id"] = serde_json::json!("a1");
+        }
+        run(&["bash"], &v.to_string()).stdout
+    };
+    let mut fails = Vec::new();
+    for cmd in [
+        "gh pr merge 4",
+        "gh pr merge 4 --auto --squash -R example-org/app",
+        "gh -R example-org/app pr merge 4",
+        "gh-axi pr merge 4",
+        "rtk gh pr merge 4",
+        "GH_TOKEN=x gh pr merge 4",
+        "git status && gh pr merge 4 2>&1 | tail -1",
+        "if true; then gh pr merge 4; fi",
+        "bash -c 'gh pr merge 4'",
+        "echo \"$(gh pr merge 4)\"",
+        "echo 4 | xargs gh pr merge",
+        "bash m.sh",
+        "bash <<'E'\ngh pr merge 4\nE",
+        "gh api -X PUT repos/example-org/app/pulls/4/merge",
+        "gh api repos/example-org/app/pulls/4/merge --method put -f merge_method=squash",
+        "gh api repos/example-org/app/merges -f base=main -f head=x",
+        "gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"x\"}) { clientMutationId } }'",
+        "gh api graphql -f query='mutation { enablePullRequestAutoMerge(input: {}) { clientMutationId } }'",
+        "glab mr merge 4",
+    ] {
+        let out = verdict(cmd, true);
+        if !(out.contains("\"deny\"") && out.contains("a subagent doesn't merge")) {
+            fails.push(format!("subagent {cmd:?}: {}", out.trim()));
+        }
+        if verdict(cmd, false).contains("doesn't merge") {
+            fails.push(format!("main {cmd:?}"));
+        }
+    }
+    for cmd in [
+        "gh pr view 4",
+        "gh pr merge --help",
+        "gh pr checks 4",
+        "gh pr edit 4 --title 'gh pr merge 4'",
+        "git commit -m 'gh pr merge 4 is next'",
+        "cat > n.md <<'E'\ngh pr merge 4\nE",
+        "gh api repos/example-org/app/pulls/4/merge",
+        "gh api repos/example-org/app/pulls/4",
+        "git merge origin/develop",
+    ] {
+        let out = verdict(cmd, true);
+        if !out.trim().is_empty() {
+            fails.push(format!("subagent {cmd:?} should pass: {}", out.trim()));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
 /// An ask from a subagent's call (`agent_id` set) blocks instead; the main loop still asks.
 #[test]
 fn subagent_ask_blocks() {
