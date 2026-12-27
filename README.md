@@ -139,7 +139,8 @@ and rotate at 5 MB):
 `claude-guard asks [--days N] [--list]` reports the approval prompts answered in Claude Code over the last N days
 (default 30) by cause (claude-guard, the managed policy with its matching `Bash(…)` ask rules, project settings,
 Claude Code's own safety check), from the session transcripts under `~/.claude/projects`, plus the asks and blocks
-in `bash.log`. `--list` prints every prompt, its command masked as in `bash.log`.
+in `bash.log`. `--list` prints every prompt, its command masked as in `bash.log`. A policy rule that starts with `*` is matched
+against the whole command without heredoc bodies, any other against each simple command, as Claude Code appears to do.
 
 A hook prints nothing to stderr on a panic, since its message could quote the command or a file. A panic inside a hook's checks is caught and handled as that hook's error; one anywhere else (startup, reading stdin, printing the verdict) ends the hook with exit code 101.
 

@@ -2,7 +2,7 @@
 //! last N days and what raised them. Claude Code's transcripts record every prompt the person answered with its
 //! cause (`permissionDecision.reasonCode`: a hook, the managed policy, project settings, a built-in safety check);
 //! the bash decision log adds which claude-guard rule asked or blocked. Managed-policy prompts are matched to the
-//! policy's `Bash(…)` ask rules. Commands are shown as the decision log keeps them (`redact::command`).
+//! policy's `Bash(…)` ask rules (`matched_rules`). Commands are shown as the decision log keeps them (`redact::command`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -145,12 +145,21 @@ fn simple_commands(command: &str, depth: usize, out: &mut Vec<String>) {
     flush(&mut cur);
 }
 
+/// The rules `command` matches as Claude Code matches them (seen in transcripts, not documented): one that starts with
+/// `*` against the whole command without heredoc bodies, any other against each simple command.
 fn matched_rules(command: &str, rules: &[(String, Regex)]) -> Vec<String> {
     let mut parts = Vec::new();
     simple_commands(command, 0, &mut parts);
+    let whole = crate::shell_words::heredocs(command, None, &|_| false);
     rules
         .iter()
-        .filter(|(_, rx)| parts.iter().any(|p| rx.is_match(p)))
+        .filter(|(p, rx)| {
+            if p.starts_with('*') {
+                rx.is_match(&whole)
+            } else {
+                parts.iter().any(|c| rx.is_match(c))
+            }
+        })
         .map(|(p, _)| p.clone())
         .collect()
 }
@@ -270,7 +279,7 @@ fn prompts(o: &Options, cutoff: &str, rules: &[(String, Regex)]) -> Vec<Prompt> 
             };
             if cause == "intune policy" && matched.is_empty() && tool == "Bash" {
                 matched.push(
-                    "(no rule in today's policy matches: the policy may have changed since)".into(),
+                    "(no rule in today's policy matches: the policy may have changed since, or Claude Code read the command differently)".into(),
                 );
             }
             out.push(Prompt {
@@ -490,6 +499,32 @@ mod tests {
             vec!["git push:*".to_string()]
         );
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn leading_star_rules_match_the_whole_command_without_heredoc_bodies() {
+        let rule = |p: &str| {
+            let rx = regex::escape(p).replace(r"\*", ".*");
+            (p.to_string(), Regex::new(&format!("(?s)^{rx}$")).unwrap())
+        };
+        let rules = [rule("aws * set*"), rule("*aws * set*")];
+        let star = vec!["*aws * set*".to_string()];
+        for c in [
+            // The words sit in two commands, so only the rule that starts with `*` sees both.
+            "aws s3 ls s3://b | jq .x; echo set",
+            "aws sts get-caller-identity\nnode x.js set-up",
+            "cat > n.md <<EOF\nbody\nEOF\naws s3 ls; echo set",
+        ] {
+            assert_eq!(matched_rules(c, &rules), star, "{c}");
+        }
+        assert_eq!(matched_rules("aws x set-y", &rules).len(), 2);
+        for c in [
+            "aws s3 ls; cat > n.md <<'EOF'\necho set\nEOF",
+            "cat > n.md <<-EOF\n\taws s3 ls set\n\tEOF\ngit status",
+            "aws s3 ls; echo reset",
+        ] {
+            assert!(!matched_rules(c, &rules).contains(&star[0]), "{c}");
+        }
     }
 
     #[test]
