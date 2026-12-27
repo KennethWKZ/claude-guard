@@ -393,6 +393,9 @@ starts. A `WorktreeCreate` hook replaces Claude Code's own worktree creation, an
   name is checked out instead; an existing worktree of that name is reused), branched from `origin/HEAD` (`"fresh"`,
   fetched first when the last fetch is over a day old, capped at 5 seconds and never prompting) or the session's
   `HEAD` (`"head"`); with no `origin/HEAD` it falls back to `HEAD`. The branch tracks nothing;
+- in a repository unlocked with git-crypt, the new worktree's git folder gets a link to the main checkout's key folder
+  before any file is checked out, since git-crypt looks for its keys only there. No key is copied or read, and removing
+  the worktree removes only the link ([0013](docs/adr/0013-git-crypt-keys-are-linked-into-worktrees.md));
 - `symlinkDirectories` from the user, project, local and managed settings are linked to the main checkout's folders;
 - `.worktreeinclude` entries that git ignores are copied, whole folders as one APFS clone;
 - a folder in either list that holds the worktrees, such as `.claude`, is made as a real folder with each entry linked
@@ -405,7 +408,7 @@ starts. A `WorktreeCreate` hook replaces Claude Code's own worktree creation, an
   cleared and `php artisan package:discover`. Installs run under `nice`, one at a time per repository, for at most
   5 minutes each, with their output on stderr.
 
-It prints the path as the only stdout line. A worktree it can't create exits 1. Setup problems fail open: a line on
+It prints the path as the only stdout line. A worktree it can't create exits 1 and leaves no folder or new branch behind. Setup problems fail open: a line on
 stderr and in `~/.local/state/claude-guard/worktree.log`, and the worktree is still returned.
 
 Claude Code sends no `WorktreeRemove` for a subagent worktree a hook made, so each `create` also removes the

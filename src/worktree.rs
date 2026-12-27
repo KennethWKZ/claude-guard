@@ -277,7 +277,7 @@ pub(crate) fn create(data: &serde_json::Map<String, Value>, opts: &Options) -> R
         settings.base_ref = b.clone();
     }
     let branch = format!("worktree-{name}");
-    if git(
+    let new_branch = git(
         &main,
         &[
             "show-ref",
@@ -286,24 +286,19 @@ pub(crate) fn create(data: &serde_json::Map<String, Value>, opts: &Options) -> R
             &format!("refs/heads/{branch}"),
         ],
     )
-    .is_ok()
-    {
-        git(&main, &["worktree", "add", "--quiet", &dir, &branch])?;
-    } else {
+    .is_err();
+    let added = if new_branch {
         let base = base_commit(&main, &cwd, &settings.base_ref);
-        git(
-            &main,
-            &[
-                "worktree",
-                "add",
-                "--quiet",
-                "--no-track",
-                "-b",
-                &branch,
-                &dir,
-                &base,
-            ],
-        )?;
+        add_worktree(&main, &dir, &["--no-track", "-b", &branch, &dir, &base])
+    } else {
+        add_worktree(&main, &dir, &[&dir, &branch])
+    };
+    if let Err(e) = added {
+        if new_branch {
+            // git refuses this for a branch another worktree has checked out.
+            let _ = git(&main, &["branch", "-D", "--quiet", &branch]);
+        }
+        return Err(e);
     }
     // From here on the worktree exists: nothing may stop its path from being printed.
     match quiet_panic::guarded(|| setup(&main, &dir, &settings, opts)) {
@@ -322,6 +317,37 @@ pub(crate) fn create(data: &serde_json::Map<String, Value>, opts: &Options) -> R
         Err(()) => warn(opts, "sweep stopped by an internal error (panic)"),
     }
     Ok(Some(dir))
+}
+
+/// `git worktree add`, leaving no worktree behind when it fails. git-crypt looks for its keys in the checkout's own git
+/// folder, which a new worktree gets without them, so there the key folder is linked before any file is checked out
+/// (docs/adr/0013-git-crypt-keys-are-linked-into-worktrees.md).
+fn add_worktree(main: &str, dir: &str, args: &[&str]) -> R<()> {
+    let common = git(
+        main,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let keys = Path::new(&common).join("git-crypt");
+    if !keys.is_dir() {
+        return git(main, &[&["worktree", "add", "--quiet"], args].concat()).map(|_| ());
+    }
+    git(
+        main,
+        &[&["worktree", "add", "--quiet", "--no-checkout"], args].concat(),
+    )?;
+    let checked_out = git(dir, &["rev-parse", "--absolute-git-dir"])
+        .and_then(|own| {
+            std::os::unix::fs::symlink(&keys, format!("{own}/git-crypt"))
+                .map_err(|e| format!("link the git-crypt keys: {e}"))
+        })
+        // Forced: the index is still empty, so every file counts as deleted. Runs the post-checkout hook, as a plain
+        // `worktree add` does.
+        .and_then(|()| git(dir, &["checkout", "--quiet", "--force"]));
+    if let Err(e) = checked_out {
+        let _ = git(main, &["worktree", "remove", "--force", dir]);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Claude Code's names are slugs (`bold-oak-a3f2`, `agent-a1b2...`, a user's `feature/x`): refuse anything that

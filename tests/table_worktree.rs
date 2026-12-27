@@ -213,6 +213,109 @@ fn existing_branch_is_checked_out_not_recreated() {
     assert_eq!(fs::read_to_string(format!("{dir}/f")).unwrap(), "local\n");
 }
 
+/// `main` with a file behind git-crypt's filters. The fake reads its key as git-crypt 0.8 does, from the git folder of
+/// the checkout it runs in, and fails without it. The key is only in the main checkout's git folder.
+fn git_crypt_repo(tag: &str) -> Repo {
+    let r = repo(tag);
+    let tool = format!("{}/git-crypt", r.bin);
+    fs::write(
+        &tool,
+        "#!/bin/sh\nkey=$(cat \"$(git rev-parse --git-dir)/git-crypt/keys/default\") || { echo 'Unable to open key file' >&2; exit 1; }\n\
+         case $1 in clean) sed \"s/^/$key:/\" ;; smudge) sed \"s/^$key://\" ;; esac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir_all(format!("{}/.git/git-crypt/keys", r.main)).unwrap();
+    fs::write(format!("{}/.git/git-crypt/keys/default", r.main), "k1").unwrap();
+    for (k, v) in [
+        ("smudge", format!("{tool} smudge")),
+        ("clean", format!("{tool} clean")),
+        ("required", "true".to_string()),
+    ] {
+        git(&r.main, &["config", &format!("filter.git-crypt.{k}"), &v]);
+    }
+    fs::write(
+        format!("{}/.gitattributes", r.main),
+        "private filter=git-crypt\n",
+    )
+    .unwrap();
+    fs::write(format!("{}/private", r.main), "plans\n").unwrap();
+    git(&r.main, &["add", "-A"]);
+    git(&r.main, &["commit", "-qm", "private"]);
+    assert_eq!(git(&r.main, &["show", "HEAD:private"]), "k1:plans");
+    fs::write(&r.settings, r#"{"worktree":{"baseRef":"head"}}"#).unwrap();
+    r
+}
+
+#[test]
+fn git_crypt_files_are_decrypted_and_the_key_outlives_the_worktree() {
+    let r = git_crypt_repo("crypt");
+    git(&r.main, &["branch", "worktree-old", "HEAD"]);
+    let hook = format!("{}/.git/hooks/post-checkout", r.main);
+    fs::create_dir_all(format!("{}/.git/hooks", r.main)).unwrap();
+    fs::write(&hook, format!("#!/bin/sh\necho x >> {}/hooked\n", r.root)).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let key = format!("{}/.git/git-crypt/keys/default", r.main);
+    for (i, name) in ["new", "old"].iter().enumerate() {
+        let o = create(&r, name, false);
+        let dir = format!("{}/.claude/worktrees/{name}", r.main);
+        assert_eq!((o.code, o.stdout.trim()), (0, dir.as_str()), "{o:?}");
+        assert_eq!(
+            fs::read_to_string(format!("{dir}/private")).unwrap(),
+            "plans\n"
+        );
+        assert_eq!(git(&dir, &["status", "--porcelain"]), "");
+        assert_eq!(
+            git(&dir, &["branch", "--show-current"]),
+            format!("worktree-{name}")
+        );
+        let hooked = fs::read_to_string(format!("{}/hooked", r.root)).unwrap_or_default();
+        assert_eq!(hooked.lines().count(), i + 1, "post-checkout runs once");
+        // A change committed there is encrypted with the same key.
+        fs::write(format!("{dir}/private"), "more\n").unwrap();
+        git(&dir, &["add", "private"]);
+        assert_eq!(git(&dir, &["show", ":private"]), "k1:more");
+        git(&dir, &["reset", "-q", "--hard"]);
+        let o = remove(&r, &dir);
+        assert_eq!(o.code, 0, "{o:?}");
+        assert!(!Path::new(&dir).exists());
+        assert_eq!(fs::read_to_string(&key).unwrap(), "k1", "the key stays");
+    }
+}
+
+#[test]
+fn a_failed_checkout_leaves_no_worktree_or_new_branch() {
+    let r = git_crypt_repo("crypt-fail");
+    git(&r.main, &["branch", "worktree-mine", "HEAD"]);
+    let keys = format!("{}/.git/git-crypt/keys", r.main);
+    let fails = |name: &str| {
+        let o = create(&r, name, false);
+        assert_eq!((o.code, o.stdout.as_str()), (1, ""), "{o:?}");
+        assert!(o.stderr.contains("Unable to open key file"), "{o:?}");
+        assert!(!Path::new(&format!("{}/.claude/worktrees/{name}", r.main)).exists());
+        assert_eq!(git(&r.main, &["worktree", "list"]).lines().count(), 1);
+    };
+    // The key folder is there without the key, then not there at all.
+    fs::rename(format!("{keys}/default"), format!("{}/kept", r.root)).unwrap();
+    fails("a");
+    fails("mine");
+    fs::remove_dir_all(format!("{}/.git/git-crypt", r.main)).unwrap();
+    fails("b");
+    assert_eq!(
+        git(
+            &r.main,
+            &[
+                "branch",
+                "--list",
+                "worktree-*",
+                "--format=%(refname:short)"
+            ]
+        ),
+        "worktree-mine",
+        "a branch that was there before stays"
+    );
+}
+
 #[test]
 fn bad_names_are_refused() {
     let r = repo("names");
