@@ -5,6 +5,7 @@
 //! pushes chosen at the start, all on the person's own safe list (`push`). Anything it can't read or prove is queued.
 
 mod push;
+mod session;
 mod state;
 mod touch_id;
 
@@ -15,12 +16,14 @@ use serde_json::{Map, Value, json};
 use state::{Lease, State};
 
 pub(crate) use push::is_pipeline_file;
+pub use session::rules;
 pub use state::on;
 
 const USAGE: &str = "usage: claude-guard away start LIMIT [--push OWNER/REPO:BRANCH ... | --no-push] | away status | away list | away off | away hook
   LIMIT: 90m, 8h, 1h30m, 2d, or `until 07:30`
-  Pushes that may run: the branches marked `default = true` in ~/.config/claude-guard/away-pushes.toml, only the ones
-  named with --push, or none with --no-push. Every start needs Touch ID.";
+  Pushes that may run: the branches marked `default = true` in ~/.config/claude-guard/away-pushes.toml, or the ones
+  named with --push instead; with either, `away/` branches in every repository on that list. --no-push: none.
+  Every start needs Touch ID.";
 
 /// PermissionRequest's refusal when the check itself failed while the person is away.
 pub const FAILED: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"claude-guard away: the check failed while the user is away, so this waits."}}}"#;
@@ -57,6 +60,16 @@ fn when(state: &State) -> String {
     match state {
         State::On(l) => format!("until {}", state::clock(l.ends)),
         _ => "(the away record is damaged, so everything waits)".into(),
+    }
+}
+
+/// The form that passes for an ask that has one the refusal can give.
+fn way_through(rule: &str) -> &'static str {
+    match rule {
+        "git-discard" => {
+            " A form the guard can read: save the work first in the same command, `git stash push -u && ...`, then keep that stash and note it for them."
+        }
+        _ => "",
     }
 }
 
@@ -117,16 +130,19 @@ pub fn instead_of_asking(verdict: Verdict, input: &[u8]) -> Verdict {
     };
     let rule = verdict.rule();
     record(input, "queued", rule, &command);
-    let note =
-        if rule == "git-deploy-push" && matches!(&state, State::On(l) if !l.pushes.is_empty()) {
-            format!(" (not covered by the pushes named at the start: {why})")
-        } else {
-            String::new()
-        };
+    let note = if ["git-deploy-push", "git-away-push"].contains(&rule)
+        && matches!(&state, State::On(l) if !l.pushes.is_empty())
+    {
+        format!(
+            " (not one of the pushes opened at the start: {why}). A form that runs when the repository is one they opened: git push --no-follow-tags origin HEAD:away/<short-name>"
+        )
+    } else {
+        String::new()
+    };
     Verdict::Deny {
         reason: format!(
             "claude-guard away: {}",
-            queued(&state, &format!("{reason}{note}"))
+            queued(&state, &format!("{reason}{note}{}", way_through(rule)))
         ),
         crash: false,
     }
@@ -190,14 +206,18 @@ fn hook(input: &[u8]) -> Option<String> {
     if matches!(state, State::Off) {
         return None;
     }
+    if tool == "AskUserQuestion" {
+        let what = questions(&o).unwrap_or_else(|| tool.clone());
+        record(input, "asked", &tool, &what);
+        return Some(format!(
+            "claude-guard away: nobody can answer, the user is away {}. If the choice can be undone, take the option you'd recommend, carry on with it, and note why and how to undo it. If it can't, note it as waiting for them and go on with other work. Don't ask again.",
+            when(&state)
+        ));
+    }
     let (what, reason) = match (&path, tool.as_str()) {
         (Some(p), _) if crate::bash::is_guard_file(p) => (
             p.clone(),
             format!("{p} can switch the guard off, so it never changes while they are away"),
-        ),
-        (_, "AskUserQuestion") => (
-            questions(&o).unwrap_or_else(|| tool.clone()),
-            "nobody can answer. Make the choice yourself if it can be undone, and note why; if it can't, leave it for them".into(),
         ),
         (_, "ExitPlanMode") => (
             tool.clone(),
@@ -209,29 +229,50 @@ fn hook(input: &[u8]) -> Option<String> {
     Some(format!("claude-guard away: {}", queued(&state, &reason)))
 }
 
+/// Whether the settings run the command ending in `end` on `event`, for each of `tools`.
+fn has_hook(settings: &Value, event: &str, end: &str, tools: &[&str]) -> bool {
+    settings["hooks"][event].as_array().is_some_and(|groups| {
+        tools.iter().all(|tool| {
+            groups.iter().any(|g| {
+                let m = g["matcher"].as_str().unwrap_or("");
+                let fits = m.is_empty() || m == "*" || m.split('|').any(|x| x == *tool);
+                fits && g["hooks"].as_array().is_some_and(|hs| {
+                    hs.iter().any(|h| {
+                        h["command"]
+                            .as_str()
+                            .is_some_and(|c| c.trim_end().ends_with(end))
+                    })
+                })
+            })
+        })
+    })
+}
+
+/// What the settings lack for sessions to carry on by themselves. Prompts are queued without these too, so a start
+/// only mentions them.
+fn missing_guidance(settings: &str) -> Vec<&'static str> {
+    let v: Value = serde_json::from_str(settings).unwrap_or(Value::Null);
+    let mut out = Vec::new();
+    if !has_hook(&v, "SessionStart", "claude-guard husky", &["startup"])
+        || !has_hook(&v, "PostToolUse", "claude-guard husky", &["Bash"])
+    {
+        out.push("SessionStart, and PostToolUse with matcher `Bash|EnterWorktree`: `claude-guard husky` (tells each session the rules)");
+    }
+    if !has_hook(&v, "Stop", "claude-guard away hook", &["Stop"]) {
+        out.push(
+            "Stop: `claude-guard away hook` (checks once that a session has nothing left to do)",
+        );
+    }
+    out
+}
+
 /// What the settings lack for away mode to hold: each hook, as the settings line to add.
 fn missing_hooks(settings: &str) -> Vec<&'static str> {
     let v: Value = serde_json::from_str(settings).unwrap_or(Value::Null);
     if v["disableAllHooks"] == Value::Bool(true) {
         return vec!["`disableAllHooks` is on: turn it off"];
     }
-    let has = |event: &str, end: &str, tools: &[&str]| {
-        v["hooks"][event].as_array().is_some_and(|groups| {
-            tools.iter().all(|tool| {
-                groups.iter().any(|g| {
-                    let m = g["matcher"].as_str().unwrap_or("");
-                    let fits = m.is_empty() || m == "*" || m.split('|').any(|x| x == *tool);
-                    fits && g["hooks"].as_array().is_some_and(|hs| {
-                        hs.iter().any(|h| {
-                            h["command"]
-                                .as_str()
-                                .is_some_and(|c| c.trim_end().ends_with(end))
-                        })
-                    })
-                })
-            })
-        })
-    };
+    let has = |event: &str, end: &str, tools: &[&str]| has_hook(&v, event, end, tools);
     let mut out = Vec::new();
     if !has("PreToolUse", "claude-guard bash", &["Bash"]) {
         out.push("PreToolUse, matcher `Bash`: `claude-guard bash`");
@@ -256,8 +297,18 @@ fn missing_hooks(settings: &str) -> Vec<&'static str> {
 }
 
 fn names(pushes: &[(String, String)]) -> String {
-    let names: Vec<String> = pushes.iter().map(|(r, b)| format!("{r}:{b}")).collect();
+    let (own, named): (Vec<_>, Vec<_>) = pushes.iter().partition(|(_, b)| b == push::OWN_BRANCHES);
+    let mut names: Vec<String> = named.iter().map(|(r, b)| format!("{r}:{b}")).collect();
+    if !own.is_empty() {
+        let repos: Vec<&str> = own.iter().map(|(r, _)| r.as_str()).collect();
+        names.push(format!("away/ branches in {}", repos.join(", ")));
+    }
     names.join(", ")
+}
+
+fn read_settings() -> Result<String, String> {
+    std::fs::read_to_string(format!("{}/.claude/settings.json", crate::home()))
+        .map_err(|e| format!("can't read ~/.claude/settings.json: {e}"))
 }
 
 /// The lease `args` ask for, checked as far as it goes without the person.
@@ -293,9 +344,7 @@ fn plan(args: &[String], now: i64) -> Result<Lease, String> {
     let ends = state::limit(&limit.join(" "), now).ok_or_else(|| {
         format!("say how long you're away, for example 8h or `until 07:30`\n{USAGE}")
     })?;
-    let settings = std::fs::read_to_string(format!("{}/.claude/settings.json", crate::home()))
-        .map_err(|e| format!("can't read ~/.claude/settings.json: {e}"))?;
-    let missing = missing_hooks(&settings);
+    let missing = missing_hooks(&read_settings()?);
     if !missing.is_empty() {
         return Err(format!(
             "without these in ~/.claude/settings.json a prompt could still stop the session:\n  {}",
@@ -321,12 +370,22 @@ fn start(
     } else {
         format!("turn on away mode until {until} and let Claude push to {pushes} without asking")
     })?;
+    session::forget();
     state::save(&lease).map_err(|e| e.to_string())?;
+    let gaps = missing_guidance(&read_settings()?);
     Ok(format!(
         "Away until {until} ({}). Every prompt waits on the list instead of stopping the session.\n\
-         Pushes that run: {}.\nBack early: claude-guard away off",
+         Pushes that run: {}.\nBack early: claude-guard away off{}",
         state::span(lease.ends - lease.started),
-        if pushes.is_empty() { "none" } else { &pushes }
+        if pushes.is_empty() { "none" } else { &pushes },
+        if gaps.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\nA session may still stop by itself, because ~/.claude/settings.json lacks:\n  {}",
+                gaps.join("\n  ")
+            )
+        }
     ))
 }
 
@@ -382,7 +441,7 @@ fn list() -> String {
             })
             .collect()
     };
-    let (waiting, ran) = (show("queued"), show("allowed"));
+    let (waiting, asked, ran) = (show("queued"), show("asked"), show("allowed"));
     let mut out = if waiting.is_empty() {
         "Nothing is waiting.".to_string()
     } else {
@@ -392,6 +451,13 @@ fn list() -> String {
             waiting.join("\n")
         )
     };
+    if !asked.is_empty() {
+        out.push_str(&format!(
+            "\nAsked while you were away ({}); the session chose, or noted it as waiting:\n{}",
+            asked.len(),
+            asked.join("\n")
+        ));
+    }
     if !ran.is_empty() {
         out.push_str(&format!(
             "\nRan without asking ({}):\n{}",
@@ -465,6 +531,12 @@ pub fn main(args: &[String]) -> i32 {
         },
         Some("hook") if args.len() == 1 => {
             let input = hookio::read_stdin();
+            if session::is_stop(&input) {
+                if let Ok(Some(line)) = quiet_panic::guarded(|| session::stop_check(&input)) {
+                    println!("{line}");
+                }
+                return 0;
+            }
             let refusal = quiet_panic::guarded(|| hook(&input)).unwrap_or_else(|()| {
                 on().then(|| {
                     "claude-guard away: the check failed while the user is away, so this waits."
@@ -515,6 +587,21 @@ mod tests {
         off["disableAllHooks"] = true.into();
         assert_eq!(missing_hooks(&off.to_string()).len(), 1);
         assert_eq!(missing_hooks("not json").len(), 3);
+    }
+
+    #[test]
+    fn hooks_a_start_only_mentions() {
+        let group = |m: &str, c: &str| json!([{"matcher": m, "hooks": [{"type": "command", "command": c}]}]);
+        let full = json!({"hooks": {
+            "SessionStart": group("*", "/x/claude-guard husky"),
+            "PostToolUse": group("Bash|EnterWorktree", "/x/claude-guard husky"),
+            "Stop": [{"hooks": [{"type": "command", "command": "/x/claude-guard away hook"}]}]}});
+        assert!(missing_guidance(&full.to_string()).is_empty());
+        for event in ["SessionStart", "PostToolUse", "Stop"] {
+            let mut less = full.clone();
+            less["hooks"].as_object_mut().unwrap().remove(event);
+            assert_eq!(missing_guidance(&less.to_string()).len(), 1, "{event}");
+        }
     }
 
     const HOME_TEST: &str = "away::tests::start_in_a_home_of_its_own";
@@ -607,7 +694,8 @@ mod tests {
         assert!(s.asked.unwrap().ends_with(", with no pushes"));
 
         put(LIST, list);
-        for (args, opened) in [
+        const OWN: [&str; 2] = ["o/usual:away/*", "o/other:away/*"];
+        for (args, named) in [
             ("1h30m", &["o/usual:main"][..]),
             ("until 07:30", &["o/usual:main"]),
             ("8h --push o/other:dev", &["o/other:dev"]),
@@ -622,18 +710,19 @@ mod tests {
             assert!(!no.ok && no.lease.is_none(), "{args}: {}", no.text);
             let s = start_with(&home, args, "yes");
             assert!(s.ok, "{args}: {}", s.text);
-            assert_eq!(pushes(&s), opened, "{args}");
-            let shown = match opened {
-                [] => ", with no pushes".to_string(),
-                o => format!(" and let Claude push to {} without asking", o.join(", ")),
+            let own = if named.is_empty() { &[][..] } else { &OWN };
+            assert_eq!(pushes(&s), [named, own].concat(), "{args}");
+            let said = if named.is_empty() {
+                "none".to_string()
+            } else {
+                format!("{}, away/ branches in o/usual, o/other", named.join(", "))
+            };
+            let shown = match said.as_str() {
+                "none" => ", with no pushes".to_string(),
+                o => format!(" and let Claude push to {o} without asking"),
             };
             assert_eq!(s.asked, no.asked, "{args}");
             assert!(s.asked.unwrap().ends_with(&shown), "{args}");
-            let said = if opened.is_empty() {
-                "none".to_string()
-            } else {
-                opened.join(", ")
-            };
             assert!(
                 s.text.contains(&format!("Pushes that run: {said}.")),
                 "{}",

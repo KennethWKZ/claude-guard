@@ -152,6 +152,10 @@ impl Home {
         );
     }
 
+    fn away_with_own_branches(&self) {
+        self.lease(now() - 60, now() + 3600, &[("example-org/app", "away/*")]);
+    }
+
     fn run(&self, args: &[&str], input: &str) -> (i32, String, String) {
         self.run_as(Command::new(BIN).args(args), input)
     }
@@ -173,6 +177,7 @@ impl Home {
             .env("HOME", &self.dir)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env_remove("CLAUDE_GUARD_PERMIT")
+            .env("CLAUDE_CODE_ENTRYPOINT", "cli")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -247,7 +252,7 @@ impl Home {
         }
     }
 
-    /// `away hook`: "passes", "queued" or "block".
+    /// `away hook`: "passes", "queued", "decide" (a question sent back to the session) or "block".
     fn edit(&self, tool: &str, tool_input: Value) -> String {
         let input = self.input("PreToolUse", tool, tool_input, None);
         let (code, out, err) = self.run(&["away", "hook"], &input);
@@ -255,9 +260,51 @@ impl Home {
         match out {
             o if o.is_empty() => "passes".into(),
             o if o.contains("\"deny\"") && o.contains("Queued, not run") => "queued".into(),
+            o if o.contains("\"deny\"") && o.contains("take the option you'd recommend") => {
+                "decide".into()
+            }
             o if o.contains("\"deny\"") => "block".into(),
             o => panic!("{o}"),
         }
+    }
+
+    /// The text a hook adds for the session, or "" when it adds none.
+    fn added(&self, args: &[&str], event: &str, more: Value) -> String {
+        self.added_as("cli", args, event, more)
+    }
+
+    fn added_as(&self, entrypoint: &str, args: &[&str], event: &str, more: Value) -> String {
+        let mut input = json!({"session_id": "s1", "cwd": self.repo(), "hook_event_name": event});
+        for (k, v) in more.as_object().unwrap() {
+            input[k] = v.clone();
+        }
+        let mut command = Command::new("/usr/bin/env");
+        command
+            .arg(format!("CLAUDE_CODE_ENTRYPOINT={entrypoint}"))
+            .arg(BIN)
+            .args(args);
+        let (code, out, err) = self.run_as(&mut command, &input.to_string());
+        assert_eq!((code, err.as_str()), (0, ""));
+        if out.is_empty() {
+            return out;
+        }
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["hookSpecificOutput"]["hookEventName"], event);
+        assert!(v["decision"].is_null() && v["hookSpecificOutput"]["permissionDecision"].is_null());
+        v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .into()
+    }
+
+    fn after_bash(&self, session: &str) -> String {
+        let more =
+            json!({"session_id": session, "tool_name": "Bash", "tool_input": {"command": "ls"}});
+        self.added(&["husky"], "PostToolUse", more)
+    }
+
+    fn stops(&self, more: Value) -> String {
+        self.added(&["away", "hook"], "Stop", more)
     }
 
     fn log(&self) -> Vec<Value> {
@@ -336,7 +383,6 @@ fn what_never_asked_still_passes_or_blocks() {
     for command in [
         "ls",
         "git status",
-        "git push origin feature/x",
         "claude-guard away status",
         "claude-guard away list",
         "claude-guard away off",
@@ -503,18 +549,119 @@ fn only_the_person_changes_what_away_means() {
 }
 
 #[test]
-fn questions_wait_only_while_away() {
+fn questions_go_back_to_the_session_only_while_away() {
     let h = Home::new();
     for tool in ["AskUserQuestion", "ExitPlanMode"] {
         assert_eq!(h.edit(tool, json!({})), "passes", "{tool}");
     }
     h.away();
-    for tool in ["AskUserQuestion", "ExitPlanMode"] {
-        assert_eq!(h.edit(tool, json!({})), "queued", "{tool}");
-    }
+    assert_eq!(h.edit("ExitPlanMode", json!({})), "queued");
     let asked = json!({"questions": [{"question": "Tabs?"}, {"question": "Or spaces?"}]});
-    assert_eq!(h.edit("AskUserQuestion", asked), "queued");
-    assert_eq!(h.log().last().unwrap()["what"], "Tabs? / Or spaces?");
+    assert_eq!(h.edit("AskUserQuestion", asked), "decide");
+    let log = h.log();
+    let last = log.last().unwrap();
+    assert_eq!(
+        (&last["outcome"], &last["what"]),
+        (&json!("asked"), &json!("Tabs? / Or spaces?"))
+    );
+    let list = h.run(&["away", "list"], "").1;
+    assert!(list.contains("Waiting for you (1)"), "{list}");
+    assert!(list.contains("Asked while you were away (1)"), "{list}");
+    assert!(h.run(&["away", "status"], "").1.contains("1 waiting"));
+}
+
+#[test]
+fn every_main_session_gets_the_rules_once_a_run() {
+    let h = Home::new();
+    let start = |source: &str| h.added(&["husky"], "SessionStart", json!({"source": source}));
+    assert_eq!(h.after_bash("s1"), "", "here");
+    assert_eq!(start("startup"), "", "here");
+
+    h.away_with_push();
+    let rules = h.after_bash("s1");
+    for part in [
+        "never end a turn on a question",
+        "a task list (TASKS.md or the like) they gave this session or it wrote itself",
+        "Any other list you come across belongs to another session: leave its items alone",
+        "take the option you'd recommend",
+        "production, deploys",
+        "Only these pushes run: example-org/app:main",
+        "HEAD:away/<short-name>",
+        "example-org/app:main, example-org/app:master",
+    ] {
+        assert!(rules.contains(part), "{part}: {rules}");
+    }
+    assert_eq!(h.after_bash("s1"), "", "once");
+    assert_eq!(h.after_bash("s2"), rules, "each session");
+    for source in ["resume", "compact"] {
+        assert_eq!(start(source), rules, "{source} builds the context anew");
+    }
+    assert_eq!(h.after_bash("s1"), "", "a start counts as told");
+    let agent = json!({"session_id": "s3", "agent_id": "a1", "tool_name": "Bash", "tool_input": {"command": "ls"}});
+    assert_eq!(h.added(&["husky"], "PostToolUse", agent), "", "a subagent");
+    assert_eq!(h.after_bash("s3"), rules, "its main session still hears it");
+    let bash = json!({"session_id": "s4", "tool_name": "Bash", "tool_input": {"command": "ls"}});
+    let headless = h.added_as("sdk-cli", &["husky"], "PostToolUse", bash);
+    assert_eq!(headless, "", "a script reads what claude -p prints");
+    assert_eq!(h.after_bash("../../x"), "", "an id that isn't one");
+
+    h.lease(now() - 30, now() + 3600, &[]);
+    let rules = h.after_bash("s1");
+    assert!(rules.contains("Push nothing"), "a new run: {rules}");
+    h.lease(now() - 99, now() - 1, &[]);
+    assert_eq!(h.after_bash("s9"), "", "over");
+    h.marker("damaged");
+    assert_eq!(h.after_bash("s9"), "", "in doubt, everything waits anyway");
+}
+
+#[test]
+fn a_session_is_checked_once_before_it_goes_quiet() {
+    let h = Home::new();
+    assert_eq!(h.stops(json!({})), "", "here");
+    h.away();
+    assert_eq!(h.stops(json!({"agent_id": "a1"})), "", "a subagent");
+    assert_eq!(h.stops(json!({"stop_hook_active": true})), "");
+    let job = json!({"background_tasks": [{"id": "b1", "type": "shell", "status": "running"}]});
+    assert_eq!(h.stops(job), "", "a job will wake it");
+    let headless = h.added_as("sdk-cli", &["away", "hook"], "Stop", json!({}));
+    assert_eq!(headless, "", "a script reads what claude -p prints");
+
+    let asked = h.stops(json!({"background_tasks": []}));
+    assert!(asked.contains("Before you stop"), "{asked}");
+    assert!(asked.contains("Work only on what"), "never told: {asked}");
+    assert_eq!(h.stops(json!({})), "", "once");
+    assert_eq!(h.after_bash("s1"), "", "the check told it");
+
+    h.after_bash("s2");
+    let asked = h.stops(json!({"session_id": "s2"}));
+    assert!(asked.contains("Before you stop"), "{asked}");
+    assert!(!asked.contains("Work only on what"), "told: {asked}");
+
+    h.lease(now() - 60, now() + 300, &[]);
+    assert_eq!(h.stops(json!({"session_id": "s5"})), "", "nearly over");
+}
+
+#[test]
+fn a_mark_that_cant_be_written_neither_repeats_nor_holds() {
+    let h = Home::new();
+    h.away();
+    put(&h.at(".local/state/claude-guard/away.sessions"), "a file");
+    assert_eq!(h.after_bash("s1"), "");
+    assert_eq!(h.stops(json!({})), "");
+}
+
+#[test]
+fn a_discard_runs_once_its_work_is_saved() {
+    let h = Home::new();
+    h.away();
+    h.write("f.txt", "three\n");
+    let (kind, reason) = h.bash_as("git checkout -- f.txt", None);
+    assert_eq!(kind, "queued");
+    assert!(reason.contains("`git stash push -u && ...`"), "{reason}");
+    assert_eq!(
+        h.bash("git stash push -u && git checkout -- f.txt"),
+        "allow"
+    );
 }
 
 #[test]
@@ -654,6 +801,113 @@ fn a_named_push_runs_and_nothing_near_it_does() {
             .1
             .contains("Ran without asking")
     );
+}
+
+#[test]
+fn every_other_push_waits_while_away() {
+    let h = Home::new();
+    let pushes = [
+        "git push origin feature/x",
+        "git push origin HEAD:feature/x",
+        "git push origin away/x",
+        "git push origin :feature/x",
+        "cd . && git push origin feature/x",
+    ];
+    for command in pushes {
+        assert_eq!(h.bash(command), "allow", "{command}, here");
+    }
+    h.away();
+    for command in pushes {
+        assert_eq!(h.bash(command), "queued", "{command}, away");
+    }
+    assert_eq!(h.log().last().unwrap()["why"], "git-away-push");
+}
+
+#[test]
+fn an_away_branch_runs_where_the_start_opened_them() {
+    let h = Home::new();
+    h.away_with_own_branches();
+    h.git(&["branch", "away/x"]);
+    for command in [
+        "git push origin away/x",
+        "git push -u origin away/x",
+        "git push --no-follow-tags origin HEAD:away/new",
+        "git push origin main:refs/heads/away/new",
+    ] {
+        assert_eq!(h.bash(command), "allow", "{command}");
+        assert_eq!(h.bash_as(command, Some("a1")).0, "queued", "{command}");
+    }
+    h.git(&["tag", "v1"]);
+    h.git(&["tag", "away/t"]);
+    for command in [
+        "git push origin main",
+        "git push origin HEAD:away/",
+        "git push origin HEAD:away",
+        "git push origin HEAD:x/away/y",
+        "git push origin away/t",
+        "git push origin v1:away/t",
+        "git push origin tags/v1:away/t",
+        "git push origin +away/x",
+        "git push --force-with-lease origin away/x",
+        "git push origin :away/x",
+        "git push --delete origin away/x",
+        "git push origin away/x main",
+    ] {
+        assert_ne!(h.bash(command), "allow", "{command}");
+    }
+    let (_, reason) = h.bash_as("git push origin HEAD:feature/x", None);
+    assert!(reason.contains("HEAD:away/<short-name>"), "{reason}");
+    assert!(
+        h.run(&["away", "status"], "")
+            .1
+            .contains("away/ branches in example-org/app")
+    );
+}
+
+#[test]
+fn an_away_branch_is_checked_against_the_repository() {
+    type Change = fn(&Home);
+    let workflow: Change = |h| {
+        h.write(".github/workflows/ci.yml", "x");
+        h.commit("c");
+    };
+    let cases: &[(&str, &str, Change)] = &[
+        ("new", "allow", |_| {}),
+        ("a workflow it adds", "queued", workflow),
+        ("a workflow the remote already has", "allow", |h| {
+            h.write(".github/workflows/ci.yml", "x");
+            h.commit("c");
+            h.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        }),
+        ("moved forward", "allow", |h| {
+            h.git(&["update-ref", "refs/remotes/origin/away/x", "HEAD~1"])
+        }),
+        ("not forward", "queued", |h| {
+            h.git(&["update-ref", "refs/remotes/origin/away/x", "HEAD"]);
+            h.git(&["reset", "-q", "--hard", "HEAD~1"]);
+        }),
+        ("another repository", "queued", |h| {
+            h.git(&[
+                "remote",
+                "set-url",
+                "origin",
+                "git@github.com:example-org/other.git",
+            ])
+        }),
+        ("off the safe list since", "queued", |h| {
+            put(
+                &h.at(".config/claude-guard/away-pushes.toml"),
+                "schema = 1\n",
+            )
+        }),
+        ("only named pushes opened", "queued", |h| h.away_with_push()),
+    ];
+    for (name, expected, change) in cases {
+        let h = Home::new();
+        h.away_with_own_branches();
+        change(&h);
+        assert_eq!(h.bash("git push origin HEAD:away/x"), *expected, "{name}");
+    }
 }
 
 #[test]

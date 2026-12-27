@@ -574,6 +574,7 @@ const PROTECTED_BRANCHES: &[&str] = &["master", "main", "develop", "staging"];
 
 pub(crate) const PUSH_DEPLOY_REASON: &str = "pushes to a deploy branch or a tag";
 pub(crate) const PUSH_UNKNOWN_REASON: &str = "pushes where the guard can't tell the target";
+pub(crate) const PUSH_AWAY_REASON: &str = "pushes while the user is away";
 pub(crate) const PUSH_DELETE_REASON: &str = "deletes a protected branch on the remote";
 
 /// What a push to a protected place needs.
@@ -582,12 +583,29 @@ pub(super) enum PushRule {
     Ask(String),
 }
 
+static ASK_EVERY_PUSH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// From here on a push to any branch asks (`claude-guard away`). Set by the hook as installed only, so the test
+/// suites give the same answers whether the person is away or not.
+pub(crate) fn ask_every_push() {
+    ASK_EVERY_PUSH.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `push_target_here`, and while the person is away every push it lets through asks too.
+pub(super) fn push_target(seg: &[String], dirs: &[String], switches: bool) -> Option<PushRule> {
+    push_target_here(seg, dirs, switches).or_else(|| {
+        (ASK_EVERY_PUSH.load(std::sync::atomic::Ordering::Relaxed)
+            && parse(seg).is_some_and(|c| c.sub == "push"))
+        .then(|| PushRule::Ask(PUSH_AWAY_REASON.to_string()))
+    })
+}
+
 /// `git push` by target: a delete of master, main, develop or staging blocks; a push to master, main or develop, a
 /// tag push (`--tags`, `--follow-tags`, `refs/tags/…`, `tag NAME`, a name that is a local tag), `--all` and a target it
 /// can't tell ask; a push to any other branch, or a delete of one, passes. A bare `git push` goes where `@{push}`
 /// says (the current branch's push target). `dirs`: the folders the command runs in. `switches`: the command also
 /// checks out or switches branches, so the current branch when the push runs can't be read beforehand. Rust only.
-pub(super) fn push_target(seg: &[String], dirs: &[String], switches: bool) -> Option<PushRule> {
+fn push_target_here(seg: &[String], dirs: &[String], switches: bool) -> Option<PushRule> {
     let call = parse(seg)?;
     if call.sub != "push" {
         return None;

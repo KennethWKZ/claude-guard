@@ -106,6 +106,25 @@ fn read_safe_list() -> R<Safe> {
     safe_list(&text).map_err(|e| format!("{path}: {e}"))
 }
 
+/// In a lease: any branch under `away/`. Work made while the person is away goes there, for them to keep or drop.
+pub const OWN_BRANCHES: &str = "away/*";
+
+fn is_own_branch(branch: &str) -> bool {
+    branch.strip_prefix("away/").is_some_and(|b| !b.is_empty())
+}
+
+/// The `away/` branches of each repository on the safe list.
+fn own_branches(safe: &Safe) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (repo, _) in &safe.pushes {
+        let pair = (repo.clone(), OWN_BRANCHES.to_string());
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
+    }
+    out
+}
+
 /// What `away start` was told about pushes.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Asked {
@@ -114,14 +133,17 @@ pub enum Asked {
     None,
 }
 
-/// The pushes that may run: the safe list's usual ones, or the named ones when it has every one of them.
+/// The pushes that may run: the safe list's usual ones, or the named ones when it has every one of them; and with
+/// either, `away/` branches in every repository on it.
 pub fn chosen(asked: Asked) -> R<Vec<(String, String)>> {
     match asked {
         Asked::None => Ok(vec![]),
         Asked::Usual if !Path::new(&safe_path()).exists() => Ok(vec![]),
-        Asked::Usual => Ok(read_safe_list()
-            .map_err(|e| format!("{e}. Fix it, or start with --no-push"))?
-            .usual),
+        Asked::Usual => {
+            let safe =
+                read_safe_list().map_err(|e| format!("{e}. Fix it, or start with --no-push"))?;
+            Ok([safe.usual.clone(), own_branches(&safe)].concat())
+        }
         Asked::Named(pushes) => {
             let safe = read_safe_list()?;
             match pushes.iter().find(|p| !safe.pushes.contains(p)) {
@@ -129,7 +151,7 @@ pub fn chosen(asked: Asked) -> R<Vec<(String, String)>> {
                     "{repo}:{branch} isn't on your safe list ({}), so a push there would wait",
                     safe_path()
                 )),
-                None => Ok(pushes),
+                None => Ok([pushes, own_branches(&safe)].concat()),
             }
         }
     }
@@ -248,25 +270,31 @@ fn plain_push(dir: &Path, args: &[String], hosts: &[String]) -> R<(String, Strin
             }
         }
     }
+    let exists = |r: &str| git(dir, &["show-ref", "--verify", "-q", r]).is_some();
+    if from.starts_with("tags/")
+        || exists(&format!("refs/tags/{from}")) && !exists(&format!("refs/heads/{from}"))
+    {
+        return Err(format!("{from} is a tag"));
+    }
     let known = format!("refs/remotes/{remote}/{branch}");
-    if git(dir, &["merge-base", "--is-ancestor", &known, from]).is_none() {
+    // A branch the remote doesn't have yet adds what none of the remote's branches has.
+    let new = is_own_branch(&branch) && !exists(&known);
+    let (base, others) = if new {
+        (from.to_string(), format!("--remotes={remote}"))
+    } else {
+        (format!("{known}..{from}"), String::new())
+    };
+    if !new && git(dir, &["merge-base", "--is-ancestor", &known, from]).is_none() {
         return Err(format!(
             "it doesn't just move {remote}/{branch} forward from where it was last fetched"
         ));
     }
-    let changed = git(
-        dir,
-        &[
-            "log",
-            "--format=",
-            "--name-only",
-            "-m",
-            "-z",
-            &format!("{known}..{from}"),
-            "--",
-        ],
-    )
-    .ok_or("what it adds can't be read")?;
+    let mut log = vec!["log", "--format=", "--name-only", "-m", "-z", &base];
+    if new {
+        log.extend(["--not", &others]);
+    }
+    log.push("--");
+    let changed = git(dir, &log).ok_or("what it adds can't be read")?;
     if let Some(f) = changed
         .split(['\0', '\n'])
         .find(|f| !f.is_empty() && is_pipeline_file(f))
@@ -323,6 +351,13 @@ pub fn covered(named: &[(String, String)], command: &str, cwd: &str) -> R<String
         return Err("it isn't a push".into());
     }
     for p in &pushed {
+        let own = (p.0.clone(), OWN_BRANCHES.to_string());
+        if is_own_branch(&p.1) && named.contains(&own) {
+            if !safe.pushes.iter().any(|(repo, _)| *repo == p.0) {
+                return Err(format!("{} is no longer on the safe list", p.0));
+            }
+            continue;
+        }
         if !named.contains(p) {
             return Err(format!("{}:{} wasn't named", p.0, p.1));
         }

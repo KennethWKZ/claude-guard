@@ -35,7 +35,7 @@ Claude Code's sandbox and permission rules, not instead of them. See [What it do
 | `claude-guard repo post-read` | PostToolUse `Read\|Bash`, in one repo | Tells a session that a file it read earlier in the repo's tracked folders was changed since by someone else (another session, a script, a person), so it reads it again before relying on it; per-session records shared with `repo edit-lock post` | prints nothing, logs one line |
 | `claude-guard permit` | PermissionRequest `Bash` | Answers a permission prompt with "allow" only when it can prove from your environment map that every target is non-prod: a Serverless deploy to a listed stage (also through a pnpm script), `tofu`/`terraform` `plan` or `apply <saved plan>` in a non-prod stack folder, the same under `terramate run`, or a mapped wrapper script's `apply`. Never denies | prints nothing, so the prompt shows (fail towards the prompt) |
 | `claude-guard away start\|status\|list\|off` | not a hook | While you're away, prompts nobody can answer are refused as "queued" and written to a waiting list, so sessions go on with other work (see below) | not started |
-| `claude-guard away hook` | PreToolUse `Edit\|Write\|NotebookEdit\|AskUserQuestion\|ExitPlanMode` | While you're away, queues Claude's questions and its edits to the guard's own files | queued while you're away; else lets it through |
+| `claude-guard away hook` | PreToolUse `Edit\|Write\|NotebookEdit\|AskUserQuestion\|ExitPlanMode` | While you're away, sends Claude's questions back to it, queues its edits to the guard's own files, and on Stop asks once whether work is left | queued while you're away; else lets it through |
 | `claude-guard dns-nxdomain` | not a hook | A tiny DNS responder that answers "no such domain" for blocked domains (see below) | skips that reply |
 | `claude-guard dns <command>` | not a hook | Sets up and checks the macOS DNS blocklist that sends those domains to the responder (see below) | stops with the failing command's exit code |
 
@@ -723,7 +723,8 @@ same command writes), with the form to use: `--body-file`, in a second command. 
 For leaving sessions to work overnight. `claude-guard away start 8h` (or `90m`, `1h30m`, `2d`, `until 07:30`) turns
 every prompt into a refusal that says "queued, go on with other work", until that time. Nothing that asks runs in
 between, so the night can't get looser than the day. Every start needs Touch ID on this Mac once, and lasts until the
-time you gave. The reasoning is in `docs/adr/0005-away-mode.md` and `0006-every-away-start-needs-touch-id.md`.
+time you gave. The reasoning is in `docs/adr/0005-away-mode.md`, `0006-every-away-start-needs-touch-id.md` and
+`0015-away-rules-reach-every-session.md`.
 
 ```sh
 claude-guard away start until 07:30   # you type it: the bash guard blocks Claude from starting it
@@ -733,7 +734,14 @@ claude-guard away off                 # back early; prints the list
 ```
 
 - **What waits:** every ask of the bash guard (subagents' too), every permission dialog that `permit` can't prove
-  non-prod, whatever tool it is for, and Claude's own questions. What blocks still blocks, and what passes still passes.
+  non-prod, whatever tool it is for, and every push the start didn't open. What blocks still blocks, and everything else
+  that passes still passes.
+- **What sessions decide:** Claude's own questions go back to it, to take the option it would recommend if that can be
+  undone and to note it as waiting if not. `away list` shows them apart. A plan it wants approved still waits.
+- **Every session hears the rules,** not only the one you planned with: each main session is told once per run what to
+  decide, what to leave for you and where it may push, when it starts or at its next Bash command. The first time it
+  tries to stop, it is asked once whether work is left. Subagents and `claude -p` runs are left alone. A session that
+  sits idle stays idle until it gets a message.
 - **What never changes while you're away:** `~/.claude/settings.json`, any project's `.claude/settings.json` and
   `settings.local.json`, `~/.local/bin/claude-guard`, `permit`'s map and the files below.
 - **When in doubt it queues.** `~/.local/state/claude-guard/away.json` and `away.on` hold the end time. If one is
@@ -748,6 +756,15 @@ claude-guard away off                 # back early; prints the list
 ],
 "PermissionRequest": [
   { "matcher": "*", "hooks": [{ "type": "command", "command": "~/.local/bin/claude-guard permit", "timeout": 10 }] }
+]
+```
+
+- **The rules and the stop check use two more**, and `away start` says so when one is missing: `claude-guard husky` on
+  SessionStart and PostToolUse (above), and `claude-guard away hook` on Stop:
+
+```json
+"Stop": [
+  { "hooks": [{ "type": "command", "command": "~/.local/bin/claude-guard away hook", "timeout": 5 }] }
 ]
 ```
 
@@ -774,6 +791,11 @@ claude-guard away start 8h --push example-org/site:develop     # only this one (
 claude-guard away start 8h --no-push                           # none
 ```
 
+The first two also open `away/` branches in every repository on the list, so finished work can go up for you to look at
+without touching a branch you use: `git push --no-follow-tags origin HEAD:away/fix-login`. A new one may add anything
+the remote doesn't have yet except pipeline files; an existing one only moves forward. Every other push waits, feature
+branches included.
+
 A push runs only when the main session sends a plain `git push REMOTE BRANCH`, alone or beside `cd`, `git status` and
 `git log`, and the push moves that one branch forward. With `push.followTags` on in git's config, it has to say
 `--no-follow-tags`; the refusal tells Claude so. Tags, force, deletes, `--no-verify`, a remote with another
@@ -782,7 +804,8 @@ address, and commits that touch a pipeline file (`.github/`, `.circleci/`, `.hus
 a commit can change a script that a workflow runs without touching the workflow.
 
 Limits: it can't answer an MCP server's own dialog or the sandbox's network prompt, a repository whose settings already
-turn hooks off isn't covered, and Claude can still end its turn with a question in plain text, so tell it to carry on. The list (`~/.local/state/claude-guard/away.log`, 30 days) holds commands and
+turn hooks off isn't covered, and the rules are instructions: a session can still stop early or end its turn with a
+question in plain text after the one check. The list (`~/.local/state/claude-guard/away.log`, 30 days) holds commands and
 Claude's questions, with the secrets it recognises masked.
 
 ## What it doesn't cover

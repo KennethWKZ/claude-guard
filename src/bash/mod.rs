@@ -5374,6 +5374,8 @@ pub fn is_guard_file(path: &str) -> bool {
     own_files::file(path).is_some()
 }
 
+pub(crate) use git_rules::ask_every_push;
+
 /// A file that says what may run while the person is away.
 pub fn is_away_file(path: &str) -> bool {
     own_files::file(path).is_some_and(own_files::is_away)
@@ -5442,6 +5444,8 @@ pub fn rule_of(reason: &str) -> &'static str {
         "git-protected-delete"
     } else if r.starts_with(git_rules::PUSH_DEPLOY_REASON) {
         "git-deploy-push"
+    } else if r.starts_with(git_rules::PUSH_AWAY_REASON) {
+        "git-away-push"
     } else if r.starts_with(git_rules::PUSH_UNKNOWN_REASON) {
         "git-push-unknown"
     } else if r.starts_with(wrapped_writes::REASON) {

@@ -421,6 +421,9 @@ fn main() {
     let input = hookio::read_stdin();
     let code = match cmd {
         "bash" => {
+            if crash_log == bash::default_crash_log() && away::on() {
+                bash::ask_every_push();
+            }
             let v = bash::decide(&input, &crash_log);
             // As installed, or with a map named: the test suites must not read the person's own.
             let v = if map.is_some() || crash_log == bash::default_crash_log() {
@@ -455,7 +458,16 @@ fn main() {
             bash::emit(&v)
         }
         "read" => read::emit(&read::decide(&input)),
-        _ => husky::emit(&husky::decide(&input, false)),
+        _ => {
+            let outcome = husky::decide(&input, false);
+            // One JSON line per hook call: copies are reported now, and the away rules wait for the next call.
+            if !matches!(outcome, husky::Outcome::Copied(..)) {
+                if let Ok(Some(line)) = quiet_panic::guarded(|| away::rules(&input)) {
+                    println!("{line}");
+                }
+            }
+            husky::emit(&outcome)
+        }
     };
     std::process::exit(code);
 }
