@@ -3477,7 +3477,7 @@ fn pip_in_nested_mode(
                 ..Default::default()
             }
         } else {
-            every_reading(whole, depth == 0)
+            every_reading(whole, depth == 0, true)
         };
         let pip =
             |x: &str, read| PIP.is_match(x) || pip_in_nested_mode(x, cwd, depth + 1, true, read);
@@ -3645,6 +3645,11 @@ fn printed_to_file(seg: &[String]) -> Option<(String, String)> {
 /// The script file a simple command runs: `bash FILE`, `sh -x FILE`, `source FILE`, `. FILE`, `./FILE` or
 /// `/path/FILE` as the verb, also behind argv wrappers (`timeout 9 bash FILE`).
 fn runs_file(seg: &[String]) -> Option<(String, bool)> {
+    file_and_arguments(seg).map(|(file, explicit, _)| (file, explicit))
+}
+
+/// `runs_file`, and the arguments the script gets.
+fn file_and_arguments(seg: &[String]) -> Option<(String, bool, Vec<String>)> {
     let mut seg = seg.to_vec();
     while let Some(inner) = wrappers::argv_wrapper_inner(&seg) {
         seg = inner;
@@ -3660,15 +3665,64 @@ fn runs_file(seg: &[String]) -> Option<(String, bool)> {
         {
             return None;
         }
-        return args
-            .iter()
-            .find(|a| !a.starts_with('-'))
-            .map(|a| (a.clone(), true));
+        let at = args.iter().position(|a| !a.starts_with('-'))?;
+        return Some((args[at].clone(), true, args[at + 1..].to_vec()));
     }
     if verb == "source" || verb == "." {
-        return seg.get(1).map(|a| (a.clone(), true));
+        return seg.get(1).map(|a| (a.clone(), true, seg[2..].to_vec()));
     }
-    seg[0].contains('/').then(|| (seg[0].clone(), false))
+    seg[0]
+        .contains('/')
+        .then(|| (seg[0].clone(), false, seg[1..].to_vec()))
+}
+
+/// The arguments of a shell that runs its input (`bash -s -- a b < f`).
+fn input_arguments(seg: &[String]) -> Option<Vec<String>> {
+    let mut seg = seg.to_vec();
+    while let Some(inner) = wrappers::argv_wrapper_inner(&seg) {
+        seg = inner;
+    }
+    let seg = strip_redirs(&seg);
+    if !contains(C_SHELLS, pyfs::basename(seg.first()?)) {
+        return None;
+    }
+    let at = seg
+        .iter()
+        .position(|a| a.starts_with('-') && !a.starts_with("--") && a.ends_with('s'))?;
+    let rest = &seg[at + 1..];
+    let rest = rest.strip_prefix(&["--".to_string()]).unwrap_or(rest);
+    (!rest.is_empty()).then(|| rest.to_vec())
+}
+
+/// Every way script `file` reads `text` with the arguments the command gives it, and whether each run of it has some.
+/// Nothing for a file only fed to a shell (`bash -s -- a < f`): `input` has its arguments.
+fn with_arguments(
+    raw_segs: &[Vec<String>],
+    file: &str,
+    text: &str,
+    input: &[Vec<String>],
+) -> (Vec<String>, bool) {
+    if as_written() {
+        return (Vec::new(), false);
+    }
+    let runs: Vec<Vec<String>> = raw_segs
+        .iter()
+        .filter_map(|s| file_and_arguments(s))
+        .filter(|(f, ..)| same_path(f, file))
+        .map(|(_, _, args)| args)
+        .collect();
+    let runs = if runs.is_empty() { input } else { &runs };
+    let mut out: Vec<String> = Vec::new();
+    for args in runs.iter().filter(|a| !a.is_empty()) {
+        let args: Vec<String> = args.iter().map(|a| arguments::quoted(a)).collect();
+        for way in arguments::script(text, &args, &arguments::quoted(file)) {
+            if !out.contains(&way) {
+                out.push(way);
+            }
+        }
+    }
+    let every = !out.is_empty() && runs.iter().all(|a| !a.is_empty());
+    (out, every)
 }
 
 /// Bodies of scripts written in this command (heredocs in `written`, plus `echo`/`printf` to a file) that a later
@@ -4427,6 +4481,8 @@ thread_local! {
     static CALLS_TIME: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
     /// When the text being checked has to be done (`OwnLimit`).
     static UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    /// This check and all it leads to are read as written (`AsWritten`).
+    static AS_WRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The next check reads the command being checked, written another way.
     static REWRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -4434,7 +4490,27 @@ thread_local! {
 /// The most other readings of one text.
 const MAX_READINGS: usize = 12;
 
-const CALLS_CUT_SHORT: &str = "calls functions with too many or too long arguments for the guard to check in time. Approve it after reading what the calls run.";
+const CALLS_CUT_SHORT: &str = "hands functions or scripts more arguments than the guard can check in time. Approve it after reading what they run.";
+
+fn as_written() -> bool {
+    AS_WRITTEN.with(std::cell::Cell::get)
+}
+
+/// Reads what follows without filling in arguments, until dropped: a text beside it has them. Otherwise each script in a
+/// chain (`a.sh` runs `b.sh` runs `c.sh`) would be read twice as often as the one before.
+struct AsWritten(bool);
+
+impl AsWritten {
+    fn start() -> Self {
+        AsWritten(AS_WRITTEN.with(|a| a.replace(true)))
+    }
+}
+
+impl Drop for AsWritten {
+    fn drop(&mut self) {
+        AS_WRITTEN.with(|a| a.set(self.0));
+    }
+}
 
 /// How long the texts with the arguments of functions filled in may take in all, so what a long script calls can't use
 /// up the time the command itself needs.
@@ -4493,7 +4569,7 @@ struct Readings {
 /// `whole` written the other ways the shell may read it, each once: from its first word, with defaults filled in, without
 /// the words that turn out empty, with the arguments of its functions filled in, and any of these together. With the
 /// commands in its `<(...)`.
-fn every_reading(whole: &str, typed: bool) -> Readings {
+fn every_reading(whole: &str, typed: bool, with_calls: bool) -> Readings {
     // The other readings leave out the header of `function f { "$@"; }`.
     let typed = typed && !whole.contains("function");
     let start = command_start::read(whole);
@@ -4505,7 +4581,8 @@ fn every_reading(whole: &str, typed: bool) -> Readings {
     loop {
         let mut found: Vec<String> = std::mem::take(&mut next);
         found.extend(empty_words::reading(&all[at], typed && !calls[at]));
-        if let Some((text, why)) = arguments::reading(&all[at]) {
+        let call = with_calls.then(|| arguments::reading(&all[at])).flatten();
+        if let Some((text, why)) = call {
             ask = ask.or(why);
             if all.len() <= MAX_READINGS && !all.contains(&text) {
                 all.push(text);
@@ -4577,6 +4654,7 @@ fn check_mode(
             note_ask(r);
         }
     }
+    let bodies = shell_bodies.clone();
     for body in shell_bodies {
         if let Some(r) = check_mode(&body, cwd, depth + 1, lines, true)? {
             return Ok(Some(r));
@@ -4726,6 +4804,19 @@ fn check_mode(
     // Scripts written and run in the same command (newline pass): `cat > run.sh <<EOF ...; bash run.sh`,
     // `echo '...' > run.sh && ./run.sh`.
     let mut disk: Vec<FileRun> = Vec::new();
+    // Those whose arguments are filled in in a text beside them.
+    let mut filled_scripts: Vec<String> = Vec::new();
+    let input: Vec<Vec<String>> = raw_segs.iter().filter_map(|s| input_arguments(s)).collect();
+    for body in bodies.iter().chain(&piped_scripts(&segs)) {
+        for args in &input {
+            let args: Vec<String> = args.iter().map(|a| arguments::quoted(a)).collect();
+            nested.extend(
+                arguments::script(body, &args, "sh")
+                    .into_iter()
+                    .map(|w| (w, None)),
+            );
+        }
+    }
     // Folders the command `cd`s to, for script paths relative to them (`cd sub && bash x.sh`).
     let cds = cd_targets(&segs, cwd);
     let mut moved = moved_in(&segs, &raw_segs, cwd, &cds, 0)?;
@@ -4756,6 +4847,13 @@ fn check_mode(
                     (s, h)
                 }),
         );
+        for (file, body) in &written {
+            let (ways, every) = with_arguments(&raw_segs, file, body, &[]);
+            if every {
+                filled_scripts.push(body.clone());
+            }
+            nested.extend(ways.into_iter().map(|w| (w, None)));
+        }
         // Script files on disk it runs (`bash scripts/x.sh`, `cat x | bash`), checked last. Their text is the
         // running shell's to expand.
         disk = files_run(&raw_segs, &raw_homes, &segs, &seg_homes, &written)
@@ -5418,7 +5516,7 @@ fn check_mode(
             processes: command_start::read(whole).processes,
             ..Default::default()
         },
-        (true, false) => every_reading(whole, depth == 0 && !scripts::inside()),
+        (true, false) => every_reading(whole, depth == 0 && !scripts::inside(), !as_written()),
     };
     if let Some(r) = ask.filter(|_| !ssm::server_mode()) {
         note_ask(r);
@@ -5432,6 +5530,7 @@ fn check_mode(
             return Ok(Some(r));
         }
     }
+    let has_calls = others.iter().any(|(_, calls)| *calls);
     for (reading, calls) in others {
         WRITTEN_OUT.with(|w| w.set(true));
         REWRITTEN.with(|r| r.set(true));
@@ -5445,6 +5544,7 @@ fn check_mode(
             return Ok(Some(r));
         }
     }
+    let _as_written = has_calls.then(AsWritten::start);
     // A string that doesn't parse is allowed, as the whole command is.
     for (k, (inner, home)) in nested.into_iter().enumerate() {
         if past_deadline() {
@@ -5470,6 +5570,7 @@ fn check_mode(
             }
             None => None,
         };
+        let _as_written = filled_scripts.contains(&inner).then(AsWritten::start);
         if let Some(r) = check_mode(&inner, cwd, depth + 1, lines, true)? {
             return Ok(Some(r));
         }
@@ -5515,14 +5616,26 @@ fn check_mode(
                 // `cd "$(dirname "$0")"` and the like: relative paths after it are the script's folder's.
                 let text = scripts::own_dir_cds(&text, &canon);
                 let mut r = Ok(None);
+                let mut texts: Vec<(String, bool, bool)> = Vec::new();
                 for t in filters::outputs(&chain, &text) {
+                    let (ways, every) = with_arguments(&raw_segs, &file, &t, &input);
+                    texts.push((t, false, every));
+                    texts.extend(ways.into_iter().map(|w| (w, true, false)));
+                }
+                for (t, given, filled_beside) in texts {
                     let key = (
                         canon.to_string_lossy().into_owned(),
                         text_hash(&t),
                         cwd_str(cwd).unwrap_or_default().to_string(),
                         context::home(),
-                        format!("{lines} {} {:?}", ssm::server_mode(), secrets::current()),
-                        context::fingerprint(),
+                        format!(
+                            "{lines} {} {} {} {:?}",
+                            ssm::in_variant(),
+                            filled_beside || as_written(),
+                            ssm::server_mode(),
+                            secrets::current()
+                        ),
+                        context::fingerprint() ^ empty_words::fingerprint().rotate_left(1),
                     );
                     if let Some(ask) = SCRIPTS_CLEAN.with(|c| c.borrow().get(&key).cloned()) {
                         if let Some(reason) = ask {
@@ -5531,7 +5644,14 @@ fn check_mode(
                         continue;
                     }
                     let before = ASK.with(|a| a.borrow().is_some());
+                    let _as_written = filled_beside.then(AsWritten::start);
+                    let own_limit = given.then(OwnLimit::start);
                     r = check_mode(&t, cwd, depth + 1, lines, true);
+                    let found = r.as_ref().ok().and_then(|r| r.as_deref());
+                    if own_limit.is_some_and(|l| l.over(found)) {
+                        note_ask(CALLS_CUT_SHORT.into());
+                        r = Ok(None);
+                    }
                     if !matches!(r, Ok(None)) {
                         break;
                     }
@@ -5838,7 +5958,7 @@ pub(crate) fn readings(command: &str) -> Vec<String> {
     for text in &texts {
         let Readings {
             processes, others, ..
-        } = every_reading(text, true);
+        } = every_reading(text, true, true);
         out.extend(others.into_iter().map(|(text, _)| text));
         for p in processes {
             out.extend(readings(&p.body));

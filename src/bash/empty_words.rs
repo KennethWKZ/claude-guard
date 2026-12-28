@@ -229,6 +229,23 @@ fn set_in(text: &str) -> (Rc<Set>, bool) {
     read
 }
 
+/// A hash of what the commands around a script may set, for its cached verdict: `$y dropdb a` is another command where `y` may hold
+/// something.
+pub(super) fn fingerprint() -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut names = std::collections::BTreeSet::new();
+    let (mut remote, mut unread) = (false, false);
+    for text in context::all_texts() {
+        let (set, _) = set_in(&text);
+        names.extend(set.given.iter().cloned());
+        remote |= set.remote;
+        unread |= set.unread;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (names, remote, unread).hash(&mut h);
+    h.finish()
+}
+
 impl Around {
     pub(super) fn of(texts: Vec<String>, command: &str) -> Self {
         Around {

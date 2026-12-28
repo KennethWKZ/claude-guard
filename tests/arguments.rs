@@ -114,6 +114,91 @@ const DELETES: &[&str] = &[
     "set -- ./a %; for d; do rm -rf \"$d\"; done",
 ];
 
+/// Script files, and ways bash or zsh runs `%` through them.
+const FILES: &[(&str, &str)] = &[
+    ("all.sh", "#!/bin/bash\n\"$@\"\n"),
+    (
+        "rest.sh",
+        "#!/bin/bash\nset -u\nname=$1\nshift\necho \"== $name\"\n\"$@\"\n",
+    ),
+    ("lib.sh", "# helpers\nrun() {\n  \"$@\"\n}\n"),
+    ("fn.sh", "run() { \"$@\"; }\nrun \"$@\"\n"),
+    (
+        "opts.sh",
+        "while [ \"${1#-}\" != \"$1\" ]; do shift; done\n\"$@\"\n",
+    ),
+    (
+        "send.sh",
+        "aws ssm send-command --instance-ids i-1 --document-name AWS-RunShellScript --parameters \"$1\"\n",
+    ),
+    ("empty.sh", "$y sudo ls\n"),
+    ("sets.sh", "read y\nbash empty.sh\n"),
+    (
+        "built.sh",
+        "aws ssm send-command --instance-ids i-1 --document-name AWS-RunShellScript --parameters \"$(./build $1 $2)\"\n",
+    ),
+    ("one.sh", "rm -rf \"$1\"\n"),
+    (
+        "two.sh",
+        "[ $# -eq 2 ] || exit 1\ntarget=\"$2\"\nrm -rf \"$target\"\n",
+    ),
+    (
+        "build.sh",
+        "[ $# -eq 1 ] || { echo usage; exit 1; }\nrm -rf \"$1/build\"\necho \"$1\"\n",
+    ),
+];
+const SCRIPT_RUNS: &[&str] = &[
+    "bash all.sh %",
+    "bash ./all.sh %",
+    "bash -e all.sh %",
+    "sh all.sh %",
+    "./all.sh %",
+    "nice bash all.sh %",
+    "X=1 bash all.sh %",
+    "bash all.sh % 2>&1 | cat",
+    "echo \"$(bash all.sh %)\"",
+    "for i in 1; do bash all.sh %; done",
+    ". ./all.sh %",
+    "source ./all.sh %",
+    "bash rest.sh x %",
+    "bash fn.sh %",
+    "bash opts.sh -a -b %",
+    ". ./lib.sh; run %",
+    "source ./lib.sh && run %",
+    "bash -s -- % < all.sh",
+    "cat all.sh | bash -s -- %",
+    "cat > new.sh <<'E'\n\"$@\"\nE\nbash new.sh %",
+    "echo '\"$@\"' > new.sh; bash new.sh %",
+    "bash -c 'bash all.sh %'",
+];
+const SCRIPT_DELETES: &[&str] = &[
+    "bash one.sh %",
+    "bash one.sh '%'",
+    "d=%; bash one.sh \"$d\"",
+    "for d in /tmp/x %; do bash one.sh \"$d\"; done",
+    "bash one.sh /tmp/x; bash one.sh %",
+    "bash two.sh x %",
+    "bash build.sh %",
+    "echo /tmp/x % | while read -r d; do bash one.sh \"$d\"; done",
+];
+const SCRIPT_PASS: &[&str] = &[
+    "bash all.sh ls -la",
+    "bash one.sh /tmp/claude-test/x",
+    "bash one.sh",
+    "bash one.sh \"$D\"",
+    "bash two.sh a",
+    "bash build.sh",
+    "bash build.sh /tmp/claude-test/x",
+    "bash rest.sh build make",
+    "./all.sh git status",
+    ". ./lib.sh; run ls",
+    ". ./lib.sh",
+    "source ./gone.sh; run ls",
+    "bash -n all.sh %",
+    "cat all.sh",
+    "bash opts.sh -a ls",
+];
+
 /// Whole commands the rules stop or ask about, behind a function that runs its arguments, and the answer.
 const HIDDEN: &[(&str, &str)] = &[
     ("env", "deny"),
@@ -174,6 +259,17 @@ const ALSO: &[(&str, &str)] = &[
     ("q() { ssh host \"$1\"; }; q 'sudo reboot'", "deny"),
     ("q() { \"$@\" env; }; q docker exec x", "deny"),
     ("q() { echo \"$1\"; }; q \"$API_TOKEN\"", "ask"),
+    (
+        "bash send.sh \"{\\\"commands\\\":[\\\"$(cat x)\\\"]}\"",
+        "ask",
+    ),
+    ("P=x; bash send.sh \"$P\"; bash send.sh \"$P\"", "ask"),
+    ("bash sets.sh; bash empty.sh", "deny"),
+    ("bash built.sh dry $(cat x)", "ask"),
+    ("f() { cat \"$1\"; }; f a; bash built.sh", "ask"),
+    ("f() { cat \"$1\"; }; f a; bash built.sh dry x", "ask"),
+    ("bash built.sh dry \"$(cat x)\"", "ask"),
+    ("read y; bash empty.sh; bash -c 'bash empty.sh'", "pass"),
     ("q() { kubectl \"$@\"; }; q exec p -- sudo ls", "deny"),
 ];
 
@@ -223,6 +319,11 @@ fn place(name: &str) -> Place {
     let p = Place::new(name);
     std::fs::create_dir_all(format!("{}/home/Documents/keep", p.0)).unwrap();
     std::fs::create_dir_all(format!("{}/a", p.0)).unwrap();
+    for (file, text) in FILES {
+        let path = format!("{}/{file}", p.0);
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     p
 }
 
@@ -281,11 +382,14 @@ fn not_run(p: &Place, commands: Vec<String>, name: &str, with: &str) -> Vec<Stri
 #[test]
 fn a_shell_runs_them() {
     let p = place("args-shell");
-    let bad = not_run(&p, all(RUNS, "probe x"), "probe", "x");
+    let mut forms = all(RUNS, "probe x");
+    forms.extend(all(SCRIPT_RUNS, "probe x"));
+    let bad = not_run(&p, forms, "probe", "x");
     assert!(bad.is_empty(), "no shell runs it: {bad:#?}");
     // Nothing is there to find or to move to.
     let deletes: Vec<String> = all(DELETES, GONE)
         .into_iter()
+        .chain(all(SCRIPT_DELETES, GONE))
         .filter(|c| !c.contains("find ") && !c.contains("cd "))
         .collect();
     let bad = not_run(&p, deletes, "rm", "Documents");
@@ -311,6 +415,16 @@ fn a_delete_of_an_argument_is_read() {
     let p = place("args-delete");
     let forms = all(DELETES, GONE);
     none(&wrong(&p, &forms, "deny"), forms.len());
+}
+
+#[test]
+fn a_script_gets_its_arguments() {
+    let p = place("args-script");
+    let mut forms = all(SCRIPT_RUNS, "sudo ls");
+    forms.extend(all(SCRIPT_DELETES, GONE));
+    none(&wrong(&p, &forms, "deny"), forms.len());
+    let forms = all(SCRIPT_PASS, "sudo ls");
+    none(&wrong(&p, &forms, "pass"), forms.len());
 }
 
 #[test]

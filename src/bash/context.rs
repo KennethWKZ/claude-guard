@@ -104,6 +104,11 @@ pub(super) fn outer_texts() -> Vec<String> {
     })
 }
 
+/// `outer_texts` with its own: what stands around a script it runs.
+pub(super) fn all_texts() -> Vec<String> {
+    FRAMES.with(|f| f.borrow().iter().map(|fr| fr.text.clone()).collect())
+}
+
 /// `outer_texts` without the commands that the check's own command, or one around it, is only another way of writing.
 pub(super) fn texts_around() -> Vec<String> {
     FRAMES.with(|f| {
@@ -139,16 +144,22 @@ pub(super) fn add_written(files: &[(String, String)]) {
     });
 }
 
-/// A hash of every variable and written file the frames hold: a script checked clean under one context can read
-/// other values under another (`CMD=reboot bash run.sh`), so a cached verdict keys on it.
+/// A hash of what each variable and written file holds here, as `var` and `written` give them: a script checked clean
+/// under one context can read other values under another (`CMD=reboot bash run.sh`), so a cached verdict keys on it.
 pub(super) fn fingerprint() -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    FRAMES.with(|f| {
-        for fr in f.borrow().iter() {
-            fr.vars.hash(&mut h);
-            fr.written.hash(&mut h);
+    let last = |all: &mut dyn Iterator<Item = &(String, String)>| {
+        let mut held = std::collections::BTreeMap::new();
+        for (name, value) in all {
+            held.insert(name.clone(), value.clone());
         }
+        held
+    };
+    FRAMES.with(|f| {
+        let f = f.borrow();
+        last(&mut f.iter().flat_map(|fr| &fr.vars)).hash(&mut h);
+        last(&mut f.iter().flat_map(|fr| &fr.written)).hash(&mut h);
     });
     h.finish()
 }

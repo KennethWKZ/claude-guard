@@ -261,7 +261,8 @@ the command around it, so the arguments after it are checked as well (`cat $(tru
 Rust only: the Python guard ended the command at the `)` and let them through).
 
 A call of a function is also read as what it runs, with its arguments in place (`"$@"`, `$1`, `${1:-x}`, `shift`,
-`for d; do`), and so are the string of `bash -c '…' name arguments` and what follows `set --` (Rust only;
+`for d; do`), and so are the string of `bash -c '…' name arguments`, what follows `set --`, a script file run with
+arguments, `bash -s -- a`, and the functions of a sourced file (Rust only;
 [ADR 0022](docs/adr/0022-arguments-are-filled-in.md)). An argument whose value isn't known stays a variable. Calls that
 take more than 3 seconds to read ask.
 

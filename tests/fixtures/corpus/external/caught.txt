@@ -5179,6 +5179,7 @@ shell-resolution.parallel-template-valid
 shell-resolution.parameter-assign-command-resolves
 shell-resolution.prefix-assignment-default-persists
 shell-resolution.prefix-environment-enters-child
+shell-resolution.printf-1-rf-tmp-commands-source-tmp-commands-rm
 shell-resolution.prlimit-child-argv-unknown-option
 shell-resolution.prlimit-child-argv-valid
 shell-resolution.read-unknown-path-does-not-invent-root

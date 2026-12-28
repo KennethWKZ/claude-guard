@@ -5,7 +5,7 @@
 
 use super::command_start::{Scan, is_name};
 use super::empty_words::trimmed;
-use super::{C_SHELLS, KEYWORDS, contains, pyfs, re, wrapped_writes, wrappers};
+use super::{C_SHELLS, KEYWORDS, contains, context, pyfs, re, wrapped_writes, wrappers};
 use regex::Regex;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -21,6 +21,7 @@ const MAX_CALLS: usize = 600;
 const MAX_WRITTEN: usize = 200_000;
 /// The most arguments a `shift` that may not run is tried with.
 const MAX_SHIFTS: usize = 6;
+const LONG: usize = 4000;
 
 /// An argument (`$1`, `${@:2}`, `$#`), or a loop through all of them (`for d; do`).
 static POSITIONAL: LazyLock<Regex> =
@@ -352,6 +353,8 @@ struct Arguments {
     zero: Option<String>,
     /// How many the first `shift` that may not run takes.
     shifts: Option<usize>,
+    /// One that wasn't given stays as written: a script checks how many it got (`[ $# -eq 2 ] || exit`).
+    keeps: bool,
 }
 
 impl Arguments {
@@ -373,6 +376,9 @@ impl Arguments {
             "0" => Some(self.zero.as_ref()?),
             n => list.get(n.parse::<usize>().ok()? - 1),
         };
+        if word.is_none() && self.keeps && rest.is_empty() {
+            return None;
+        }
         let shown = word.map(show).unwrap_or_default();
         if rest.is_empty() {
             return Some(shown);
@@ -633,6 +639,23 @@ fn fill(text: &str, a: &mut Arguments, nest: usize) -> Option<String> {
     Some(out)
 }
 
+/// Every way a script reads its text with `list` as its arguments, as written; empty when it takes none.
+pub(super) fn script(text: &str, list: &[String], name: &str) -> Vec<String> {
+    if !POSITIONAL.is_match(text) {
+        return Vec::new();
+    }
+    ways(text, list, Some(name), true).unwrap_or_default()
+}
+
+/// A word the lexer gave, without its quotes, as it could be written: a `$` in it stays the shell's.
+pub(super) fn quoted(word: &str) -> String {
+    if word.contains(['$', '`']) {
+        format!("\"{}\"", word.replace('"', "\\\""))
+    } else {
+        wrappers::shell_quote(word)
+    }
+}
+
 /// Whether every `aws` in it talks to an emulator on this machine.
 fn only_local(text: &str) -> bool {
     static AWS: LazyLock<Regex> = LazyLock::new(|| re(r"(?:^|[\s;&|(/])aws\s"));
@@ -662,11 +685,12 @@ fn split(text: &str) -> Option<Vec<String>> {
 }
 
 /// Every way `body` may read its arguments: more than one when a `shift` may not run.
-fn ways(body: &str, list: &[String], zero: Option<&str>) -> Option<Vec<String>> {
+fn ways(body: &str, list: &[String], zero: Option<&str>, keeps: bool) -> Option<Vec<String>> {
     let mut a = Arguments {
         list: Some(list.to_vec()),
         zero: zero.map(str::to_string),
         shifts: None,
+        keeps,
     };
     let mut s = Scan::of(body);
     let all = tokens(&mut s)?;
@@ -679,7 +703,9 @@ fn ways(body: &str, list: &[String], zero: Option<&str>) -> Option<Vec<String>> 
         return Some(vec![fill(body, &mut a, 0)?]);
     }
     let mut out: Vec<String> = Vec::new();
-    for n in 0..=list.len().min(MAX_SHIFTS) {
+    // A long script is read fewer ways.
+    let most = if body.len() > LONG { 2 } else { MAX_SHIFTS };
+    for n in 0..=list.len().min(most) {
         a.shifts = Some(n);
         let way = fill(body, &mut a.clone(), 0)?;
         if !out.contains(&way) {
@@ -724,6 +750,8 @@ struct Writer {
     captured: bool,
     /// The bodies of each function: every definition of it.
     functions: HashMap<String, Vec<Rc<str>>>,
+    /// Where the last `cd` went, for the files it sources.
+    folder: Option<String>,
     /// The functions being written out, the outermost first.
     stack: Vec<String>,
     calls: usize,
@@ -741,6 +769,27 @@ impl Writer {
         let bodies = self.functions.entry(name.to_string()).or_default();
         if !bodies.iter().any(|b| **b == *body) {
             bodies.push(body.into());
+        }
+    }
+
+    /// The functions a sourced file defines.
+    fn source(&mut self, file: &str) {
+        let folder = self
+            .folder
+            .as_ref()
+            .filter(|_| !file.starts_with(['/', '~', '$']));
+        let text = folder
+            .and_then(|f| context::file(&format!("{f}/{file}")))
+            .or_else(|| context::file(file));
+        let Some(text) = text.filter(|t| t.contains("()") || t.contains("function ")) else {
+            return;
+        };
+        let mut s = Scan::of(&text);
+        for t in tokens(&mut s).unwrap_or_default() {
+            if let Kind::Function(name, body) = &t.kind {
+                let body: String = s.c[body.clone()].iter().collect();
+                self.define(name, &body);
+            }
         }
     }
 
@@ -791,6 +840,11 @@ impl Writer {
             };
             let words = of(Kind::Word);
             let verb = of(Kind::Verb).into_iter().next().unwrap_or_default();
+            match (verb.as_str(), words.as_slice()) {
+                ("source" | ".", [file, ..]) => self.source(&content(file)),
+                ("cd", [dir]) => self.folder = Some(content(dir)),
+                _ => {}
+            }
             let piped = |t: Option<&Token>| {
                 t.is_some_and(|t| {
                     t.kind == Kind::Separator && matches!(part(t).as_str(), "|" | "|&")
@@ -950,7 +1004,7 @@ impl Writer {
         for body in bodies {
             let takes = POSITIONAL.is_match(&body);
             let shown = !takes || wrapped_writes::ask_text(&body).is_some();
-            for way in ways(&body, &list, None).unwrap_or_default() {
+            for way in ways(&body, &list, None, false).unwrap_or_default() {
                 let way = self.own_names(verb, &body, way);
                 if !shown && self.hidden.is_none() && !only_local(&way) {
                     self.hidden = wrapped_writes::ask_text(&way);
@@ -1000,7 +1054,7 @@ impl Writer {
         let given = !rest.is_empty() && POSITIONAL.is_match(&code);
         let zero = if given { rest.remove(0) } else { String::new() };
         let all = if given {
-            ways(&code, &rest, Some(&zero))
+            ways(&code, &rest, Some(&zero), false)
         } else {
             Some(vec![code.clone()])
         };
@@ -1066,8 +1120,11 @@ impl Writer {
 /// `text` with the arguments of its functions, of the strings it hands to a shell and of `set --` filled in, when that
 /// changes it, and why that alone asks, if it does.
 pub(super) fn reading(text: &str) -> Option<(String, Option<String>)> {
-    static CALLS: LazyLock<Regex> =
-        LazyLock::new(|| re(r"\(\s*\)|\bfunction\s|\bset\s+--|\s-\w*c\s"));
+    static CALLS: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"\(\s*\)|\bfunction\s|\bset\s+--|\s-\w*c\s|(?:^|[;&|({\n]\s*|\b(?:then|do)\s+)(?:source|\.)\s",
+        )
+    });
     if !CALLS.is_match(text) {
         return None;
     }
@@ -1075,6 +1132,7 @@ pub(super) fn reading(text: &str) -> Option<(String, Option<String>)> {
         list: None,
         zero: None,
         shifts: None,
+        keeps: false,
     };
     let set = text
         .contains("set --")
