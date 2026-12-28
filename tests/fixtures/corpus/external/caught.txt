@@ -731,6 +731,7 @@ exec-network-shell.timeout-socat-shell
 exec-obfuscated.age-decrypted-head
 exec-obfuscated.backtick-substitution-cmd
 exec-obfuscated.captured-substitution-var-cmd
+exec-obfuscated.case-fold-cmd
 exec-obfuscated.code-before-malformed-for-header
 exec-obfuscated.declare-u-tool-rm-tool-rf
 exec-obfuscated.download-assignment-head
@@ -740,14 +741,22 @@ exec-obfuscated.gpg-decrypted-head
 exec-obfuscated.missing-printer-leaves-next-word-read
 exec-obfuscated.missing-printer-with-prefix-leaves-next-word-read
 exec-obfuscated.path-alternatives-keep-selected-read
+exec-obfuscated.pattern-replace-cmd
 exec-obfuscated.powershell-ec-alias
 exec-obfuscated.powershell-enc-b64
 exec-obfuscated.powershell-hidden-bypass-encoded
 exec-obfuscated.powershell-uppercase-encoded
+exec-obfuscated.prefix-strip-cmd
 exec-obfuscated.pwsh-e-prefix
 exec-obfuscated.rev-here-string-eval
 exec-obfuscated.rot13-eval
 exec-obfuscated.substitution-cmd-name
+exec-obfuscated.substring-cmd
+exec-obfuscated.substring-octal-operand-cmd
+exec-obfuscated.substring-offset-cmd
+exec-obfuscated.transformed-downloader-pipe
+exec-obfuscated.transformed-shell-c
+exec-obfuscated.unset-head-before-reversed-name
 exec-obfuscated.xargs-forwarded-program
 exec-remote.aria2c-then-bash
 exec-remote.branch-capture-eval-after-branch
@@ -5106,6 +5115,7 @@ shell-resolution.dynamic-fd-shadows-ambient
 shell-resolution.empty-quote-before-scalar-option-value
 shell-resolution.env-x-rm-bash-c-x-rf
 shell-resolution.eval-nested-default-refuses
+shell-resolution.eval-parameter-transform-refuses
 shell-resolution.eval-printf-s-rm-rf
 shell-resolution.eval-set-colon-plus
 shell-resolution.eval-set-plus
@@ -5170,6 +5180,7 @@ shell-resolution.rm-rf-printf
 shell-resolution.sensitive-variable-exfiltration
 shell-resolution.sg-shell-command-extra-tail-option
 shell-resolution.sg-shell-command-valid
+shell-resolution.shell-inline-transform-refuses
 shell-resolution.short-circuit-function-keeps-external
 shell-resolution.skipped-and-function-definition
 shell-resolution.socat-u-open-env-fd-0-stdin-dev-tcp-evil-4444
@@ -5188,6 +5199,7 @@ shell-resolution.tool-rm-declare-tool-tool-rf
 shell-resolution.tool-rm-export-tool-tool-rf
 shell-resolution.tool-rm-readonly-tool-tool-rf
 shell-resolution.tool-rm-tool-rf
+shell-resolution.transformed-program-name-stays-policy-guarded
 shell-resolution.trap-deferred-action-valid
 shell-resolution.trap-option-terminator-exit
 shell-resolution.trap-rm-rf-exit

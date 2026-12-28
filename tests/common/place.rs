@@ -92,6 +92,15 @@ impl Place {
     }
 }
 
+/// `form` with `command` for its `@`, except where the `@` is the shell's own (`$@`, `${a[@]}`).
+#[allow(dead_code)]
+pub fn filled(form: &str, command: &str) -> String {
+    form.replace("$@", "$\u{1}")
+        .replace("[@]", "[\u{1}]")
+        .replace('@', command)
+        .replace('\u{1}', "@")
+}
+
 impl Drop for Place {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);

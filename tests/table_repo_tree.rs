@@ -127,6 +127,8 @@ fn git_operations_on_the_shared_tree() {
         "noglob git commit -m x",
         "cat <(git commit -m x)",
         "${G:-git} commit -m x",
+        "$y git commit -m x",
+        "gi${y}t commit -m x",
     ] {
         assert_eq!(
             blocked(&d, c),

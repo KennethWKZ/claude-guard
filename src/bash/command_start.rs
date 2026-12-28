@@ -98,9 +98,9 @@ enum Piece {
 }
 
 #[derive(Default)]
-struct Scan {
-    c: Vec<char>,
-    i: usize,
+pub(super) struct Scan {
+    pub(super) c: Vec<char>,
+    pub(super) i: usize,
     comments: Comments,
     /// Heredocs whose bodies start after this line: (leading tabs dropped, end marker).
     heredocs: Vec<(bool, String)>,
@@ -116,16 +116,23 @@ fn is_blank(c: char) -> bool {
 }
 
 impl Scan {
-    fn at(&self, k: usize) -> Option<char> {
+    pub(super) fn of(text: &str) -> Scan {
+        Scan {
+            c: text.chars().collect(),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn at(&self, k: usize) -> Option<char> {
         self.c.get(self.i + k).copied()
     }
 
-    fn text(&self, from: usize) -> String {
+    pub(super) fn text(&self, from: usize) -> String {
         self.c[from..self.i.min(self.c.len())].iter().collect()
     }
 
     /// Blanks, and a backslash before a newline.
-    fn blanks(&mut self) {
+    pub(super) fn blanks(&mut self) {
         loop {
             match (self.at(0), self.at(1)) {
                 (Some(c), _) if is_blank(c) => self.i += 1,
@@ -136,7 +143,7 @@ impl Scan {
     }
 
     /// The separators, comment and heredoc bodies up to the next command, copied.
-    fn separator(&mut self) -> Option<()> {
+    pub(super) fn separator(&mut self) -> Option<()> {
         let from = self.i;
         while let Some(c) = self.at(0) {
             if c == '\n' {
@@ -201,26 +208,13 @@ impl Scan {
             let from = self.i;
             self.blanks();
             let blanks = self.text(from);
-            let end = |c: char| c == '\n' || ";|()".contains(c);
-            let stop = match self.at(0) {
-                None => true,
-                Some('&') => self.at(1) != Some('>'),
-                Some('(') if self.at(1) == Some('(') => {
-                    match self.comments.arithmetic(&self.c, self.i) {
-                        Some(to) => {
-                            let from = self.i;
-                            self.i = to;
-                            pieces.push(Piece::Word(blanks + &self.text(from)));
-                            head = false;
-                            continue;
-                        }
-                        None => true,
-                    }
-                }
-                Some(c) => end(c),
-            };
             let word_from = self.i;
-            if stop || self.comments.starts(&self.c, self.i) {
+            if self.arithmetic() {
+                pieces.push(Piece::Word(blanks + &self.text(word_from)));
+                head = false;
+                continue;
+            }
+            if self.ends() {
                 self.i = from;
                 break;
             }
@@ -310,8 +304,28 @@ impl Scan {
         Some(())
     }
 
+    /// Moves past a `((...))` that starts here.
+    pub(super) fn arithmetic(&mut self) -> bool {
+        let to = match (self.at(0), self.at(1)) {
+            (Some('('), Some('(')) => self.comments.arithmetic(&self.c, self.i),
+            _ => None,
+        };
+        self.i = to.unwrap_or(self.i);
+        to.is_some()
+    }
+
+    /// Whether the simple command ends here, where a word could start.
+    pub(super) fn ends(&mut self) -> bool {
+        let stop = match self.at(0) {
+            None => true,
+            Some('&') => self.at(1) != Some('>'),
+            Some(c) => "\n;|()".contains(c),
+        };
+        stop || self.comments.starts(&self.c, self.i)
+    }
+
     /// `[[ ... ]]` from `from`, where `<`, `>`, `&&` and `(` are its own.
-    fn test(&mut self, from: usize) -> Option<String> {
+    pub(super) fn test(&mut self, from: usize) -> Option<String> {
         loop {
             self.blanks();
             let word = self.i;
@@ -328,7 +342,7 @@ impl Scan {
     }
 
     /// Reads a redirect with its target; false when none starts here.
-    fn redirect(&mut self) -> Option<bool> {
+    pub(super) fn redirect(&mut self) -> Option<bool> {
         let start = self.i;
         let mut k = 0;
         if self.at(0) == Some('{') {
@@ -379,7 +393,7 @@ impl Scan {
     }
 
     /// Moves past one word. `keep`: note the commands in its `<(...)`.
-    fn word(&mut self, keep: bool, nest: usize) -> Option<()> {
+    pub(super) fn word(&mut self, keep: bool, nest: usize) -> Option<()> {
         while let Some(c) = self.at(0) {
             match c {
                 '<' | '>' if self.at(1) == Some('(') => {
@@ -409,7 +423,7 @@ impl Scan {
     }
 
     /// Moves past one char, quoted string or expansion.
-    fn unit(&mut self, nest: usize) -> Option<()> {
+    pub(super) fn unit(&mut self, nest: usize) -> Option<()> {
         if nest > MAX_NEST {
             return None;
         }
@@ -440,7 +454,7 @@ impl Scan {
     }
 
     /// `$(...)`, `${...}`, backticks, an escaped char, or one char: what double quotes leave alive.
-    fn expansion_or_char(&mut self, nest: usize) -> Option<()> {
+    pub(super) fn expansion_or_char(&mut self, nest: usize) -> Option<()> {
         match (self.at(0)?, self.at(1)) {
             ('\\', _) => self.escaped()?,
             ('`', _) => {
@@ -476,7 +490,7 @@ impl Scan {
     }
 
     /// Moves past `(...)`: code, with its own quotes, comments, heredocs and case patterns.
-    fn parens(&mut self, nest: usize) -> Option<()> {
+    pub(super) fn parens(&mut self, nest: usize) -> Option<()> {
         if nest > MAX_NEST {
             return None;
         }
@@ -533,10 +547,7 @@ impl Scan {
 
 /// `word` with its first default filled in; `Some(None)` when it has none.
 fn filled_once(word: &str, fill: Fill) -> Option<Option<String>> {
-    let mut s = Scan {
-        c: word.chars().collect(),
-        ..Default::default()
-    };
+    let mut s = Scan::of(word);
     let mut in_double = false;
     while let Some(c) = s.at(0) {
         if c == '"' {
@@ -592,13 +603,13 @@ fn default_in(inner: &str) -> Option<(char, &str)> {
     Some((op, &rest[1..]))
 }
 
-fn is_name(s: &str) -> bool {
+pub(super) fn is_name(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// `word` without its quotes and backslashes.
-fn unquoted(word: &str) -> String {
+pub(super) fn unquoted(word: &str) -> String {
     let mut out = String::new();
     let mut chars = word.chars();
     while let Some(c) = chars.next() {

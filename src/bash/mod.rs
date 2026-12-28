@@ -128,6 +128,7 @@ mod command_start;
 mod context;
 mod deletes;
 mod disk_wipe;
+mod empty_words;
 mod env_code;
 mod fetch_env;
 mod filters;
@@ -3441,10 +3442,16 @@ fn nested_commands(seg: &[String]) -> Vec<String> {
 /// True if a string `nested_commands` finds in `command`, at any depth, holds a `pip install` (block-pip's rule
 /// only read the command's own lines).
 fn pip_in_nested(command: &str, cwd: &Cwd, depth: usize) -> bool {
-    pip_in_nested_mode(command, cwd, depth, true)
+    pip_in_nested_mode(command, cwd, depth, true, false)
 }
 
-fn pip_in_nested_mode(command: &str, cwd: &Cwd, depth: usize, expand: bool) -> bool {
+fn pip_in_nested_mode(
+    command: &str,
+    cwd: &Cwd,
+    depth: usize,
+    expand: bool,
+    written_out: bool,
+) -> bool {
     if depth > MAX_DEPTH {
         return false; // check() already crashed (blocked) at this depth
     }
@@ -3460,21 +3467,20 @@ fn pip_in_nested_mode(command: &str, cwd: &Cwd, depth: usize, expand: bool) -> b
     }
     // Written out from its first word, and what stands in `<(...)` (as check_mode does).
     if expand {
-        let start = command_start::read(whole);
-        let bodies = start.processes.into_iter().map(|p| p.body);
-        if start
-            .plain
-            .into_iter()
-            .chain(start.defaults)
-            .chain(bodies)
-            .any(|x| PIP.is_match(&x) || pip_in_nested(&x, cwd, depth + 1))
-        {
+        let (processes, others) = if written_out {
+            (command_start::read(whole).processes, Vec::new())
+        } else {
+            every_reading(whole, depth == 0)
+        };
+        let pip =
+            |x: &str, read| PIP.is_match(x) || pip_in_nested_mode(x, cwd, depth + 1, true, read);
+        if processes.iter().any(|p| pip(&p.body, false)) || others.iter().any(|x| pip(x, true)) {
             return true;
         }
     }
     // Its substitutions as single words (as check_mode does).
     if let Some(flat) = flatten_substitutions(&command) {
-        if pip_in_nested_mode(&flat, cwd, depth + 1, expand) {
+        if pip_in_nested_mode(&flat, cwd, depth + 1, expand, written_out) {
             return true;
         }
     }
@@ -3484,7 +3490,7 @@ fn pip_in_nested_mode(command: &str, cwd: &Cwd, depth: usize, expand: bool) -> b
     // Variables set in the command, once (as check_mode does).
     if expand {
         if let Some(x) = expand_vars(&command, &raw) {
-            if PIP.is_match(&x) || pip_in_nested_mode(&x, cwd, depth + 1, false) {
+            if PIP.is_match(&x) || pip_in_nested_mode(&x, cwd, depth + 1, false, false) {
                 return true;
             }
         }
@@ -4394,6 +4400,40 @@ fn deadline_reason() -> String {
     )
 }
 
+thread_local! {
+    /// The next check reads one of `every_reading`'s texts, whose other readings are checked beside it.
+    static WRITTEN_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The most other readings of one text.
+const MAX_READINGS: usize = 12;
+
+/// `whole` written the other ways the shell may read it, each once: from its first word, with defaults filled in, without
+/// the words that turn out empty, and any of these together. With the commands in its `<(...)`.
+fn every_reading(whole: &str, typed: bool) -> (Vec<command_start::Process>, Vec<String>) {
+    // The other readings leave out the header of `function f { "$@"; }`.
+    let typed = typed && !whole.contains("function");
+    let start = command_start::read(whole);
+    let mut all = vec![whole.to_string()];
+    let mut next = start.plain.into_iter().chain(start.defaults).collect();
+    let mut at = 0;
+    loop {
+        let mut found: Vec<String> = std::mem::take(&mut next);
+        found.extend(empty_words::reading(&all[at], typed));
+        for f in found {
+            if all.len() <= MAX_READINGS && !all.contains(&f) {
+                all.push(f);
+            }
+        }
+        at += 1;
+        let Some(text) = all.get(at) else { break };
+        let start = command_start::read(text);
+        next = start.plain.into_iter().chain(start.defaults).collect();
+    }
+    all.remove(0);
+    (start.processes, all)
+}
+
 fn check_mode(
     command: &str,
     cwd: &Cwd,
@@ -4403,6 +4443,7 @@ fn check_mode(
 ) -> Result<Option<String>, Crash> {
     // Set when this check runs a rebuilt wrapper line (`RunHome::Rebuilt`); taken first, so it reaches this check only.
     let rebuilt = REBUILT.with(|r| r.borrow_mut().take());
+    let written_out = WRITTEN_OUT.with(std::cell::Cell::take);
     if depth > MAX_DEPTH {
         return Err(Crash(
             "RecursionError: maximum recursion depth exceeded".into(),
@@ -5244,12 +5285,12 @@ fn check_mode(
             }
         }
     }
-    let start = if lines && expand {
-        command_start::read(whole)
-    } else {
-        command_start::Reading::default()
+    let (processes, others) = match (lines && expand, written_out) {
+        (false, _) => Default::default(),
+        (true, true) => (command_start::read(whole).processes, Vec::new()),
+        (true, false) => every_reading(whole, depth == 0 && !scripts::inside()),
     };
-    for p in &start.processes {
+    for p in &processes {
         let _sink = secrets::enter(match &p.reader {
             Some(reader) => secrets::sink_behind(reader, sink),
             None => sink,
@@ -5258,7 +5299,8 @@ fn check_mode(
             return Ok(Some(r));
         }
     }
-    for reading in start.plain.into_iter().chain(start.defaults) {
+    for reading in others {
+        WRITTEN_OUT.with(|w| w.set(true));
         let _variant = ssm::enter_variant();
         if let Some(r) = check_mode(&reading, cwd, depth + 1, lines, true)? {
             return Ok(Some(r));
@@ -5309,6 +5351,7 @@ fn check_mode(
     if lines {
         if let Some(flat) = flatten_substitutions(&command) {
             let _variant = ssm::enter_variant();
+            WRITTEN_OUT.with(|w| w.set(written_out));
             if let Some(r) = check_mode(&flat, cwd, depth + 1, lines, expand)? {
                 return Ok(Some(r));
             }
@@ -5644,17 +5687,16 @@ fn crash_reason(path: &str, error: &str) -> String {
 }
 
 /// What `command` runs, written the ways other checks can read: zsh's `=NAME` as the command, each command from its
-/// first word, and what stands in `<(...)`. For checks that split a command on their own, besides the command itself.
+/// first word, without the words that turn out empty, and what stands in `<(...)`. For checks that split a command on their own, besides the command itself.
 pub(crate) fn readings(command: &str) -> Vec<String> {
     let mut out = zsh_equals::readings(command);
     let texts: Vec<String> = std::iter::once(command.to_string())
         .chain(out.iter().cloned())
         .collect();
     for text in &texts {
-        let start = command_start::read(text);
-        out.extend(start.plain);
-        out.extend(start.defaults);
-        for p in start.processes {
+        let (processes, others) = every_reading(text, true);
+        out.extend(others);
+        for p in processes {
             out.extend(readings(&p.body));
             out.push(p.body);
         }

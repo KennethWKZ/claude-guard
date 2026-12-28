@@ -817,6 +817,10 @@ fn every_other_push_waits_while_away() {
         "noglob git push origin feature/x",
         "cat <(git push origin feature/x)",
         "${G:-git} push origin feature/x",
+        "$y git push origin feature/x",
+        "gi${y}t push origin feature/x",
+        "y=a; unset y; $y git push origin feature/x",
+        "bash -c '$y git push origin feature/x'",
     ];
     for command in pushes {
         assert_eq!(h.bash(command), "allow", "{command}, here");

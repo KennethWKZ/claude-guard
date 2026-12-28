@@ -22,5 +22,4 @@ rules saw a command called `2`, `noglob` or `${y:-sudo}`, or an argument of `cat
 ## Consequences
 
 - `tests/command_start.rs` asks the real bash and zsh whether they run each form. Add a form there first.
-- Not covered: a word that turns out empty (`$y sudo ls`, `` `true` sudo ls ``). `$TOOL env` is an ordinary command, so
-  dropping such words would refuse too much.
+- A word that turns out empty (`$y sudo ls`) is record 0020.

@@ -578,6 +578,8 @@ fn the_guards_own_ask_goes_away_for_the_same_pushes_only() {
         ("tool", "noglob git push origin main", "ask"),
         ("tool", "cat <(git push origin main)", "ask"),
         ("tool", "${G:-git} push origin main", "ask"),
+        ("tool", "$y git push origin main", "ask"),
+        ("tool", "gi${y}t push origin main", "ask"),
     ] {
         assert_eq!(guard(repo, cmd), want, "{cmd} in {repo}");
     }
@@ -1017,6 +1019,8 @@ fn text_posted_in_public_goes_through_the_persons_check() {
         ("tool", "noglob gh pr close 4 -c SECRET", "caught"),
         ("tool", "cat <(gh pr close 4 -c SECRET)", "unread"),
         ("tool", "${G:-gh} pr close 4 -c SECRET", "caught"),
+        ("tool", "$y gh pr close 4 -c SECRET", "caught"),
+        ("tool", "g${y}h pr close 4 -c SECRET", "caught"),
         (
             "tool",
             "gh issue create -t x -b \"$(cat <<'E'\nSECRET\nE\n)\"",
