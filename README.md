@@ -729,7 +729,7 @@ time you gave. The reasoning is in `docs/adr/0005-away-mode.md`, `0006-every-awa
 ```sh
 claude-guard away start until 07:30   # you type it: the bash guard blocks Claude from starting it
 claude-guard away status              # until when, and how many are waiting (exit 0 away, 1 not, 2 can't be read)
-claude-guard away list                # what is waiting for you, and any named push that ran
+claude-guard away list                # what is waiting for you, what was sent back, and any named push that ran
 claude-guard away off                 # back early; prints the list
 ```
 
@@ -799,8 +799,10 @@ branches included.
 A push runs only when the main session sends a plain `git push REMOTE BRANCH`, alone or beside `cd`, `git status`,
 `git log`, a plain `git fetch` or `git ls-remote` of the same remote, and `echo $?`, and the push moves that one branch
 forward. The folder of `cd` and `git -C` may start with `~/` or `$HOME/`. A commit and a push in one command are sent back
-to Claude, not put on the list: the commit can't be checked before it exists, so it sends the push by itself after it. With `push.followTags` on in git's config, it has to say
-`--no-follow-tags`; the refusal tells Claude so. Tags, force, deletes, `--no-verify`, a remote with another
+to Claude, not put on the list: the commit can't be checked before it exists, so it sends the push by itself after it.
+`away list` shows these apart: ✓ when the same session was let push the same branch of the same repository afterwards,
+the rest first, for you to check. A ✓ means let through; the push itself can still have failed. With `push.followTags`
+on in git's config, it has to say `--no-follow-tags`; the refusal tells Claude so. Tags, force, deletes, `--no-verify`, a remote with another
 address, and commits that touch a pipeline file (`.github/`, `.circleci/`, `.husky/`, `bitbucket-pipelines.yml`,
 `codemagic*.yaml`, `vercel.json` and the like) wait. List only branches whose push starts nothing you'd want to watch:
 a commit can change a script that a workflow runs without touching the workflow.

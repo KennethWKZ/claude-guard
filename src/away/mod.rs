@@ -41,11 +41,16 @@ fn text(obj: &Map<String, Value>, key: &str) -> String {
 
 /// One line in the log, which is also the waiting list.
 fn record(input: &[u8], outcome: &str, why: &str, what: &str) {
+    record_push(input, outcome, why, what, &[]);
+}
+
+/// `record`, with where the command pushes (`OWNER/REPO:BRANCH`).
+fn record_push(input: &[u8], outcome: &str, why: &str, what: &str, to: &[String]) {
     let obj = match hookio::parse(input) {
         Some(Value::Object(o)) => o,
         _ => Map::new(),
     };
-    let line = json!({
+    let mut line = json!({
         "time": prompt::local_time(),
         "outcome": outcome,
         "session_id": text(&obj, "session_id"),
@@ -53,6 +58,9 @@ fn record(input: &[u8], outcome: &str, why: &str, what: &str) {
         "why": why,
         "what": redact::command(what),
     });
+    if !to.is_empty() {
+        line["to"] = json!(to);
+    }
     crate::logfile::append_retained(&log_path(), &line.to_string());
 }
 
@@ -97,7 +105,7 @@ fn command_of(input: &[u8]) -> (String, String, bool) {
 }
 
 /// The push the command makes, when the person named it at the start and nothing else in the command needs them.
-fn named_push(state: &State, input: &[u8]) -> Result<String, String> {
+fn named_push(state: &State, input: &[u8]) -> Result<Vec<String>, String> {
     let State::On(lease) = state else {
         return Err("no readable lease".into());
     };
@@ -111,6 +119,11 @@ fn named_push(state: &State, input: &[u8]) -> Result<String, String> {
     push::covered(&lease.pushes, &command, &cwd)
 }
 
+fn let_through(input: &[u8], command: &str, to: &[String]) {
+    let why = format!("named push {}", to.join(", "));
+    record_push(input, "allowed", &why, command, to);
+}
+
 /// The bash hook's verdict while the person is away: an ask becomes a refusal, or passes when it is a named push.
 pub fn instead_of_asking(verdict: Verdict, input: &[u8]) -> Verdict {
     let Some(reason) = crate::bash::needs_the_person(&verdict) else {
@@ -122,8 +135,8 @@ pub fn instead_of_asking(verdict: Verdict, input: &[u8]) -> Verdict {
     }
     let (command, _, _) = command_of(input);
     let why = match named_push(&state, input) {
-        Ok(target) => {
-            record(input, "allowed", &format!("named push {target}"), &command);
+        Ok(to) => {
+            let_through(input, &command, &to);
             return Verdict::Allow;
         }
         Err(why) => why,
@@ -157,11 +170,12 @@ pub fn instead_of_asking(verdict: Verdict, input: &[u8]) -> Verdict {
 /// A commit and a push in one command: sent back to be split, as the push can't be checked before its commit exists.
 /// Nothing waits for the person, since the push alone is judged when it comes.
 fn commit_first(input: &[u8]) -> Option<String> {
-    let (command, _, subagent) = command_of(input);
+    let (command, cwd, subagent) = command_of(input);
     if subagent || !push::commits_too(&command) {
         return None;
     }
-    record(input, "sent back", "a commit and a push", &command);
+    let to = push::targets(&command, &cwd);
+    record_push(input, "sent back", "a commit and a push", &command, &to);
     Some("claude-guard away: Not run, and not on the waiting list: a push is checked before the command starts, when its commit doesn't exist yet. Commit first, then send the push by itself as a second command: git push --no-follow-tags origin HEAD:away/<short-name>".into())
 }
 
@@ -174,8 +188,8 @@ pub fn instead_of_a_dialog(input: &[u8], why: &str) -> Option<String> {
     }
     let (command, _, _) = command_of(input);
     let decision = match named_push(&state, input) {
-        Ok(target) => {
-            record(input, "allowed", &format!("named push {target}"), &command);
+        Ok(to) => {
+            let_through(input, &command, &to);
             json!({"behavior": "allow"})
         }
         Err(_) => {
@@ -406,13 +420,55 @@ fn start(
     ))
 }
 
-/// The log's lines since `from`, newest last, each distinct request once with how often it came.
-fn entries(from: i64) -> Vec<(Value, usize)> {
-    let mut out: Vec<(Value, usize)> = Vec::new();
+/// A request in the log: its first line, how often it came, and the place and time of its last line.
+struct Entry {
+    line: Value,
+    times: usize,
+    last: usize,
+    last_clock: String,
+}
+
+impl Entry {
+    fn is(&self, outcome: &str) -> bool {
+        self.line["outcome"] == outcome
+    }
+
+    fn text(&self, key: &str) -> &str {
+        self.line[key].as_str().unwrap_or_default()
+    }
+
+    /// Where it pushes, as (`OWNER/REPO`, `BRANCH`).
+    fn pushes(&self) -> Vec<(&str, &str)> {
+        let to = self.line["to"].as_array().map_or(&[][..], Vec::as_slice);
+        to.iter()
+            .filter_map(|t| t.as_str()?.split_once(':'))
+            .collect()
+    }
+
+    fn shown(&self, mark: &str) -> String {
+        format!(
+            "- {} [{mark}] in {}\n    {}",
+            clock_of(&self.line),
+            self.text("cwd"),
+            self.text("what")
+        )
+    }
+}
+
+/// `HH:MM` of a log line.
+fn clock_of(line: &Value) -> &str {
+    let time = line["time"].as_str().unwrap_or_default();
+    time.get(11..16).unwrap_or_default()
+}
+
+/// The log's lines since `from`, newest last, each distinct request once.
+fn entries(from: i64) -> Vec<Entry> {
+    let mut out: Vec<Entry> = Vec::new();
     let since = prompt::local_time_at(from);
-    for line in std::fs::read_to_string(log_path())
+    for (at, line) in std::fs::read_to_string(log_path())
         .unwrap_or_default()
         .lines()
+        .enumerate()
     {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -425,12 +481,86 @@ fn entries(from: i64) -> Vec<(Value, usize)> {
                 .iter()
                 .all(|k| o[k] == v[k])
         };
-        match out.iter_mut().find(|(o, _)| same(o)) {
-            Some((_, n)) => *n += 1,
-            None => out.push((v, 1)),
+        match out.iter_mut().find(|e| same(&e.line)) {
+            Some(e) => {
+                e.times += 1;
+                e.last = at;
+                e.last_clock = clock_of(&v).to_string();
+            }
+            None => out.push(Entry {
+                last_clock: clock_of(&v).to_string(),
+                line: v,
+                times: 1,
+                last: at,
+            }),
         }
     }
     out
+}
+
+/// What became of a push that was sent back, from what its session was let push after it. Let through isn't arrived:
+/// the push can still fail.
+enum Later<'a> {
+    /// Every branch it names.
+    Same(&'a Entry),
+    OtherBranch(&'a Entry),
+    Nothing,
+}
+
+fn later<'a>(sent: &Entry, all: &'a [Entry]) -> Later<'a> {
+    let session = sent.text("session_id");
+    let wanted = sent.pushes();
+    let after: Vec<&Entry> = all
+        .iter()
+        .filter(|e| e.is("allowed") && e.last > sent.last)
+        .filter(|e| !session.is_empty() && e.text("session_id") == session)
+        .collect();
+    let last = |fits: &dyn Fn(&(&str, &str)) -> bool| {
+        let hits = after.iter().filter(|e| e.pushes().iter().any(fits));
+        hits.max_by_key(|e| e.last).copied()
+    };
+    let same: Option<Vec<&Entry>> = wanted.iter().map(|w| last(&|p| p == w)).collect();
+    if let Some(e) = same.and_then(|s| s.into_iter().max_by_key(|e| e.last)) {
+        return Later::Same(e);
+    }
+    match last(&|p| wanted.iter().any(|w| w.0 == p.0)) {
+        Some(e) => Later::OtherBranch(e),
+        None => Later::Nothing,
+    }
+}
+
+/// The sent-back part of the list, the ones to check first.
+fn sent_back(all: &[Entry]) -> Option<String> {
+    let branches = |e: &Entry| -> String {
+        let names: Vec<&str> = e.pushes().iter().map(|p| p.1).collect();
+        names.join(", ")
+    };
+    let (mut check, mut pushed) = (Vec::new(), Vec::new());
+    for sent in all.iter().filter(|e| e.is("sent back")) {
+        match later(sent, all) {
+            Later::Same(e) => {
+                let mark = format!("✓ {} let through at {}", branches(sent), e.last_clock);
+                pushed.push(sent.shown(&mark));
+            }
+            Later::OtherBranch(e) => {
+                let (to, time) = (branches(e), &e.last_clock);
+                check.push(sent.shown(&format!("? same repo, other branch: {to} at {time}")));
+            }
+            Later::Nothing => check.push(sent.shown("no later push found")),
+        }
+    }
+    let state = match check.len() {
+        0 => "all pushed later".to_string(),
+        n => format!("{n} to check"),
+    };
+    let lines = [check, pushed].concat();
+    (!lines.is_empty()).then(|| {
+        format!(
+            "Sent back to be split ({}), {state}:\n{}",
+            lines.len(),
+            lines.join("\n")
+        )
+    })
 }
 
 fn list() -> String {
@@ -440,21 +570,10 @@ fn list() -> String {
     let all = entries(from);
     let show = |outcome: &str| -> Vec<String> {
         all.iter()
-            .filter(|(v, _)| v["outcome"] == outcome)
-            .map(|(v, n)| {
-                let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
-                let times = if *n > 1 {
-                    format!(", {n} times")
-                } else {
-                    String::new()
-                };
-                format!(
-                    "- {} [{}{times}] in {}\n    {}",
-                    s("time").get(11..16).unwrap_or_default(),
-                    s("why"),
-                    s("cwd"),
-                    s("what")
-                )
+            .filter(|e| e.is(outcome))
+            .map(|e| match e.times {
+                1 => e.shown(e.text("why")),
+                n => e.shown(&format!("{}, {n} times", e.text("why"))),
             })
             .collect()
     };
@@ -468,6 +587,9 @@ fn list() -> String {
             waiting.join("\n")
         )
     };
+    if let Some(part) = sent_back(&all) {
+        out.push_str(&format!("\n{part}"));
+    }
     if !asked.is_empty() {
         out.push_str(&format!(
             "\nAsked while you were away ({}); the session chose, or noted it as waiting:\n{}",
@@ -487,10 +609,7 @@ fn list() -> String {
 
 fn status() -> (String, i32) {
     let waiting = state::last_start().map_or(0, |from| {
-        entries(from)
-            .iter()
-            .filter(|(v, _)| v["outcome"] == "queued")
-            .count()
+        entries(from).iter().filter(|e| e.is("queued")).count()
     });
     match state::now() {
         State::Off => ("Away mode is off.".into(), 1),

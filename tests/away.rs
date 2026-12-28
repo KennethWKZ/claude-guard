@@ -1122,6 +1122,204 @@ fn a_commit_and_a_push_in_one_command_are_sent_back() {
     assert_eq!(h.bash(&commands[0]), "queued", "--no-push");
 }
 
+/// The sent-back part of the list: each entry's mark and command, in the order shown.
+fn sent_back(h: &Home) -> (String, Vec<(String, String)>) {
+    let list = h.run(&["away", "list"], "").1;
+    let mut lines = list
+        .lines()
+        .skip_while(|l| !l.starts_with("Sent back"))
+        .peekable();
+    let title = lines.next().unwrap_or_default().to_string();
+    let mut entries = Vec::new();
+    while let Some(head) = lines.next_if(|l| l.starts_with("- ")) {
+        let mark = head.split_once('[').unwrap().1.split_once("] in ").unwrap();
+        let command = lines.next_if(|l| l.starts_with("    ")).unwrap().trim();
+        entries.push((mark.0.to_string(), command.to_string()));
+    }
+    (title, entries)
+}
+
+/// The mark with `HH:MM` for its time.
+fn timeless(mark: &str) -> String {
+    mark.split(' ')
+        .map(|w| {
+            let time = w.len() == 5 && w.as_bytes()[2] == b':';
+            if time { "HH:MM" } else { w }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+const TICK_X: &str = "\u{2713} away/x let through at HH:MM";
+const NOT_FOUND: &str = "no later push found";
+
+#[test]
+fn a_sent_back_push_is_marked_when_its_session_pushes_it() {
+    let sent = "git commit -qam x && git push origin HEAD:away/x";
+    let alone = "git push origin HEAD:away/x";
+    let marks =
+        |h: &Home| -> Vec<String> { sent_back(h).1.iter().map(|(m, _)| timeless(m)).collect() };
+
+    let h = Home::new();
+    h.away_with_own_branches();
+    assert_eq!(sent_back(&h).0, "", "no part without an entry");
+    assert_eq!(h.bash(alone), "allow");
+    assert_eq!(h.bash(sent), "block");
+    assert_eq!(marks(&h), [NOT_FOUND], "a push before it doesn't count");
+    assert_eq!(sent_back(&h).0, "Sent back to be split (1), 1 to check:");
+    assert_eq!(h.bash(alone), "allow");
+    assert_eq!(marks(&h), [TICK_X]);
+    assert_eq!(
+        sent_back(&h).0,
+        "Sent back to be split (1), all pushed later:"
+    );
+    assert_eq!(h.bash(sent), "block");
+    assert_eq!(marks(&h), [NOT_FOUND], "sent back again since");
+
+    let list = h.run(&["away", "list"], "").1;
+    assert!(list.starts_with("Nothing is waiting."), "{list}");
+    let off = h.run(&["away", "off"], "").1;
+    assert!(
+        off.contains("Sent back to be split (1), 1 to check:"),
+        "{off}"
+    );
+}
+
+#[test]
+fn a_push_that_is_not_the_same_one_gets_no_tick() {
+    let commit = "git commit -qam x && ";
+    let other_repo = |h: &Home| {
+        let dir = h.at("work/other");
+        std::fs::create_dir_all(&dir).unwrap();
+        h.git(&["clone", "-q", ".", &dir]);
+        h.git(&[
+            "-C",
+            &dir,
+            "remote",
+            "set-url",
+            "origin",
+            "git@github.com:example-org/other.git",
+        ]);
+        dir
+    };
+    let cases: &[(&str, &str, &str, &str)] = &[
+        ("the same branch", "HEAD:away/x", "HEAD:away/x", TICK_X),
+        (
+            "by its full name",
+            "HEAD:refs/heads/away/x",
+            "HEAD:away/x",
+            TICK_X,
+        ),
+        (
+            "another branch",
+            "HEAD:main",
+            "HEAD:away/x",
+            "? same repo, other branch: away/x at HH:MM",
+        ),
+        (
+            "a name that starts the same",
+            "HEAD:away/x-2",
+            "HEAD:away/x",
+            "? same repo, other branch: away/x at HH:MM",
+        ),
+        ("no branch named", "", "HEAD:away/x", NOT_FOUND),
+        (
+            "two branches, one pushed",
+            "HEAD:away/x && git push origin HEAD:away/y",
+            "HEAD:away/x",
+            "? same repo, other branch: away/x at HH:MM",
+        ),
+        (
+            "two branches, both pushed",
+            "HEAD:away/x && git push origin HEAD:away/y",
+            "HEAD:away/x && git push origin HEAD:away/y",
+            "\u{2713} away/x, away/y let through at HH:MM",
+        ),
+        (
+            "a folder a subshell moved to",
+            "HEAD:away/x; (cd / && ls)",
+            "HEAD:away/x",
+            NOT_FOUND,
+        ),
+    ];
+    for (name, sent, then, mark) in cases {
+        let h = Home::new();
+        h.away_with_own_branches();
+        assert_eq!(
+            h.bash(&format!("{commit}git push origin {sent}")),
+            "block",
+            "{name}"
+        );
+        assert_eq!(
+            h.bash(&format!("git push origin {then}")),
+            "allow",
+            "{name}"
+        );
+        assert_eq!(timeless(&sent_back(&h).1[0].0), *mark, "{name}");
+    }
+
+    // Another session's push, a push that waits, and the same branch in another repository.
+    let h = Home::new();
+    h.away_with_own_branches();
+    assert_eq!(
+        h.bash(&format!("{commit}git push origin HEAD:away/x")),
+        "block"
+    );
+    let log = h.at(".local/state/claude-guard/away.log");
+    let line = std::fs::read_to_string(&log).unwrap();
+    h.bash("git push origin HEAD:away/x");
+    let both = std::fs::read_to_string(&log).unwrap();
+    let theirs = both.replace(&line, "").replace("\"s1\"", "\"s2\"");
+    std::fs::write(&log, format!("{line}{theirs}")).unwrap();
+    assert_eq!(sent_back(&h).1[0].0, NOT_FOUND, "another session");
+    std::fs::write(&log, &line).unwrap();
+    assert_eq!(h.bash("git push --tags origin HEAD:away/x"), "queued");
+    assert_eq!(sent_back(&h).1[0].0, NOT_FOUND, "it waits");
+
+    let h = Home::new();
+    let dir = other_repo(&h);
+    h.away_with_own_branches();
+    assert_eq!(
+        h.bash(&format!("cd {dir} && {commit}git push origin HEAD:away/x")),
+        "block"
+    );
+    assert_eq!(h.bash("git push origin HEAD:away/x"), "allow");
+    assert_eq!(sent_back(&h).1[0].0, NOT_FOUND, "another repository");
+}
+
+#[test]
+fn the_sent_back_ones_to_check_come_first() {
+    let h = Home::new();
+    h.away_with_own_branches();
+    let message = "git commit -q -F - <<'EOF'\nfix: it's done\ngit push origin HEAD:away/no\nEOF\n";
+    let sent = |b: &str| format!("git commit -qam x && git push origin HEAD:away/{b}");
+    assert_eq!(h.bash(&sent("one")), "block");
+    assert_eq!(
+        h.bash(&format!(
+            "{message}git push origin HEAD:away/two 2>&1 | tail -2"
+        )),
+        "block"
+    );
+    assert_eq!(
+        h.bash(&format!("cd {} && {}", h.repo(), sent("three"))),
+        "block"
+    );
+    for b in ["one", "two"] {
+        assert_eq!(h.bash(&format!("git push origin HEAD:away/{b}")), "allow");
+    }
+    let (title, entries) = sent_back(&h);
+    assert_eq!(title, "Sent back to be split (3), 1 to check:");
+    let marks: Vec<String> = entries.iter().map(|(m, _)| timeless(m)).collect();
+    assert_eq!(
+        marks,
+        [
+            "? same repo, other branch: away/two at HH:MM",
+            "\u{2713} away/one let through at HH:MM",
+            "\u{2713} away/two let through at HH:MM",
+        ]
+    );
+}
+
 #[test]
 fn an_away_branch_is_checked_against_the_repository() {
     type Change = fn(&Home);

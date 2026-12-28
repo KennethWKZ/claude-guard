@@ -514,8 +514,80 @@ pub fn commits_too(command: &str) -> bool {
     COMMIT.is_match(command)
 }
 
-/// The push `command` makes when it is one of `named`, still on the safe list, with only reads around it.
-pub fn covered(named: &[(String, String)], command: &str, cwd: &str) -> R<String> {
+/// Where the pushes in `command` go, as `OWNER/REPO:BRANCH`, for the waiting list to match with a later push. Read
+/// loosely, so it approves nothing; empty when any of them can't be read, or a subshell may move to another folder.
+pub fn targets(command: &str, cwd: &str) -> Vec<String> {
+    let command = crate::shell_words::heredocs(command, None, &|_| false);
+    let command = written_out(&command, &crate::home()).unwrap_or(command);
+    let tokens = crate::shlex::split_lines(&command).unwrap_or_default();
+    let is_operator = |t: &String| t.chars().all(|c| ";&|()\n".contains(c)) && !t.is_empty();
+    if tokens.iter().any(|t| is_operator(t) && t.contains('(')) {
+        return Vec::new();
+    }
+    let mut here = Here::start(cwd);
+    let mut found = Vec::new();
+    for words in tokens.split(is_operator) {
+        let words = match words {
+            [first, rest @ ..] if first == "rtk" => rest,
+            _ => words,
+        };
+        match words {
+            [cd, dir] if cd == "cd" => here = here.and_then(|h| h.cd(dir).ok()),
+            [git, args @ ..] if git == "git" => {
+                let mut at = here.as_ref().and_then(|h| h.real().ok());
+                let mut args = args;
+                while let [flag, value, rest @ ..] = args
+                    && matches!(flag.as_str(), "-C" | "-c")
+                {
+                    if flag == "-C" {
+                        at = at.and_then(|d| real_dir(&d, value).ok());
+                    }
+                    args = rest;
+                }
+                if args.first().is_some_and(|verb| verb == "push") {
+                    match at.and_then(|d| target(&d, &args[1..])) {
+                        Some(t) => found.push(t),
+                        None => return Vec::new(),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Where `git push` with `args` goes from `dir`, when it names one branch.
+fn target(dir: &Path, args: &[String]) -> Option<String> {
+    // `2>&1` comes as `2`, `>&`, `1`.
+    let end = args.iter().position(|a| a.contains(['<', '>']));
+    let mut args = &args[..end.unwrap_or(args.len())];
+    if let (Some(_), [rest @ .., last]) = (end, args)
+        && last.chars().all(|c| c.is_ascii_digit())
+    {
+        args = rest;
+    }
+    let words: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
+    let [remote, refspec] = words[..] else {
+        return None;
+    };
+    let to = refspec.rsplit(':').next()?;
+    let to = to.strip_prefix("refs/heads/").unwrap_or(to);
+    if !name_ok(remote) || !name_ok(to) || to.starts_with("refs/") {
+        return None;
+    }
+    let branch = if to == "HEAD" {
+        git(dir, &["symbolic-ref", "--short", "HEAD"])?
+    } else {
+        to.to_string()
+    };
+    let repo = slug(git(dir, &["remote", "get-url", "--push", remote])?.trim())?;
+    Some(format!("{repo}:{}", branch.trim()))
+}
+
+/// The pushes `command` makes, as `OWNER/REPO:BRANCH`, when each is one of `named`, still on the safe list, with only
+/// reads around it.
+pub fn covered(named: &[(String, String)], command: &str, cwd: &str) -> R<Vec<String>> {
     let safe = read_safe_list()?;
     let command = &written_out(command, &crate::home())?;
     text_checks(command)?;
@@ -590,11 +662,7 @@ pub fn covered(named: &[(String, String)], command: &str, cwd: &str) -> R<String
             return Err(format!("{}:{} is no longer on the safe list", p.0, p.1));
         }
     }
-    Ok(pushed
-        .iter()
-        .map(|(r, b)| format!("{r}:{b}"))
-        .collect::<Vec<_>>()
-        .join(", "))
+    Ok(pushed.iter().map(|(r, b)| format!("{r}:{b}")).collect())
 }
 
 #[cfg(test)]
