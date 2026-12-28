@@ -88,12 +88,19 @@ pub(super) fn env_dump(
                 "command" | "builtin" | "exec" | "nohup" | "time"
             )
         }) {
-            if pyfs::basename(&rs[at]) == "env" && env_prints(&rs[at + 1..]) && !names_only {
+            if pyfs::basename(&rs[at]) == "env"
+                && shown(&rs[at + 1..]).is_some_and(|args| env_prints(&args))
+                && !names_only
+            {
                 return reason("env");
             }
         }
     }
     for (seg, _) in segs {
+        let Some(seen) = shown(seg) else {
+            continue;
+        };
+        let seg = &seen;
         let args = &seg[seg.len().min(1)..];
         let operands = args.iter().filter(|a| !a.starts_with('-')).count();
         let opts: String = args
@@ -133,6 +140,29 @@ pub(super) fn env_dump(
                 .any(|m| !in_plain_literal(&code, m.start(), m.end()))
         });
     interpreted.then(|| reason("the code")).flatten()
+}
+
+/// `words` without the redirects that leave its output in view (`2>&1`, `2>/dev/null`, `<f`); None when the output goes
+/// to a file.
+fn shown(words: &[String]) -> Option<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = words.iter();
+    while let Some(w) = rest.next() {
+        if w.is_empty() || !w.chars().all(|c| "<>&|!".contains(c)) || !w.contains(['<', '>']) {
+            out.push(w.clone());
+            continue;
+        }
+        let numbered = out
+            .last()
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        let fd = if numbered { out.pop() } else { None };
+        let target = rest.next().map_or("", String::as_str);
+        let own_output = !w.contains('<') && fd.is_none_or(|n| n == "1");
+        if own_output && !(w == ">&" && matches!(target, "1" | "2")) {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 /// Whether `start..end` lies inside one single-line string literal with no `{` (text, not interpolated code).

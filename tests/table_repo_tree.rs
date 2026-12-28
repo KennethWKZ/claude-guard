@@ -121,10 +121,19 @@ fn git_operations_on_the_shared_tree() {
         blocked(&d, "git commit -m x"),
         "Blocked: `git commit` in fixture: use the queue. Run the queue.\n"
     );
-    assert_eq!(
-        blocked(&d, "=git commit -m x"),
-        "Blocked: `git commit` in fixture: use the queue. Run the queue.\n"
-    );
+    for c in [
+        "=git commit -m x",
+        "2>&1 git commit -m x",
+        "noglob git commit -m x",
+        "cat <(git commit -m x)",
+        "${G:-git} commit -m x",
+    ] {
+        assert_eq!(
+            blocked(&d, c),
+            "Blocked: `git commit` in fixture: use the queue. Run the queue.\n",
+            "{c}"
+        );
+    }
     assert_eq!(
         blocked(&d, "git stash"),
         "Blocked: `git stash` in fixture: it touches shared state. Ask first.\n",

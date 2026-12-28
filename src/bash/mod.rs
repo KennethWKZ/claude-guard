@@ -124,6 +124,7 @@
 //! shell); any other failure blocks it (fail closed) and is logged. Besides the command text, it reads only the
 //! script files the command runs (see `scripts`).
 
+mod command_start;
 mod context;
 mod deletes;
 mod disk_wipe;
@@ -149,7 +150,7 @@ mod values;
 mod waiter;
 mod wrapped_writes;
 mod wrappers;
-pub(crate) mod zsh_equals;
+mod zsh_equals;
 mod zsh_modifier;
 
 use crate::hookio::{self, py_truthy, py_type_name};
@@ -3450,11 +3451,26 @@ fn pip_in_nested_mode(command: &str, cwd: &Cwd, depth: usize, expand: bool) -> b
     // What it sends through SSM runs on a server: not this Mac's pip.
     let masked = ssm::mask(command);
     let command: &str = &masked;
+    let whole = command;
     let _frame = context::push(command, cwd_str(cwd));
     let (command, bodies, mut written) = split_heredocs(command, true);
     context::add_written(&written);
     if bodies.iter().any(|b| pip_in_nested(b, cwd, depth + 1)) {
         return true;
+    }
+    // Written out from its first word, and what stands in `<(...)` (as check_mode does).
+    if expand {
+        let start = command_start::read(whole);
+        let bodies = start.processes.into_iter().map(|p| p.body);
+        if start
+            .plain
+            .into_iter()
+            .chain(start.defaults)
+            .chain(bodies)
+            .any(|x| PIP.is_match(&x) || pip_in_nested(&x, cwd, depth + 1))
+        {
+            return true;
+        }
     }
     // Its substitutions as single words (as check_mode does).
     if let Some(flat) = flatten_substitutions(&command) {
@@ -5228,6 +5244,26 @@ fn check_mode(
             }
         }
     }
+    let start = if lines && expand {
+        command_start::read(whole)
+    } else {
+        command_start::Reading::default()
+    };
+    for p in &start.processes {
+        let _sink = secrets::enter(match &p.reader {
+            Some(reader) => secrets::sink_behind(reader, sink),
+            None => sink,
+        });
+        if let Some(r) = check_mode(&p.body, cwd, depth + 1, lines, true)? {
+            return Ok(Some(r));
+        }
+    }
+    for reading in start.plain.into_iter().chain(start.defaults) {
+        let _variant = ssm::enter_variant();
+        if let Some(r) = check_mode(&reading, cwd, depth + 1, lines, true)? {
+            return Ok(Some(r));
+        }
+    }
     // A string that doesn't parse is allowed, as the whole command is.
     for (k, (inner, home)) in nested.into_iter().enumerate() {
         if past_deadline() {
@@ -5607,8 +5643,39 @@ fn crash_reason(path: &str, error: &str) -> String {
     )
 }
 
+/// What `command` runs, written the ways other checks can read: zsh's `=NAME` as the command, each command from its
+/// first word, and what stands in `<(...)`. For checks that split a command on their own, besides the command itself.
+pub(crate) fn readings(command: &str) -> Vec<String> {
+    let mut out = zsh_equals::readings(command);
+    let texts: Vec<String> = std::iter::once(command.to_string())
+        .chain(out.iter().cloned())
+        .collect();
+    for text in &texts {
+        let start = command_start::read(text);
+        out.extend(start.plain);
+        out.extend(start.defaults);
+        for p in start.processes {
+            out.extend(readings(&p.body));
+            out.push(p.body);
+        }
+    }
+    out.dedup();
+    out
+}
+
 /// The verdict for one hook input (raw stdin bytes). Never panics: a panic inside the check is a crash.
 pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
+    quiet_panic::guarded(|| decide_every_reading(input, crash_log)).unwrap_or_else(|()| {
+        let e = quiet_panic::panic_error();
+        log_crash(crash_log, "readings", &e);
+        Verdict::Deny {
+            reason: format!("claude-guard bash: {}", crash_reason(crash_log, &e)),
+            crash: true,
+        }
+    })
+}
+
+fn decide_every_reading(input: &[u8], crash_log: &str) -> Verdict {
     let mut verdict = decide_as_written(input, crash_log);
     let Ok(mut payload) = hookio::parse_py(input) else {
         return verdict;

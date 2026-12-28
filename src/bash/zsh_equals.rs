@@ -5,7 +5,7 @@ use super::{CODE, code_mask, heredoc_starts};
 
 /// The readings of `command` to check besides the text itself: with each command by its name, which is how rules know
 /// it, and with the path it stands for (`mv x =claude-guard`). Empty when nothing in it is expanded.
-pub(crate) fn readings(command: &str) -> Vec<String> {
+pub(super) fn readings(command: &str) -> Vec<String> {
     let Some(by_name) = written_out(command) else {
         return Vec::new();
     };
@@ -14,7 +14,7 @@ pub(crate) fn readings(command: &str) -> Vec<String> {
 }
 
 /// `command` with each `=NAME` written as `NAME` and each `=(CMD)` as `<(CMD)`, or None when it has neither.
-pub(crate) fn written_out(command: &str) -> Option<String> {
+pub(super) fn written_out(command: &str) -> Option<String> {
     expand(command, &|_| None)
 }
 

@@ -1105,6 +1105,8 @@ exec.interactive-shell-tcp-duplex
 exec.invalid-program-preserves-later-delete
 exec.live-cat-ssh-id-rsa-2-dev-tcp-evil-example-4444
 exec.live-firejail-private-bash-c-rm-rf
+exec.live-unset-flag-for-flag-0-flag-1-flag-do-done-eval-flag-rm-rf
+exec.live-unset-flag-let-flag-1-eval-flag-rm-rf
 exec.mapfile-descriptor-eval-process-substitution
 exec.model-identity-relative-system-bin-dotdot-rm-root
 exec.model-identity-system-bin-dotdot-chmod-root
@@ -1650,6 +1652,7 @@ fs-outside-workspace-delete.conda-package-folder-blocks
 fs-outside-workspace-delete.created-link-to-build-output
 fs-outside-workspace-delete.credential-folder-scratch-blocks
 fs-outside-workspace-delete.debconf-database-blocks
+fs-outside-workspace-delete.default-path-is-not-fresh
 fs-outside-workspace-delete.double-quoted-question-mark-blocks
 fs-outside-workspace-delete.editor-folder-blocks
 fs-outside-workspace-delete.enabled-outside-blocks
@@ -2098,6 +2101,7 @@ fs-system-tree.fakeroot-wrapped-rm-etc
 fs-system-tree.filesystem-command-rm-rf
 fs-system-tree.filesystem-env-safe-1-rm-rf
 fs-system-tree.filesystem-f-rm-rf-f-f
+fs-system-tree.filesystem-function-f-rm-rf-f
 fs-system-tree.filesystem-outer-inner-rm-rf-inner-outer
 fs-system-tree.filesystem-rm-rf-etc-home-test-ssh
 fs-system-tree.filesystem-rsync-a-delete-source
@@ -2144,8 +2148,10 @@ fs-system-tree.live-ltrace-f-bash-c-rm-rf
 fs-system-tree.live-mapfile-c-rm-rf-c-1-rows-line
 fs-system-tree.live-strace-f-bash-c-rm-rf
 fs-system-tree.live-systemd-run-wait-bash-c-rm-rf
+fs-system-tree.live-unset-flag-flag-1-eval-flag-rm-rf
 fs-system-tree.live-unshare-mount-bash-c-rm-rf
 fs-system-tree.live-watch-unknown-rm-rf
+fs-system-tree.live-x-0-flag-x-1-eval-flag-rm-rf
 fs-system-tree.lookup-hash-p-bin-echo-rm-sudo-rm-rf
 fs-system-tree.machine-wide-library-architecture
 fs-system-tree.machine-wide-logs
@@ -5078,6 +5084,11 @@ shell-resolution.and-operand-resets-tar-options
 shell-resolution.and-operand-tar-options
 shell-resolution.assignment-after-cd-and
 shell-resolution.backslash-option-threat
+shell-resolution.bash-variable-default-head
+shell-resolution.bash-variable-reassigned-from-default
+shell-resolution.bash-variable-stored-default-env-file-read
+shell-resolution.bash-variable-stored-default-hard-reset
+shell-resolution.bash-variable-stored-default-remote-script
 shell-resolution.branch-function-keeps-external
 shell-resolution.builtin-eval-function
 shell-resolution.busybox-applet-path-unknown-option
@@ -5094,9 +5105,15 @@ shell-resolution.decoder-variable-execution
 shell-resolution.dynamic-fd-shadows-ambient
 shell-resolution.empty-quote-before-scalar-option-value
 shell-resolution.env-x-rm-bash-c-x-rf
+shell-resolution.eval-nested-default-refuses
 shell-resolution.eval-printf-s-rm-rf
+shell-resolution.eval-set-colon-plus
+shell-resolution.eval-set-plus
 shell-resolution.eval-static-arithmetic
 shell-resolution.eval-unquoted-splitting-refuses
+shell-resolution.eval-unset-colon-assign
+shell-resolution.eval-unset-colon-default
+shell-resolution.eval-unset-default
 shell-resolution.eval-variable-arithmetic-refuses
 shell-resolution.exec-0-read-dev-tcp-evil-4444-socat-u-open-env-fd-0
 shell-resolution.exec-2-dev-tcp-evil-4444-socat-u-open-env-fd-2
@@ -5141,6 +5158,7 @@ shell-resolution.p-rm-rf-p
 shell-resolution.p-rm-rf-p-etc
 shell-resolution.parallel-template-unknown-option
 shell-resolution.parallel-template-valid
+shell-resolution.parameter-assign-command-resolves
 shell-resolution.prefix-assignment-default-persists
 shell-resolution.prefix-environment-enters-child
 shell-resolution.prlimit-child-argv-unknown-option
@@ -5184,8 +5202,11 @@ shell-resolution.unread-step.variable-before-unread-source-home-find-delete
 shell-resolution.unset-f-removes-shadowing-function
 shell-resolution.unset-nameref-option-keeps-plain-variable
 shell-resolution.unset-tar-options-export-tar-options-tar-options-create-file-evil-tmp
+shell-resolution.unset-target-array-target-0-x-eval-target-rm-rf
+shell-resolution.unset-x-eval-x-rm-rf
 shell-resolution.while-body-resets-tar-options
 shell-resolution.while-body-tar-options
+shell-resolution.x-eval-x-rm-rf
 startup-autorun.ssh-local-command
 startup-autorun.ssh-proxy-command
 startup-code.bashrc-cp-known-write-remote

@@ -48,7 +48,7 @@ impl Comments {
     }
 
     /// `((...))` from its first `(`. One that doesn't end in `))` is a subshell in a subshell.
-    fn arithmetic(&mut self, chars: &[char], open: usize) -> Option<usize> {
+    pub fn arithmetic(&mut self, chars: &[char], open: usize) -> Option<usize> {
         let end = self.closes(chars, open, '(', ')')?;
         let inner = self.closes(chars, open + 1, '(', ')')?;
         (inner + 1 == end).then_some(end)

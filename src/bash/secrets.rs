@@ -501,6 +501,16 @@ const PASS: &[&str] = &[
     "nl", "bat", "batcat", "tac", "pr", "expand", "unexpand",
 ];
 
+/// Where what `reader` reads from a `<(...)` goes: on to `sink` when it prints it, else no further.
+pub(super) fn sink_behind(reader: &str, sink: Sink) -> Sink {
+    const COMPARE: &[&str] = &["diff", "colordiff", "sdiff", "comm", "join"];
+    if PASS.contains(&reader) || COMPARE.contains(&reader) {
+        sink
+    } else {
+        Sink::Capture
+    }
+}
+
 /// The word after which an interpreter takes its code (`python3 -c CODE`, `node -e CODE`, `perl -E CODE`).
 fn code_flag(w: &str) -> bool {
     matches!(w, "--eval" | "--print" | "-Command")

@@ -838,7 +838,9 @@ pub fn decide(input: &[u8], crash_log: Option<&str>) -> Decision {
     };
     let mut readings = vec![data];
     let written = command_of(&readings[0]).unwrap_or_default();
-    for command in crate::bash::zsh_equals::readings(written.as_str().unwrap_or("")) {
+    let others =
+        crate::quiet_panic::guarded(|| crate::bash::readings(written.as_str().unwrap_or("")));
+    for command in others.unwrap_or_default() {
         let mut data = readings[0].clone();
         data.insert(
             "tool_input".into(),

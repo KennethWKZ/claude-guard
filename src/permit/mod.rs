@@ -372,7 +372,7 @@ pub fn public_text(
     };
     let cwd = str_field(&obj, "cwd");
     let problem = std::iter::once(command.to_string())
-        .chain(crate::bash::zsh_equals::readings(command))
+        .chain(crate::bash::readings(command))
         .find_map(|c| public::problem(&map, &c, &cwd));
     match problem {
         None => v,

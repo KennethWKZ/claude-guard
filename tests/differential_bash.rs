@@ -1705,6 +1705,13 @@ fn known_difference(
     {
         return Some("rm-redirect-target");
     }
+    // Words after a redirect belong to the command before it (`install x &> f .env`); Python read them as another's.
+    if reference.stdout.trim().is_empty()
+        && rust.stdout.contains("reading a secrets file")
+        && input_command(input).contains("&>")
+    {
+        return Some("words-after-a-redirect");
+    }
     // The rust-anything rule is Rust only (added after the port); Python allows those commands, or blocks them for
     // a later rule when Rust's check reaches the rust-anything run first (a heredoc body fed to a shell is checked
     // before the rest of the command). Same decision then; only the reason differs.
