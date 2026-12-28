@@ -139,6 +139,7 @@ mod infra;
 mod interp;
 mod key_files;
 mod lookalike;
+mod lookups;
 mod ops;
 mod own_files;
 mod persist;
@@ -4732,6 +4733,7 @@ fn check_mode(
     let seg_homes: Vec<Option<String>> = seg_simple.iter().map(|s| s.home.clone()).collect();
     // The folder a gating `cd DIR &&` right before each simple command moved to (`gated_cd`).
     let seg_cds: Vec<Option<String>> = seg_simple.into_iter().map(|s| s.cd_dir).collect();
+    let without_lookups = lines.then(|| lookups::left_out(&raw)).flatten();
     let segs = segments_with_seps(raw);
     let gate_ok = segs.iter().all(|(s, _)| gated_cd_companion(s));
     // The home what a simple command runs takes: its own `HOME=` (resolved here), else the one a rebuilt wrapper line
@@ -4908,10 +4910,16 @@ fn check_mode(
             }
         }
         // A script it runs that it also writes with sed, awk, cp and the like: its text is unknown until it runs.
-        let runs: Vec<String> = raw_segs
-            .iter()
-            .flat_map(|rs| runs_files(rs).into_iter().map(|(f, _)| f))
-            .chain(disk.iter().map(|(f, ..)| f.clone()))
+        let run = match without_lookups {
+            Some(tokens) => {
+                let segs = segments_with_seps(tokens.clone());
+                files_run(&raw_segments(&tokens), &[], &segs, &[], &[])
+            }
+            None => files_run(&raw_segs, &[], &segs, &[], &[]),
+        };
+        let runs: Vec<String> = run
+            .into_iter()
+            .map(|(f, ..)| f)
             .chain(scripts::built_from_files(&command))
             .collect();
         if let Some((r, splits)) = unread_script(&raw_segs, &heredocs, &runs) {

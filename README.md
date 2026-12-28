@@ -271,6 +271,9 @@ A shell's options are read as the shell reads them, to find the script, string o
 (`bash "$(echo -x)" x.sh`) has the words after it checked as well (Rust only;
 [ADR 0024](docs/adr/0024-a-shells-options-are-read.md)).
 
+A file named after a plain lookup in a file command (`cp $K/$(basename d/x.go) d/x.go`) isn't taken for a script the
+command runs (Rust only; [ADR 0025](docs/adr/0025-a-lookup-is-an-argument.md)).
+
 The rules also hold for what a wrapper runs (Rust only):
 
 - `rtk`: most subcommands run the tool of the same name (`rtk git push`, `rtk aws …`), `err`, `test`, `summary`, `run` and `bypass` run the command after them, and `read`, `json`, `log` and `smart` read files like `cat`; a push rtk passes on is judged by its target, as the plain push is.
