@@ -7,8 +7,9 @@ use super::command_start::{Scan, is_name, unquoted};
 use super::{KEYWORDS, contains, context, re, ssm};
 use crate::pyfs;
 use regex::Regex;
-use std::cell::OnceCell;
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 /// Variables a shell fills in by itself (zsh and bash started with an empty environment, and what `read`, `getopts`,
@@ -200,7 +201,32 @@ pub(super) struct Around {
     /// Outermost first.
     texts: Vec<String>,
     command: String,
-    sets: OnceCell<Vec<Set>>,
+    sets: RefCell<HashMap<usize, Rc<Set>>>,
+}
+
+thread_local! {
+    /// What each text sets by its end, and whether it could be read: every nested check asks again.
+    static READ: RefCell<HashMap<String, (Rc<Set>, bool)>> = RefCell::default();
+}
+
+/// Forgets the texts read for the command before.
+pub(super) fn reset() {
+    READ.with(|r| r.borrow_mut().clear());
+}
+
+/// What `text` sets anywhere, and whether it could be read.
+fn set_in(text: &str) -> (Rc<Set>, bool) {
+    if let Some(known) = READ.with(|r| r.borrow().get(text).cloned()) {
+        return known;
+    }
+    let mut w = Writer::new(None, false);
+    let whole = w.text(text, 0).is_some();
+    // Text that can't be read may set anything.
+    w.set.unread |= !whole;
+    w.set.given.append(&mut w.set.emptied);
+    let read = (Rc::new(w.set), whole);
+    READ.with(|r| r.borrow_mut().insert(text.to_string(), read.clone()));
+    read
 }
 
 impl Around {
@@ -208,44 +234,49 @@ impl Around {
         Around {
             texts,
             command: command.to_string(),
-            sets: OnceCell::new(),
+            sets: RefCell::default(),
         }
     }
 
-    fn sets(&self) -> &[Set] {
-        self.sets.get_or_init(|| {
-            let read = |(k, t): (usize, &String)| {
-                let mut w = Writer::new(None, false);
-                let whole = w.text(t, 0).is_some();
-                // Up to where the next one stands in it, when that is plain to see: `y=a; unset y; bash -c '$y b'`.
-                let inner = self.texts.get(k + 1).unwrap_or(&self.command);
-                if let Some(at) = t
-                    .find(inner.as_str())
-                    .filter(|at| *at > 0 && whole && !w.set.functions)
-                {
-                    let mut before = Writer::new(None, false);
-                    before.text(&t[..at], 0);
-                    if before.open == 0 {
-                        before.set.remote = w.set.remote;
-                        return before.set;
-                    }
-                }
-                // Text that can't be read may set anything.
-                w.set.unread |= !whole;
-                w.set.given.append(&mut w.set.emptied);
-                w.set
-            };
-            self.texts.iter().enumerate().map(read).collect()
-        })
+    /// What text `k` sets up to where the next one stands in it, when that is plain to see: `y=a; unset y; bash -c '$y
+    /// b'`; else what it sets anywhere.
+    fn set_before(&self, k: usize) -> Rc<Set> {
+        if let Some(known) = self.sets.borrow().get(&k) {
+            return known.clone();
+        }
+        let text = &self.texts[k];
+        let inner = self.texts.get(k + 1).unwrap_or(&self.command);
+        let (all, whole) = set_in(text);
+        let at = text
+            .find(inner.as_str())
+            .filter(|at| *at > 0 && whole && !all.functions);
+        let before = at.and_then(|at| {
+            let mut before = Writer::new(None, false);
+            before.text(&text[..at], 0);
+            before.set.remote = all.remote;
+            (before.open == 0).then(|| Rc::new(before.set))
+        });
+        let set = before.unwrap_or(all);
+        self.sets.borrow_mut().insert(k, set.clone());
+        set
     }
 
     /// What the commands around give `name`, the nearest first; None when nothing there may set it.
     pub(super) fn held(&self, name: &str) -> Option<Held> {
-        for s in self.sets().iter().rev() {
-            if s.unread || s.remote {
+        let gives = |s: &Set| s.given.iter().any(|n| n == name);
+        for (k, text) in self.texts.iter().enumerate().rev() {
+            let (all, _) = set_in(text);
+            if all.remote {
                 return Some(Held::Unknown);
             }
-            if s.given.iter().any(|n| n == name) {
+            if !all.unread && !gives(&all) {
+                continue;
+            }
+            let s = self.set_before(k);
+            if s.unread {
+                return Some(Held::Unknown);
+            }
+            if gives(&s) {
                 let known = s.held.get(name).filter(|_| !s.functions);
                 return Some(match known {
                     Some(Held::Text(v)) => Held::Text(v.clone()),

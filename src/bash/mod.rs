@@ -124,6 +124,7 @@
 //! shell); any other failure blocks it (fail closed) and is logged. Besides the command text, it reads only the
 //! script files the command runs (see `scripts`).
 
+mod arguments;
 mod command_start;
 mod context;
 mod deletes;
@@ -3468,14 +3469,20 @@ fn pip_in_nested_mode(
     }
     // Written out from its first word, and what stands in `<(...)` (as check_mode does).
     if expand {
-        let (processes, others) = if written_out {
-            (command_start::read(whole).processes, Vec::new())
+        let Readings {
+            processes, others, ..
+        } = if written_out {
+            Readings {
+                processes: command_start::read(whole).processes,
+                ..Default::default()
+            }
         } else {
             every_reading(whole, depth == 0)
         };
         let pip =
             |x: &str, read| PIP.is_match(x) || pip_in_nested_mode(x, cwd, depth + 1, true, read);
-        if processes.iter().any(|p| pip(&p.body, false)) || others.iter().any(|x| pip(x, true)) {
+        if processes.iter().any(|p| pip(&p.body, false)) || others.iter().any(|(x, _)| pip(x, true))
+        {
             return true;
         }
     }
@@ -4373,6 +4380,9 @@ fn check_from_top(command: &str, cwd: &Cwd) -> Result<Option<String>, Crash> {
     {
         CHECKS.with(|c| c.set(0));
         SCRIPTS_CLEAN.with(|c| c.borrow_mut().clear());
+        empty_words::reset();
+        shellvals::reset();
+        CALLS_TIME.with(|t| t.set(std::time::Duration::ZERO));
         ASK.with(|a| a.borrow_mut().take());
         SPLIT.with(|s| s.borrow_mut().take());
         FOREIGN.with(|f| f.set(false));
@@ -4389,9 +4399,18 @@ fn check_from_top(command: &str, cwd: &Cwd) -> Result<Option<String>, Crash> {
 /// Whether this check has run past `MAX_CHECK_TIME`. Long loops over a command's pieces test it as they go, and
 /// the check then blocks with `deadline_reason`: work cut short must never pass.
 pub(super) fn past_deadline() -> bool {
-    STARTED
+    let own = UNTIL
+        .with(std::cell::Cell::get)
+        .is_some_and(|t| std::time::Instant::now() > t);
+    own || STARTED
         .with(std::cell::Cell::get)
         .is_some_and(|t| t.elapsed() > MAX_CHECK_TIME)
+}
+
+fn checks_reason() -> String {
+    format!(
+        "the command holds more nested commands, strings and scripts than the guard checks ({MAX_CHECKS}). Run it yourself with ! after reading it."
+    )
 }
 
 fn deadline_reason() -> String {
@@ -4404,6 +4423,10 @@ fn deadline_reason() -> String {
 thread_local! {
     /// The next check reads one of `every_reading`'s texts, whose other readings are checked beside it.
     static WRITTEN_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The time spent on texts with arguments filled in (`OwnLimit`).
+    static CALLS_TIME: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    /// When the text being checked has to be done (`OwnLimit`).
+    static UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
     /// The next check reads the command being checked, written another way.
     static REWRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -4411,21 +4434,88 @@ thread_local! {
 /// The most other readings of one text.
 const MAX_READINGS: usize = 12;
 
+const CALLS_CUT_SHORT: &str = "calls functions with too many or too long arguments for the guard to check in time. Approve it after reading what the calls run.";
+
+/// How long the texts with the arguments of functions filled in may take in all, so what a long script calls can't use
+/// up the time the command itself needs.
+const MAX_CALLS_TIME: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// That limit, from one of these texts to its end.
+struct OwnLimit {
+    start: std::time::Instant,
+    /// The limits around it.
+    until: Option<std::time::Instant>,
+    checks: usize,
+}
+
+impl OwnLimit {
+    fn start() -> Self {
+        let start = std::time::Instant::now();
+        let left = MAX_CALLS_TIME.saturating_sub(CALLS_TIME.with(std::cell::Cell::get));
+        let until = UNTIL.with(std::cell::Cell::get);
+        UNTIL.with(|u| u.set(until.or(Some(start + left))));
+        OwnLimit {
+            start,
+            until,
+            checks: CHECKS.with(std::cell::Cell::get),
+        }
+    }
+
+    /// Whether `found`, the reason the check gave, is only that it was cut short.
+    fn over(self, found: Option<&str>) -> bool {
+        let many = CHECKS.with(std::cell::Cell::get) > MAX_CHECKS;
+        // The command's own checks go on from where they were: this part has its time limit.
+        CHECKS.with(|c| c.set(self.checks));
+        found.is_some_and(|r| r == deadline_reason() || many && r == checks_reason())
+    }
+}
+
+impl Drop for OwnLimit {
+    fn drop(&mut self) {
+        UNTIL.with(|u| u.set(self.until));
+        if self.until.is_none() {
+            CALLS_TIME.with(|t| t.set(t.get() + self.start.elapsed()));
+        }
+    }
+}
+
+/// How else a shell may read a text.
+#[derive(Default)]
+struct Readings {
+    /// The commands in its `<(...)`.
+    processes: Vec<command_start::Process>,
+    /// It, written out, and whether with the arguments of its functions, where a `$1` left over isn't known.
+    others: Vec<(String, bool)>,
+    /// Why a call in it asks, whatever the rules say to the text.
+    ask: Option<String>,
+}
+
 /// `whole` written the other ways the shell may read it, each once: from its first word, with defaults filled in, without
-/// the words that turn out empty, and any of these together. With the commands in its `<(...)`.
-fn every_reading(whole: &str, typed: bool) -> (Vec<command_start::Process>, Vec<String>) {
+/// the words that turn out empty, with the arguments of its functions filled in, and any of these together. With the
+/// commands in its `<(...)`.
+fn every_reading(whole: &str, typed: bool) -> Readings {
     // The other readings leave out the header of `function f { "$@"; }`.
     let typed = typed && !whole.contains("function");
     let start = command_start::read(whole);
     let mut all = vec![whole.to_string()];
+    let mut calls: Vec<bool> = vec![false];
     let mut next = start.plain.into_iter().chain(start.defaults).collect();
     let mut at = 0;
+    let mut ask = None;
     loop {
         let mut found: Vec<String> = std::mem::take(&mut next);
-        found.extend(empty_words::reading(&all[at], typed));
+        found.extend(empty_words::reading(&all[at], typed && !calls[at]));
+        if let Some((text, why)) = arguments::reading(&all[at]) {
+            ask = ask.or(why);
+            if all.len() <= MAX_READINGS && !all.contains(&text) {
+                all.push(text);
+                calls.push(true);
+            }
+        }
         for f in found {
             if all.len() <= MAX_READINGS && !all.contains(&f) {
                 all.push(f);
+                calls.push(calls[at]);
             }
         }
         at += 1;
@@ -4434,7 +4524,11 @@ fn every_reading(whole: &str, typed: bool) -> (Vec<command_start::Process>, Vec<
         next = start.plain.into_iter().chain(start.defaults).collect();
     }
     all.remove(0);
-    (start.processes, all)
+    Readings {
+        processes: start.processes,
+        others: all.into_iter().zip(calls.into_iter().skip(1)).collect(),
+        ask,
+    }
 }
 
 fn check_mode(
@@ -4460,9 +4554,7 @@ fn check_mode(
         c.get()
     });
     if checks > MAX_CHECKS {
-        return Ok(Some(format!(
-            "the command holds more nested commands, strings and scripts than the guard checks ({MAX_CHECKS}). Run it yourself with ! after reading it."
-        )));
+        return Ok(Some(checks_reason()));
     }
     if past_deadline() {
         return Ok(Some(deadline_reason()));
@@ -5316,11 +5408,21 @@ fn check_mode(
             }
         }
     }
-    let (processes, others) = match (lines && expand, written_out) {
+    let Readings {
+        processes,
+        others,
+        ask,
+    } = match (lines && expand, written_out) {
         (false, _) => Default::default(),
-        (true, true) => (command_start::read(whole).processes, Vec::new()),
+        (true, true) => Readings {
+            processes: command_start::read(whole).processes,
+            ..Default::default()
+        },
         (true, false) => every_reading(whole, depth == 0 && !scripts::inside()),
     };
+    if let Some(r) = ask.filter(|_| !ssm::server_mode()) {
+        note_ask(r);
+    }
     for p in &processes {
         let _sink = secrets::enter(match &p.reader {
             Some(reader) => secrets::sink_behind(reader, sink),
@@ -5330,11 +5432,16 @@ fn check_mode(
             return Ok(Some(r));
         }
     }
-    for reading in others {
+    for (reading, calls) in others {
         WRITTEN_OUT.with(|w| w.set(true));
         REWRITTEN.with(|r| r.set(true));
         let _variant = ssm::enter_variant();
-        if let Some(r) = check_mode(&reading, cwd, depth + 1, lines, true)? {
+        let own_limit = calls.then(OwnLimit::start);
+        let found = check_mode(&reading, cwd, depth + 1, lines, true)?;
+        if own_limit.is_some_and(|l| l.over(found.as_deref())) {
+            // The command itself was read whole; only its calls weren't.
+            note_ask(CALLS_CUT_SHORT.into());
+        } else if let Some(r) = found {
             return Ok(Some(r));
         }
     }
@@ -5729,8 +5836,10 @@ pub(crate) fn readings(command: &str) -> Vec<String> {
         .chain(out.iter().cloned())
         .collect();
     for text in &texts {
-        let (processes, others) = every_reading(text, true);
-        out.extend(others);
+        let Readings {
+            processes, others, ..
+        } = every_reading(text, true);
+        out.extend(others.into_iter().map(|(text, _)| text));
         for p in processes {
             out.extend(readings(&p.body));
             out.push(p.body);

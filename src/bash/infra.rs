@@ -22,6 +22,7 @@
 //!   `doctl … delete`, `heroku apps:destroy`, `fastly|modal … delete`). Dry runs and help don't: `plan -destroy`,
 //!   `pulumi destroy --preview-only`, `aws ec2 … --dry-run`, `--generate-cli-skeleton`, `--help`; later flags win.
 
+use std::cell::OnceCell;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -135,8 +136,10 @@ pub(super) fn db_drop(
     whole: &str,
     read: &mut dyn FnMut(&str) -> Script,
 ) -> Option<String> {
+    // Read once, and only when a client needs them.
+    let names = OnceCell::new();
     (0..segs.len())
-        .find_map(|k| segment_db(segs, k, whole, read))
+        .find_map(|k| segment_db(segs, k, whole, &names, read))
         .map(|what| {
             format!(
                 "drops or empties database data ({what}). Approve if you meant to; check which database the command points at first."
@@ -189,13 +192,15 @@ fn segment_db(
     segs: &[(Vec<String>, String)],
     k: usize,
     whole: &str,
+    names: &OnceCell<Names>,
     read: &mut dyn FnMut(&str) -> Script,
 ) -> Option<String> {
     let seg = &segs[k].0;
     let (tool, args) = tool_words(seg);
     if let Some(w) = wipe_command(tool, args) {
         if framework_on_local_test(tool, args, seg, whole, read)
-            || tool == "mysqladmin" && local_test(tool, args, &Names::of(whole, read))
+            || tool == "mysqladmin"
+                && local_test(tool, args, names.get_or_init(|| Names::of(whole, read)))
         {
             return None;
         }
@@ -214,7 +219,7 @@ fn segment_db(
     }
     let (texts, too_big) = client_texts(segs, k, whole, lang, read);
     if matches!(name, "mysql" | "mariadb") {
-        let names = Names::of(whole, read);
+        let names = names.get_or_init(|| Names::of(whole, read));
         // Redirections (`< dump.sql`, `2>&1`, `2>/dev/null`) are the shell's, not the client's options or database:
         // the descriptor number the lexer leaves in front of the operator goes too.
         let no_fd: Vec<String> = args
@@ -234,16 +239,16 @@ fn segment_db(
         // A file too big to read whole is scanned for the databases it names (`big_sql_names`).
         let big = match &too_big {
             None => Some((true, false)),
-            Some((_, path)) => big_sql_names(path, &names),
+            Some((_, path)) => big_sql_names(path, names),
         };
         // With no default database, some text must name a test one.
         if let Some((big_test_only, big_named)) = big {
-            if local_test(name, args, &names)
+            if local_test(name, args, names)
                 && big_test_only
-                && texts.iter().all(|t| names_test_dbs_only(t, &names, false))
+                && texts.iter().all(|t| names_test_dbs_only(t, names, false))
                 && (!no_default
                     || big_named
-                    || texts.iter().any(|t| names_test_dbs_only(t, &names, true)))
+                    || texts.iter().any(|t| names_test_dbs_only(t, names, true)))
             {
                 return None;
             }

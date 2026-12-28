@@ -260,6 +260,11 @@ the Python guard read `"$(…)"` as one word and never looked inside backticks).
 the command around it, so the arguments after it are checked as well (`cat $(true) .env`, `rm -rf $(true) /srv/x`;
 Rust only: the Python guard ended the command at the `)` and let them through).
 
+A call of a function is also read as what it runs, with its arguments in place (`"$@"`, `$1`, `${1:-x}`, `shift`,
+`for d; do`), and so are the string of `bash -c '…' name arguments` and what follows `set --` (Rust only;
+[ADR 0022](docs/adr/0022-arguments-are-filled-in.md)). An argument whose value isn't known stays a variable. Calls that
+take more than 3 seconds to read ask.
+
 The rules also hold for what a wrapper runs (Rust only):
 
 - `rtk`: most subcommands run the tool of the same name (`rtk git push`, `rtk aws …`), `err`, `test`, `summary`, `run` and `bypass` run the command after them, and `read`, `json`, `log` and `smart` read files like `cat`; a push rtk passes on is judged by its target, as the plain push is.

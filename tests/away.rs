@@ -822,14 +822,38 @@ fn every_other_push_waits_while_away() {
         "y=a; unset y; $y git push origin feature/x",
         "bash -c '$y git push origin feature/x'",
     ];
+    let hidden = [
+        "q() { \"$@\"; }; q git push origin feature/x",
+        "q() { git \"$@\"; }; q push origin feature/x",
+        "q() { git push origin \"$1\"; }; q feature/x",
+        "q() { git push origin \"HEAD:$1\"; }; q main",
+        "q() { eval \"$1\"; }; q 'git push origin feature/x'",
+        "bash -c '\"$@\"' x git push origin feature/x",
+        "bash -c 'git push origin \"$1\"' x feature/x",
+        "set -- push origin feature/x; git \"$@\"",
+        "a() { \"$@\"; }; b() { a git \"$@\"; }; b push origin away/x",
+    ];
+    // What runs none.
+    let ordinary = [
+        "q() { \"$@\"; }; q git status",
+        "q() { git \"$@\"; }; q log --oneline -3",
+        "q() { echo \"$1\"; }; q 'git push origin main'",
+        "bash -c 'echo \"$1\"' x 'git push origin main'",
+    ];
     for command in pushes {
         assert_eq!(h.bash(command), "allow", "{command}, here");
     }
     h.away();
+    for command in ordinary {
+        assert_eq!(h.bash(command), "allow", "{command}, away");
+    }
     for command in pushes {
         assert_eq!(h.bash(command), "queued", "{command}, away");
     }
     assert_eq!(h.log().last().unwrap()["why"], "git-away-push");
+    for command in hidden {
+        assert_eq!(h.bash(command), "queued", "{command}, away");
+    }
 }
 
 #[test]

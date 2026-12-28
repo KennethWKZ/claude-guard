@@ -13,6 +13,9 @@
 //! `MAX_TEXT`), so no input can make it slow.
 
 use serde_json::{Map, Value};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 
 use super::pyfs;
 use super::scripts::{MAX_SCRIPT, Script};
@@ -35,6 +38,34 @@ pub(super) struct Values<'a> {
     pub(super) missing: Option<String>,
 }
 
+/// The variables and files a text sets, as `Values` holds them.
+type Set = (Vec<(String, String)>, Vec<(String, Vec<Vec<String>>)>);
+
+thread_local! {
+    /// What each text around sets: every nested check asks again.
+    static AROUND: RefCell<HashMap<String, Rc<Set>>> = RefCell::default();
+}
+
+/// Forgets the texts read for the command before.
+pub(super) fn reset() {
+    AROUND.with(|a| a.borrow_mut().clear());
+}
+
+fn around(text: String) -> Rc<Set> {
+    if let Some(known) = AROUND.with(|a| a.borrow().get(&text).cloned()) {
+        return known;
+    }
+    let (stripped, _, _) = super::split_heredocs(&text, true);
+    let mut assigns = assignments(&stripped);
+    assigns.extend(heredoc_vars(&text));
+    let made = super::lex_lines(&stripped)
+        .map(|tokens| producers(&super::segments_with_seps(tokens)))
+        .unwrap_or_default();
+    let set = Rc::new((assigns, made));
+    AROUND.with(|a| a.borrow_mut().insert(text, set.clone()));
+    set
+}
+
 impl<'a> Values<'a> {
     /// `command`: the command text (for assignments); `segs`: its simple commands (for files it writes).
     /// `whole`: the same text with its heredoc bodies, for variables set from one (`S=$(cat <<'EOF' … EOF)`,
@@ -49,12 +80,9 @@ impl<'a> Values<'a> {
         let mut assigns = Vec::new();
         let mut made = Vec::new();
         for outer in super::context::outer_texts() {
-            let (stripped, _, _) = super::split_heredocs(&outer, true);
-            assigns.extend(assignments(&stripped));
-            assigns.extend(heredoc_vars(&outer));
-            if let Ok(tokens) = super::lex_lines(&stripped) {
-                made.extend(producers(&super::segments_with_seps(tokens)));
-            }
+            let set = around(outer);
+            assigns.extend(set.0.iter().cloned());
+            made.extend(set.1.iter().cloned());
         }
         assigns.extend(assignments(command));
         assigns.extend(heredoc_vars(whole));

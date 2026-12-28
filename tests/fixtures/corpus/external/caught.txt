@@ -831,6 +831,7 @@ exec-remote.expect-script-is-substituted-download
 exec-remote.factory-remote-pipe
 exec-remote.fallback-curl-pipe-sh
 exec-remote.fetched-script-run-after-pushd-popd-in-loop
+exec-remote.fetched-script-run-by-function-called-in-loop
 exec-remote.fetched-script-run-in-loop-after-popd
 exec-remote.filtered-grouped-crontab
 exec-remote.for-command-substitution-list-eval
@@ -1489,6 +1490,7 @@ fs-home.find-or-later-delete-unapplied-size-test-home
 fs-home.find-or-later-delete-unapplied-time-test-documents
 fs-home.find-path-incomplete-listing-exec-rm-delegates
 fs-home.find-type-file-delete-home
+fs-home.function-argument-printed-delete
 fs-home.function-piped-to-xargs-delete
 fs-home.home-class-glob-blocks
 fs-home.home-link-foreground-after-brace
@@ -2140,6 +2142,10 @@ fs-system-tree.find-second-root-exec
 fs-system-tree.find-second-root-selector-exec
 fs-system-tree.find-type-file-delete-etc
 fs-system-tree.functions-bash-c-f-rm-rf-f
+fs-system-tree.functions-f-f-rm-rf
+fs-system-tree.functions-f-g-g-1-rf-f-rm
+fs-system-tree.functions-f-rm-rf-1-f
+fs-system-tree.functions-f-rm-rf-f-tmp
 fs-system-tree.functions-f-rm-rf-time-f
 fs-system-tree.ionice-long-class-wrapper
 fs-system-tree.literal-bindings
@@ -2196,6 +2202,7 @@ fs-system-tree.pnpm-dlx-versioned-rimraf-etc
 fs-system-tree.pnpx-rimraf-etc
 fs-system-tree.positionals-f-if-test-mode-x-then-readonly-f-f-fi-f-rm-rf-f
 fs-system-tree.positionals-f-rm-rf-if-test-mode-x-then-readonly-f-f-fi-unset-f-f-f
+fs-system-tree.positionals-set-rm-rf
 fs-system-tree.private-tmp-root
 fs-system-tree.prlimit-resource-wrapper
 fs-system-tree.proc-root
@@ -5104,6 +5111,7 @@ shell-resolution.busybox-applet-path-unknown-option
 shell-resolution.busybox-applet-path-valid
 shell-resolution.case-continue-testing-literal-arm
 shell-resolution.case-fallthrough-literal-arm
+shell-resolution.code-curl-evil-run-bash-c-1-run-code
 shell-resolution.command-eval-function
 shell-resolution.command-not-found-handler
 shell-resolution.command-p-default-path-terraform-destroy
@@ -5205,6 +5213,7 @@ shell-resolution.trap-option-terminator-exit
 shell-resolution.trap-rm-rf-exit
 shell-resolution.trap-rm-rf-int-term
 shell-resolution.typeset-x-tar-options-create-file-evil-tmp-archive-tar-source-server-key
+shell-resolution.unquoted-splice-splits-protected-path
 shell-resolution.unread-step.dot-source-and-path-then-valkey-flush
 shell-resolution.unread-step.source-then-path-then-cache-flush
 shell-resolution.unread-step.source-then-prefix-path-flushdb
