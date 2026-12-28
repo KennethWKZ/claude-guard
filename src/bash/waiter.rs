@@ -11,8 +11,8 @@
 
 use super::{
     Cwd, cd_targets, context, cwd_str, expand_vars, files_run, filters, is_assignment, lex_lines,
-    nested_commands, past_deadline, printed_to_file, pyfs, raw_segments, read_script_cd, runs_file,
-    same_path, scripts, segments_with_seps, split_heredocs, wrappers,
+    nested_commands, past_deadline, printed_to_file, pyfs, raw_segments, read_script_cd,
+    runs_files, same_path, scripts, segments_with_seps, split_heredocs, wrappers,
 };
 
 pub(crate) const REASON: &str = "a wait loop (until/while with sleep) runs in the foreground";
@@ -238,14 +238,13 @@ fn find_pgrep_wait(command: &str, cwd: &Cwd, depth: usize, expand: bool) -> Opti
     }
     written.extend(raw.iter().filter_map(|s| printed_to_file(s)));
     for rs in &raw {
-        let Some((file, _)) = runs_file(rs) else {
-            continue;
-        };
-        let body = written.iter().rev().find(|(w, _)| same_path(w, &file));
-        if let Some((_, body)) = body {
-            let found = find_pgrep_wait(body, cwd, depth + 1, true);
-            if found.is_some() {
-                return found.map(|f| in_script(f, &file));
+        for (file, _) in runs_files(rs) {
+            let body = written.iter().rev().find(|(w, _)| same_path(w, &file));
+            if let Some((_, body)) = body {
+                let found = find_pgrep_wait(body, cwd, depth + 1, true);
+                if found.is_some() {
+                    return found.map(|f| in_script(f, &file));
+                }
             }
         }
     }

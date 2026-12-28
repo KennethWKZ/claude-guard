@@ -5,7 +5,9 @@
 
 use super::command_start::{Scan, is_name};
 use super::empty_words::trimmed;
-use super::{C_SHELLS, KEYWORDS, contains, context, pyfs, re, wrapped_writes, wrappers};
+use super::{
+    C_SHELLS, KEYWORDS, contains, context, pyfs, re, shell_options, wrapped_writes, wrappers,
+};
 use regex::Regex;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -1039,15 +1041,22 @@ impl Writer {
         let Some(at) = words.iter().position(|i| *i == j).filter(|at| *at >= 2) else {
             return Some(None);
         };
-        let flag = word(at - 1);
-        if !flag.starts_with('-') || flag.starts_with("--") || !flag.ends_with('c') {
+        let Some(shell) = (0..at)
+            .rev()
+            .find(|k| contains(C_SHELLS, pyfs::basename(&word(*k))))
+        else {
+            return Some(None);
+        };
+        let options: Vec<String> = (shell + 1..words.len())
+            .map(|k| word(k).trim_matches('"').to_string())
+            .collect();
+        if !shell_options::read(&word(shell), &options)
+            .strings()
+            .contains(&(at - shell - 1))
+        {
             return Some(None);
         }
-        let shell = (0..at - 1).rev().find(|k| !word(*k).starts_with('-'));
-        let Some(code) = shell
-            .filter(|k| contains(C_SHELLS, pyfs::basename(&word(*k))))
-            .and_then(|_| decoded(&word(at)))
-        else {
+        let Some(code) = decoded(&word(at)) else {
             return Some(None);
         };
         let mut rest: Vec<String> = (at + 1..words.len()).map(word).collect();
@@ -1122,7 +1131,7 @@ impl Writer {
 pub(super) fn reading(text: &str) -> Option<(String, Option<String>)> {
     static CALLS: LazyLock<Regex> = LazyLock::new(|| {
         re(
-            r"\(\s*\)|\bfunction\s|\bset\s+--|\s-\w*c\s|(?:^|[;&|({\n]\s*|\b(?:then|do)\s+)(?:source|\.)\s",
+            r#"\(\s*\)|\bfunction\s|\bset\s+--|\b(?:ba|z|da|k)?sh['"]?\s+(?:[-+]|["'$`])|(?:^|[;&|({\n]\s*|\b(?:then|do)\s+)(?:source|\.)\s"#,
         )
     });
     if !CALLS.is_match(text) {

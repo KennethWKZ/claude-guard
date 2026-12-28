@@ -42,9 +42,9 @@
 
 use super::{
     C_SHELLS, Cwd, cd_targets, expand_vars, heredoc_target, lex_lines, nested_commands,
-    output_runs, printed_lines, printed_to_file, raw_segments, read_script_cd, runs_file,
+    output_runs, printed_lines, printed_to_file, raw_segments, read_script_cd, runs_files,
     same_path, scripts, segments_with_seps, shell_runs_stdin, stdin_shell_at, strip_redirs,
-    substitutions, wrappers,
+    substitutions, unwrapped, wrappers,
 };
 use crate::pyfs;
 use crate::shell_comments::Comments;
@@ -811,22 +811,20 @@ fn zsh_shebang(text: &str) -> bool {
     pyfs::basename(prog) == "zsh"
 }
 
-/// The script file a simple command runs: (path, fed by name, who reads it). `zsh FILE`, `bash FILE`, `source FILE`,
+/// The script files a simple command runs: (path, fed by name, who reads it). `zsh FILE`, `bash FILE`, `source FILE`,
 /// `. FILE` (also behind argv wrappers); `./FILE` or `/path/FILE` as the command: no reader yet, its shebang decides
 /// (`scripts::read_script` reads only shell shebangs or none).
-fn script_file(rs: &[String], ctx: Shell) -> Option<(String, bool, Option<Shell>)> {
-    let (file, _) = runs_file(rs)?;
-    let mut seg = rs.to_vec();
-    while let Some(inner) = wrappers::argv_wrapper_inner(&seg) {
-        seg = inner;
-    }
-    let seg = strip_redirs(&seg);
-    let verb = seg.first()?;
-    let b = pyfs::basename(verb);
-    if C_SHELLS.contains(&b) || b == "source" || b == "." {
-        return Some((file, true, Some(reader(verb, ctx))));
-    }
-    Some((file, false, None))
+fn script_files(rs: &[String], ctx: Shell) -> Vec<(String, bool, Option<Shell>)> {
+    let seg = strip_redirs(&unwrapped(rs));
+    let named = seg.first().filter(|verb| {
+        let b = pyfs::basename(verb);
+        C_SHELLS.contains(&b) || b == "source" || b == "."
+    });
+    let by = named.map(|verb| reader(verb, ctx));
+    runs_files(rs)
+        .into_iter()
+        .map(|(file, _)| (file, by.is_some(), by))
+        .collect()
 }
 
 /// A script file a command runs: (path as written, fed to a shell by name or on stdin, who reads it if known
@@ -911,7 +909,7 @@ fn runs(s: &Scan, cwd: &Cwd, ctx: Shell) -> Vec<Run> {
     }
     let mut files: Vec<ScriptRun> = Vec::new();
     for rs in &raw_segs {
-        if let Some((f, explicit, shell)) = script_file(rs, ctx) {
+        for (f, explicit, shell) in script_files(rs, ctx) {
             files.push((f, explicit, shell, Vec::new()));
         }
         if let Some(k) = rs.iter().position(|w| w == "<") {

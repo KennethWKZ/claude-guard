@@ -209,11 +209,11 @@ pub(super) fn too_big_reason(file: &str) -> String {
 /// `. /dev/stdin <<< "$(cat f)"`, `source <(cat f)`, `bash <(cat f)`.
 static BUILT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     super::re(concat!(
-        r#"(?:(?:^|[\s;&|({])(?:\S*/)?(?:bash|sh|zsh|dash|ksh)\s+(?:-[a-zA-Z]+\s+)*?-[a-zA-Z]*c[a-zA-Z]*\s+"#,
+        r#"(?:(?:^|[\s;&|({])(?:\S*/)?(?:bash|sh|zsh|dash|ksh)\s+(?:(?:[-+][\w-]*|[a-z]+)\s+)*?-[a-zA-Z]*c[a-zA-Z]*\s+(?:(?:[-+][\w-]*|[a-z]+)\s+)*?"#,
         r#"|(?:^|[\s;&|({])eval\s+"#,
         r#"|(?:^|[\s;&|({])(?:source|\.|(?:\S*/)?(?:bash|sh|zsh|dash|ksh))\s[^;&|\n]*?<<<\s*)"#,
         r#"["']?(?:\$\(\s*(?:cat\s+(?:--\s+)?|<\s*)|`\s*cat\s+)["']?([^\s"'`)|;&<>]+)["']?\s*(?:\)|`)"#,
-        r#"|(?:^|[\s;&|({])(?:source|\.|(?:\S*/)?(?:bash|sh|zsh|dash|ksh))\s+(?:-\S+\s+)*<\(\s*cat\s+(?:--\s+)?["']?([^\s"'`)|;&<>]+)["']?\s*\)"#,
+        r#"|(?:^|[\s;&|({])(?:source|\.|(?:\S*/)?(?:bash|sh|zsh|dash|ksh))\s+(?:(?:[-+]\S*|[a-z]+)\s+)*<\(\s*cat\s+(?:--\s+)?["']?([^\s"'`)|;&<>]+)["']?\s*\)"#,
     ))
 });
 

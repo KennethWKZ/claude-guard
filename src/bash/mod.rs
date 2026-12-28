@@ -145,6 +145,7 @@ mod persist;
 mod revshell;
 mod scripts;
 mod secrets;
+mod shell_options;
 mod shellvals;
 mod skills_cli;
 mod ssm;
@@ -578,6 +579,8 @@ fn located_program(seg: &[String]) -> Option<String> {
         "command" | "type" if args.len() == 2 && matches!(args[0].as_str(), "-v" | "-P" | "-p") => {
             named(&args[1])
         }
+        // `command -v X` without its first word, which `segments_with_seps` drops.
+        "-v" if args.len() == 1 => named(&args[0]),
         _ => None,
     }
 }
@@ -1076,7 +1079,8 @@ fn output_runs(before: &str) -> bool {
         Some(seg) => {
             seg[0] == "eval"
                 || (contains(C_SHELLS, pyfs::basename(&seg[0]))
-                    && seg.last().is_some_and(|a| dash_letters_contain(a, &['c'])))
+                    && (seg.last().is_some_and(|a| dash_letters_contain(a, &['c']))
+                        || shell_options::read(&seg[0], &seg[1..]).wants_string()))
         }
     }
 }
@@ -1640,7 +1644,10 @@ fn shell_runs_stdin(seg: &[String]) -> bool {
     let rest = &seg[at + 1..];
     let stdin_file = |a: &String| a == "/dev/stdin" || a == "/dev/fd/0";
     if !contains(C_SHELLS, pyfs::basename(&seg[at])) {
-        return rest.first().is_some_and(stdin_file); // source, .
+        return after_dashes(rest).first().is_some_and(stdin_file); // source, .
+    }
+    if shell_options::read(&seg[at], rest).runs_input() {
+        return true;
     }
     let short = |a: &&String| !a.starts_with("--") && a.starts_with('-');
     if rest
@@ -3375,7 +3382,7 @@ fn is_rust_anything(token: &str) -> bool {
 
 /// The command lines a simple command runs from strings:
 /// - `bash -c STRING` (also `sh -lc`, `zsh -ec`, `bash -o pipefail -c`): the argument after the first short option
-///   that holds a `c`.
+///   that holds a `c`, and the first one after all its options (`bash -c -e STRING`).
 /// - A here-string fed to a shell, `source` or `.`: `bash <<< STRING`, `source /dev/stdin <<< STRING`.
 /// - echo or printf output fed to one through process substitution: `source <(echo STRING)`, `bash <(printf ...)`:
 ///   the arguments joined with spaces (echo's -n/-e/-E dropped; printf's format is taken as text).
@@ -3414,6 +3421,12 @@ fn nested_commands(seg: &[String]) -> Vec<String> {
             .position(|a| !a.starts_with("--") && dash_letters_contain(a, &['c']))
         {
             out.extend(rest.get(i + 1).cloned());
+        }
+        let args = strip_redirs(rest);
+        for i in shell_options::read(&seg[shell], &args).strings() {
+            if !out.contains(&args[i]) {
+                out.push(args[i].clone());
+            }
         }
     }
     for w in rest.windows(2) {
@@ -3646,56 +3659,67 @@ fn printed_to_file(seg: &[String]) -> Option<(String, String)> {
     Some((file, text))
 }
 
-/// The script file a simple command runs: `bash FILE`, `sh -x FILE`, `source FILE`, `. FILE`, `./FILE` or
-/// `/path/FILE` as the verb, also behind argv wrappers (`timeout 9 bash FILE`).
-fn runs_file(seg: &[String]) -> Option<(String, bool)> {
-    file_and_arguments(seg).map(|(file, explicit, _)| (file, explicit))
+/// The script files a simple command runs: `bash FILE`, `sh -x FILE`, `source FILE`, `. FILE`, `./FILE` or
+/// `/path/FILE` as the verb, also behind argv wrappers (`timeout 9 bash FILE`). More than one when it can't be told
+/// which (`bash "$(echo -x)" FILE`).
+fn runs_files(seg: &[String]) -> Vec<(String, bool)> {
+    files_and_arguments(seg)
+        .into_iter()
+        .map(|(file, explicit, _)| (file, explicit))
+        .collect()
 }
 
-/// `runs_file`, and the arguments the script gets.
-fn file_and_arguments(seg: &[String]) -> Option<(String, bool, Vec<String>)> {
+/// `runs_files`, and the arguments each script gets.
+fn files_and_arguments(seg: &[String]) -> Vec<(String, bool, Vec<String>)> {
+    let seg = strip_redirs(&unwrapped(seg));
+    let Some(first) = seg.first() else {
+        return Vec::new();
+    };
+    let args = &seg[1..];
+    let verb = pyfs::basename(first);
+    if contains(C_SHELLS, verb) {
+        return shell_options::read(verb, args)
+            .files()
+            .into_iter()
+            .map(|at| (args[at].clone(), true, args[at + 1..].to_vec()))
+            .collect();
+    }
+    if verb == "source" || verb == "." {
+        return after_dashes(args)
+            .split_first()
+            .map(|(f, rest)| (f.clone(), true, rest.to_vec()))
+            .into_iter()
+            .collect();
+    }
+    if first.contains('/') {
+        return vec![(first.clone(), false, args.to_vec())];
+    }
+    Vec::new()
+}
+
+/// `args` without a leading `--`.
+fn after_dashes(args: &[String]) -> &[String] {
+    args.strip_prefix(&["--".to_string()]).unwrap_or(args)
+}
+
+/// The command an argv wrapper runs (`timeout 9 bash x.sh`: `bash x.sh`).
+fn unwrapped(seg: &[String]) -> Vec<String> {
     let mut seg = seg.to_vec();
     while let Some(inner) = wrappers::argv_wrapper_inner(&seg) {
         seg = inner;
     }
-    let seg = strip_redirs(&seg);
-    let verb = pyfs::basename(seg.first()?);
-    if contains(C_SHELLS, verb) {
-        let args = &seg[1..];
-        // `-c` runs a string, not the file; `-n` only reads it for syntax errors.
-        if args
-            .iter()
-            .any(|a| !a.starts_with("--") && dash_letters_contain(a, &['c', 'n']))
-        {
-            return None;
-        }
-        let at = args.iter().position(|a| !a.starts_with('-'))?;
-        return Some((args[at].clone(), true, args[at + 1..].to_vec()));
-    }
-    if verb == "source" || verb == "." {
-        return seg.get(1).map(|a| (a.clone(), true, seg[2..].to_vec()));
-    }
-    seg[0]
-        .contains('/')
-        .then(|| (seg[0].clone(), false, seg[1..].to_vec()))
+    seg
 }
 
 /// The arguments of a shell that runs its input (`bash -s -- a b < f`).
 fn input_arguments(seg: &[String]) -> Option<Vec<String>> {
-    let mut seg = seg.to_vec();
-    while let Some(inner) = wrappers::argv_wrapper_inner(&seg) {
-        seg = inner;
-    }
-    let seg = strip_redirs(&seg);
-    if !contains(C_SHELLS, pyfs::basename(seg.first()?)) {
+    let seg = strip_redirs(&unwrapped(seg));
+    let verb = pyfs::basename(seg.first()?);
+    if !contains(C_SHELLS, verb) {
         return None;
     }
-    let at = seg
-        .iter()
-        .position(|a| a.starts_with('-') && !a.starts_with("--") && a.ends_with('s'))?;
-    let rest = &seg[at + 1..];
-    let rest = rest.strip_prefix(&["--".to_string()]).unwrap_or(rest);
-    (!rest.is_empty()).then(|| rest.to_vec())
+    let at = shell_options::read(verb, &seg[1..]).input_arguments()?;
+    Some(seg[1 + at..].to_vec())
 }
 
 /// Every way script `file` reads `text` with the arguments the command gives it, and whether each run of it has some.
@@ -3711,7 +3735,7 @@ fn with_arguments(
     }
     let runs: Vec<Vec<String>> = raw_segs
         .iter()
-        .filter_map(|s| file_and_arguments(s))
+        .flat_map(|s| files_and_arguments(s))
         .filter(|(f, ..)| same_path(f, file))
         .map(|(_, _, args)| args)
         .collect();
@@ -3744,7 +3768,7 @@ fn scripts_run(
     }
     let mut out = Vec::new();
     for (i, rs) in raw_segs.iter().enumerate() {
-        if let Some((f, _)) = runs_file(rs) {
+        for (f, _) in runs_files(rs) {
             for (w, body) in written.iter() {
                 if same_path(w, &f) {
                     out.push((body.clone(), homes.get(i).cloned().flatten()));
@@ -3801,7 +3825,7 @@ fn unread_script(
 }
 
 /// Script files on disk a command runs: (path as written, fed to a shell explicitly). `bash FILE`, `source FILE`,
-/// `./FILE` (`runs_file`), `cat FILE... | bash`, `bash < FILE`; files written in the same command are left to
+/// `./FILE` (`runs_files`), `cat FILE... | bash`, `bash < FILE`; files written in the same command are left to
 /// `scripts_run`.
 /// (path as written, fed to a shell explicitly, filters on the way: `cat x | sed ... | bash`)
 /// And the `HOME=` the simple command that runs it set (`HOME=/tmp/h bash x.sh`), as written.
@@ -3818,7 +3842,12 @@ fn files_run(
     let mut out: Vec<FileRun> = raw_segs
         .iter()
         .enumerate()
-        .filter_map(|(i, s)| runs_file(s).map(|(f, e)| (f, e, Vec::new(), home(raw_homes, i))))
+        .flat_map(|(i, s)| {
+            let h = home(raw_homes, i);
+            runs_files(s)
+                .into_iter()
+                .map(move |(f, e)| (f, e, Vec::new(), h.clone()))
+        })
         .collect();
     // `cat FILE | [filters |] bash`. The first stage after each that runs its input, within its pipeline, found in
     // one pass from the end (a long pipeline is linear, not quadratic).
@@ -4881,7 +4910,7 @@ fn check_mode(
         // A script it runs that it also writes with sed, awk, cp and the like: its text is unknown until it runs.
         let runs: Vec<String> = raw_segs
             .iter()
-            .filter_map(|rs| runs_file(rs).map(|(f, _)| f))
+            .flat_map(|rs| runs_files(rs).into_iter().map(|(f, _)| f))
             .chain(disk.iter().map(|(f, ..)| f.clone()))
             .chain(scripts::built_from_files(&command))
             .collect();

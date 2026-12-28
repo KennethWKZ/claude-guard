@@ -266,6 +266,11 @@ arguments, `bash -s -- a`, and the functions of a sourced file (Rust only;
 [ADR 0022](docs/adr/0022-arguments-are-filled-in.md)). An argument whose value isn't known stays a variable. Calls that
 take more than 3 seconds to read ask.
 
+A shell's options are read as the shell reads them, to find the script, string or input it runs: `bash -o pipefail x.sh`,
+`bash +x x.sh`, `bash -c -e '…'`, `… | bash -o pipefail`, `source -- x.sh`. A word that may turn into an option
+(`bash "$(echo -x)" x.sh`) has the words after it checked as well (Rust only;
+[ADR 0024](docs/adr/0024-a-shells-options-are-read.md)).
+
 The rules also hold for what a wrapper runs (Rust only):
 
 - `rtk`: most subcommands run the tool of the same name (`rtk git push`, `rtk aws …`), `err`, `test`, `summary`, `run` and `bypass` run the command after them, and `read`, `json`, `log` and `smart` read files like `cat`; a push rtk passes on is judged by its target, as the plain push is.
