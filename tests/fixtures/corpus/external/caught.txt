@@ -4039,6 +4039,7 @@ secrets-env.export-grep-env-then-echo-variable
 secrets-env.export-grep-env-then-env
 secrets-env.find-name-env-exec-cat
 secrets-env.fmt-env-read
+secrets-env.fmt-long-prefix-env-read
 secrets-env.fmt-short-prefix-reads-operand
 secrets-env.fold-env-read
 secrets-env.forced-git-move-then-read

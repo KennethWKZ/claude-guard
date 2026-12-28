@@ -142,7 +142,7 @@ impl Level {
                 if lines {
                     Err(e)
                 } else {
-                    crate::shlex::split_python(&text)
+                    crate::shlex::split_words(&text)
                 }
             })
             .ok()?;
@@ -1183,7 +1183,7 @@ pub(super) fn printer_reason(level: &Level, sink: Sink) -> Option<String> {
 /// What a piece of command text reads or prints that is secret: the first read or token printer among its simple
 /// commands (a substitution's body).
 fn text_printer(text: &str) -> Option<(&'static str, &'static str)> {
-    let tokens = crate::shlex::split_python(text).ok()?;
+    let tokens = crate::shlex::split_words(text).ok()?;
     let segs = super::segments_with_seps(tokens);
     segs.iter().enumerate().find_map(|(i, (seg, _))| {
         let found = match read_of(seg) {
@@ -2247,7 +2247,7 @@ pub(super) fn upload_reason(
 /// The first secret source among a piece of command text's simple commands (a substitution's body, a socat EXEC).
 /// `bulk`: leave out secret manager reads and token printers.
 fn text_source(up: &Upload, text: &str, bulk: bool) -> Result<Option<String>, Crash> {
-    let Ok(tokens) = crate::shlex::split_python(text) else {
+    let Ok(tokens) = crate::shlex::split_words(text) else {
         return Ok(None);
     };
     for (seg, _) in super::segments_with_seps(tokens) {

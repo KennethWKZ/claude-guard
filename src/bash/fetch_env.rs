@@ -71,7 +71,7 @@ pub(super) fn env_dump(
     // `env | sed -n 's/^\(NAME\)=.*/\1/p'`, `env | cut -d= -f1`: only the names reach the output. Read from the
     // text: a bare `env` is a wrapper with nothing to run, so the unwrapped segments don't hold it.
     let names_only = ENV_PIPED.captures_iter(command).any(|c| {
-        crate::shlex::split_python(&c[1]).ok().is_some_and(|w| {
+        crate::shlex::split_words(&c[1]).ok().is_some_and(|w| {
             // The stage's own words: up to the first operator word.
             let end = w
                 .iter()

@@ -152,6 +152,7 @@ mod wrappers;
 mod zsh_modifier;
 
 use crate::hookio::{self, py_truthy, py_type_name};
+use crate::shell_comments::Comments;
 use crate::{pyfs, quiet_panic, shell_cd, shlex};
 use regex::Regex;
 use serde_json::Value;
@@ -712,6 +713,7 @@ fn code_mask(line: &[char], stack: &mut Vec<Ctx>) -> (Vec<bool>, bool) {
             *cmd = v;
         }
     };
+    let mut comments = Comments::default();
     let mut i = 0;
     while i < n {
         let c = line[i];
@@ -751,7 +753,7 @@ fn code_mask(line: &[char], stack: &mut Vec<Ctx>) -> (Vec<bool>, bool) {
                         set_cmd(stack, false);
                         i += 1;
                     }
-                    '#' if word_start => break,
+                    _ if comments.starts(line, i) => break,
                     '\'' => {
                         set_cmd(stack, false);
                         stack.push(Ctx::Single);
@@ -4197,6 +4199,7 @@ fn substitution_spans(chars: &[char]) -> Vec<SubSpan> {
     let outermost = |stack: &[F]| !stack.iter().any(|f| matches!(f, F::Sub(..) | F::Tick(_)));
     let mut stack = vec![F::Code];
     let mut out: Vec<SubSpan> = Vec::new();
+    let mut comments = Comments::default();
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
@@ -4227,11 +4230,9 @@ fn substitution_spans(chars: &[char]) -> Vec<SubSpan> {
                 }
             }
             top => {
-                let word_start =
-                    i == 0 || chars[i - 1].is_whitespace() || ";&|()<>".contains(chars[i - 1]);
                 match c {
                     '\\' => i += 1,
-                    '#' if word_start => {
+                    _ if comments.starts(chars, i) => {
                         while i < chars.len() && chars[i] != '\n' {
                             i += 1;
                         }

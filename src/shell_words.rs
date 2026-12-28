@@ -5,6 +5,7 @@
 //! module; tests/table_repo*.rs hold the cases): character-level scans work on code points, `\s` and `str.split()`
 //! include U+001C..U+001F, `str.isdigit()` and `int()` use Python 3.9's Unicode tables.
 
+use crate::shell_comments::Comments;
 use crate::{pyfs, shlex};
 use regex::Regex;
 use std::collections::HashMap;
@@ -400,6 +401,7 @@ pub fn strip_comments(command: &str) -> String {
     let c: Vec<char> = command.chars().collect();
     let n = c.len();
     let mut out = String::with_capacity(command.len());
+    let mut comments = Comments::default();
     let (mut i, mut q) = (0, None::<char>);
     while i < n {
         let ch = c[i];
@@ -418,7 +420,7 @@ pub fn strip_comments(command: &str) -> String {
         } else if ch == '\'' || ch == '"' {
             q = Some(ch);
             out.push(ch);
-        } else if ch == '#' && (i == 0 || " \t\n;&|()".contains(c[i - 1])) {
+        } else if comments.starts(&c, i) {
             i = c[i..].iter().position(|&x| x == '\n').map_or(n, |k| i + k);
             continue;
         } else {

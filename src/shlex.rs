@@ -8,6 +8,9 @@
 //! (a command separator, as in a shell), a comment ends at its newline without swallowing it, and a backslash before
 //! a newline is a line continuation (both go, as in a shell, also inside double quotes), and a command substitution
 //! inside double quotes (`"$(grep "it's" f)"`, backticks too) is read with its own nested quotes and kept as written.
+//! In it and in `split_words` a comment starts only where the shell starts one (`shell_comments`).
+
+use crate::shell_comments::Comments;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum LexError {
@@ -29,12 +32,23 @@ const PUNCT: &str = ";&|()!<>";
 /// How deep `split_lines` follows quotes nested in command substitutions inside double quotes.
 const MAX_NEST: usize = 64;
 
+/// What a `#` outside quotes does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hash {
+    /// An ordinary char.
+    Text,
+    /// Starts a comment anywhere, as in Python.
+    Python,
+    /// Starts a comment where the shell starts one.
+    Shell,
+}
+
 #[derive(Clone, Copy)]
 struct Config<'a> {
     punct: &'a str,
     /// `lex.whitespace` (Python's default is " \t\r\n").
     whitespace: &'a str,
-    comments: bool,
+    hash: Hash,
     /// `split_lines`: newlines outside quotes are `"\n"` tokens; backslash-newline is removed.
     newline_tokens: bool,
     /// guard-bash (both passes): a command substitution inside double quotes keeps its own nested quotes.
@@ -50,6 +64,7 @@ struct Lexer<'a> {
     state: State,
     pushback: Vec<char>,
     token: String,
+    comments: Comments,
 }
 
 impl Lexer<'_> {
@@ -67,6 +82,15 @@ impl Lexer<'_> {
             self.pos += 1;
         }
         c
+    }
+
+    /// Whether the char just read, outside quotes, starts a comment.
+    fn starts_comment(&mut self, c: Option<char>) -> bool {
+        match self.cfg.hash {
+            Hash::Text => false,
+            Hash::Python => c == Some('#'),
+            Hash::Shell => c.is_some() && self.comments.starts(&self.chars, self.pos - 1),
+        }
     }
 
     /// `instream.readline()`: the rest of the line, newline included. With `newline_tokens` the newline is put back,
@@ -176,6 +200,8 @@ impl Lexer<'_> {
                 Some(c) => Some(c),
                 None => self.read(),
             };
+            let comment = matches!(self.state, State::Space | State::Word | State::Punct)
+                && self.starts_comment(next);
             match self.state {
                 State::End => {
                     self.token.clear();
@@ -199,7 +225,7 @@ impl Lexer<'_> {
                             break;
                         }
                     }
-                    Some('#') if self.cfg.comments => self.skip_line(),
+                    Some(_) if comment => self.skip_line(),
                     Some('\\') => {
                         escaped_state = State::Word;
                         self.state = State::Escape;
@@ -273,7 +299,7 @@ impl Lexer<'_> {
                             break;
                         }
                     }
-                    Some('#') if self.cfg.comments => {
+                    Some(_) if comment => {
                         self.skip_line();
                         self.state = State::Space;
                         if !self.token.is_empty() || quoted {
@@ -321,25 +347,43 @@ pub fn split_python(command: &str) -> Result<Vec<String>, LexError> {
         Config {
             punct: PUNCT,
             whitespace: WHITESPACE,
-            comments: true,
+            hash: Hash::Python,
             newline_tokens: false,
             nested_subst: true,
         },
     )
 }
 
-/// `split`, with unquoted newlines as `"\n"` tokens and backslash-newline removed (see the module comment).
+/// `split_python`, with comments as the shell reads them.
+pub fn split_words(command: &str) -> Result<Vec<String>, LexError> {
+    run_as_shell(command, WHITESPACE, false)
+}
+
+/// `split_words`, with unquoted newlines as `"\n"` tokens and backslash-newline removed (see the module comment).
 pub fn split_lines(command: &str) -> Result<Vec<String>, LexError> {
-    run(
-        command,
-        Config {
-            punct: PUNCT,
-            whitespace: " \t\r",
-            comments: true,
-            newline_tokens: true,
-            nested_subst: true,
-        },
-    )
+    run_as_shell(command, " \t\r", true)
+}
+
+/// A command that can't be split passes unread. So when a `#` read as text leaves a quote open (`(ls)#don't`), it is
+/// read as Python's comment instead, and what comes after that line is still checked.
+fn run_as_shell(
+    command: &str,
+    whitespace: &str,
+    newline_tokens: bool,
+) -> Result<Vec<String>, LexError> {
+    let read = |hash| {
+        run(
+            command,
+            Config {
+                punct: PUNCT,
+                whitespace,
+                hash,
+                newline_tokens,
+                nested_subst: true,
+            },
+        )
+    };
+    read(Hash::Shell).or_else(|e| read(Hash::Python).map_err(|_| e))
 }
 
 /// `shlex.split(command)` (posix): no punctuation characters, `#` is an ordinary character.
@@ -349,7 +393,7 @@ pub fn split_plain(command: &str) -> Result<Vec<String>, LexError> {
         Config {
             punct: "",
             whitespace: WHITESPACE,
-            comments: false,
+            hash: Hash::Text,
             newline_tokens: false,
             nested_subst: false,
         },
@@ -365,7 +409,7 @@ pub fn split_with(command: &str, punct: &str, whitespace: &str) -> Result<Vec<St
         Config {
             punct,
             whitespace,
-            comments: false,
+            hash: Hash::Text,
             newline_tokens: false,
             nested_subst: false,
         },
@@ -380,6 +424,7 @@ fn run(command: &str, cfg: Config) -> Result<Vec<String>, LexError> {
         state: State::Space,
         pushback: Vec::new(),
         token: String::new(),
+        comments: Comments::default(),
     };
     let mut out = Vec::new();
     while let Some(t) = lx.read_token()? {
@@ -425,7 +470,9 @@ mod tests {
         assert_eq!(l("a;\nb"), ["a", ";", "\n", "b"]);
         assert_eq!(l("a |\n b"), ["a", "|", "\n", "b"]);
         assert_eq!(l("a # note\nb"), ["a", "\n", "b"]);
-        assert_eq!(l("a#note\nb"), ["a", "\n", "b"]);
+        assert_eq!(l("a#note\nb"), ["a#note", "\n", "b"]);
+        assert_eq!(l("echo ${#x}; ls"), ["echo", "${#x}", ";", "ls"]);
+        assert_eq!(l("a)#don't\nb"), ["a", ")", "\n", "b"]);
         assert_eq!(l("echo 'a\nb'"), ["echo", "a\nb"]);
         assert_eq!(l("echo \"a\nb\""), ["echo", "a\nb"]);
         assert_eq!(l("cd x \\\n && ls"), ["cd", "x", "&&", "ls"]);

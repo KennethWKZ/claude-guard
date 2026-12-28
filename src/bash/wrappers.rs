@@ -1213,7 +1213,7 @@ fn db_shell_escapes(verb: &str, args: &[String]) -> Vec<String> {
                 // sqlite3 and duckdb unquote a dot-command's arguments and join them with blanks before the shell
                 // reads them (`.shell echo 'a;rm' -rf ~` runs `echo a;rm -rf ~`).
                 let r = if matches!(verb, "sqlite3" | "duckdb") {
-                    crate::shlex::split_python(r).map_or(r.to_string(), |w| w.join(" "))
+                    crate::shlex::split_words(r).map_or(r.to_string(), |w| w.join(" "))
                 } else {
                     r.to_string()
                 };

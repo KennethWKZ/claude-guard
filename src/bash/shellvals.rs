@@ -16,6 +16,7 @@ use serde_json::{Map, Value};
 
 use super::pyfs;
 use super::scripts::{MAX_SCRIPT, Script};
+use crate::shell_comments::Comments;
 
 /// Evaluations one `Values` may do.
 const MAX_STEPS: usize = 256;
@@ -583,6 +584,7 @@ fn close_paren(c: &[char], open: usize) -> Option<usize> {
 pub(super) fn assignments(command: &str) -> Vec<(String, String)> {
     let c: Vec<char> = command.chars().collect();
     let mut out = Vec::new();
+    let mut comments = Comments::default();
     let mut i = 0;
     while i < c.len() {
         if c[i].is_whitespace() || ";&|()<>".contains(c[i]) {
@@ -590,7 +592,7 @@ pub(super) fn assignments(command: &str) -> Vec<(String, String)> {
             continue;
         }
         // A comment runs to the end of its line (an apostrophe in it opens nothing).
-        if c[i] == '#' {
+        if comments.starts(&c, i) {
             while i < c.len() && c[i] != '\n' {
                 i += 1;
             }

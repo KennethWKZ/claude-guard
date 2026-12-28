@@ -47,6 +47,7 @@ use super::{
     substitutions, wrappers,
 };
 use crate::pyfs;
+use crate::shell_comments::Comments;
 use std::cell::Cell;
 use std::path::PathBuf;
 
@@ -247,6 +248,7 @@ fn scan(text: &str, bottom: Frame, scan_depth: usize) -> Scan {
     let mut drop: Vec<usize> = Vec::new();
     let mut pending: Vec<Pending> = Vec::new();
     let mut line_start = 0;
+    let mut comments = Comments::default();
     let mut i = 0;
     while i < n {
         let c = chars[i];
@@ -313,119 +315,115 @@ fn scan(text: &str, bottom: Frame, scan_depth: usize) -> Scan {
                 }
                 _ => {}
             },
-            Frame::Top | Frame::Sub(_) | Frame::Arith(_) | Frame::Tick => {
-                let word_start =
-                    i == 0 || chars[i - 1].is_whitespace() || ";&|()<>".contains(chars[i - 1]);
-                match c {
-                    '\\' => i += 1,
-                    '\'' => stack.push(Frame::Single),
-                    '"' => stack.push(Frame::Double),
-                    '`' if top == Frame::Tick => {
+            Frame::Top | Frame::Sub(_) | Frame::Arith(_) | Frame::Tick => match c {
+                '\\' => i += 1,
+                '\'' => stack.push(Frame::Single),
+                '"' => stack.push(Frame::Double),
+                '`' if top == Frame::Tick => {
+                    stack.pop();
+                }
+                '`' => stack.push(Frame::Tick),
+                _ if comments.starts(&chars, i) => {
+                    while i < n && chars[i] != '\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                '$' => {
+                    i = dollar(&chars, i, top, &mut stack, &mut hit);
+                    continue;
+                }
+                '(' => {
+                    if let Some(Frame::Sub(p) | Frame::Arith(p)) = stack.last_mut() {
+                        *p += 1;
+                    }
+                }
+                ')' => match stack.last_mut() {
+                    Some(Frame::Sub(0)) => {
                         stack.pop();
                     }
-                    '`' => stack.push(Frame::Tick),
-                    '#' if word_start => {
-                        while i < n && chars[i] != '\n' {
+                    Some(Frame::Arith(0)) => {
+                        stack.pop();
+                        if chars.get(i + 1) == Some(&')') {
                             i += 1;
                         }
-                        continue;
                     }
-                    '$' => {
-                        i = dollar(&chars, i, top, &mut stack, &mut hit);
-                        continue;
-                    }
-                    '(' => {
-                        if let Some(Frame::Sub(p) | Frame::Arith(p)) = stack.last_mut() {
-                            *p += 1;
-                        }
-                    }
-                    ')' => match stack.last_mut() {
-                        Some(Frame::Sub(0)) => {
-                            stack.pop();
-                        }
-                        Some(Frame::Arith(0)) => {
-                            stack.pop();
-                            if chars.get(i + 1) == Some(&')') {
-                                i += 1;
-                            }
-                        }
-                        Some(Frame::Sub(p) | Frame::Arith(p)) => *p -= 1,
-                        _ => {}
-                    },
-                    '<' if !matches!(top, Frame::Arith(_))
-                        && chars.get(i + 1) == Some(&'<')
-                        && chars.get(i + 2) != Some(&'<')
-                        && (i == 0 || chars[i - 1] != '<') =>
-                    {
-                        if let Some((dash, delim, quoted, word_end)) = heredoc_op(&chars, i) {
-                            pending.push(Pending {
-                                dash,
-                                delim,
-                                quoted,
-                                line_start,
-                                op_at: i,
-                                word_end,
-                            });
-                            i = word_end;
-                            continue;
-                        }
-                    }
-                    '\n' => {
-                        if !pending.is_empty() {
-                            let op_line_end = i;
-                            let mut k = i + 1;
-                            let mut batch: Vec<(Pending, String)> = Vec::new();
-                            for p in pending.drain(..) {
-                                let body_start = k;
-                                let mut lines: Vec<String> = Vec::new();
-                                while k < n {
-                                    let end = (k..n).find(|&j| chars[j] == '\n').unwrap_or(n);
-                                    let line: String = chars[k..end].iter().collect();
-                                    k = (end + 1).min(n);
-                                    let cmp = if p.dash {
-                                        line.trim_start_matches('\t')
-                                    } else {
-                                        line.as_str()
-                                    };
-                                    if cmp == p.delim {
-                                        break;
-                                    }
-                                    lines.push(line);
-                                }
-                                cut.push(body_start..k);
-                                let body = lines.join("\n");
-                                if !p.quoted && hit.is_none() && scan_depth < MAX_SCAN_DEPTH {
-                                    let inner = scan(&body, Frame::Here, scan_depth + 1);
-                                    if inner.closed {
-                                        hit = inner.hit;
-                                    }
-                                }
-                                batch.push((p, body));
-                            }
-                            for (p, body) in batch {
-                                let after: String = chars[p.word_end..op_line_end].iter().collect();
-                                let later = if after.trim_end().ends_with('|') {
-                                    chars[k..].iter().collect()
-                                } else {
-                                    String::new()
-                                };
-                                heredocs.push(Heredoc {
-                                    quoted: p.quoted,
-                                    body,
-                                    before: chars[p.line_start..p.op_at].iter().collect(),
-                                    after,
-                                    later,
-                                });
-                            }
-                            i = k;
-                            line_start = k;
-                            continue;
-                        }
-                        line_start = i + 1;
-                    }
+                    Some(Frame::Sub(p) | Frame::Arith(p)) => *p -= 1,
                     _ => {}
+                },
+                '<' if !matches!(top, Frame::Arith(_))
+                    && chars.get(i + 1) == Some(&'<')
+                    && chars.get(i + 2) != Some(&'<')
+                    && (i == 0 || chars[i - 1] != '<') =>
+                {
+                    if let Some((dash, delim, quoted, word_end)) = heredoc_op(&chars, i) {
+                        pending.push(Pending {
+                            dash,
+                            delim,
+                            quoted,
+                            line_start,
+                            op_at: i,
+                            word_end,
+                        });
+                        i = word_end;
+                        continue;
+                    }
                 }
-            }
+                '\n' => {
+                    if !pending.is_empty() {
+                        let op_line_end = i;
+                        let mut k = i + 1;
+                        let mut batch: Vec<(Pending, String)> = Vec::new();
+                        for p in pending.drain(..) {
+                            let body_start = k;
+                            let mut lines: Vec<String> = Vec::new();
+                            while k < n {
+                                let end = (k..n).find(|&j| chars[j] == '\n').unwrap_or(n);
+                                let line: String = chars[k..end].iter().collect();
+                                k = (end + 1).min(n);
+                                let cmp = if p.dash {
+                                    line.trim_start_matches('\t')
+                                } else {
+                                    line.as_str()
+                                };
+                                if cmp == p.delim {
+                                    break;
+                                }
+                                lines.push(line);
+                            }
+                            cut.push(body_start..k);
+                            let body = lines.join("\n");
+                            if !p.quoted && hit.is_none() && scan_depth < MAX_SCAN_DEPTH {
+                                let inner = scan(&body, Frame::Here, scan_depth + 1);
+                                if inner.closed {
+                                    hit = inner.hit;
+                                }
+                            }
+                            batch.push((p, body));
+                        }
+                        for (p, body) in batch {
+                            let after: String = chars[p.word_end..op_line_end].iter().collect();
+                            let later = if after.trim_end().ends_with('|') {
+                                chars[k..].iter().collect()
+                            } else {
+                                String::new()
+                            };
+                            heredocs.push(Heredoc {
+                                quoted: p.quoted,
+                                body,
+                                before: chars[p.line_start..p.op_at].iter().collect(),
+                                after,
+                                later,
+                            });
+                        }
+                        i = k;
+                        line_start = k;
+                        continue;
+                    }
+                    line_start = i + 1;
+                }
+                _ => {}
+            },
         }
         i += 1;
     }
