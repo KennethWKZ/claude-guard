@@ -122,6 +122,10 @@ fn git_operations_on_the_shared_tree() {
         "Blocked: `git commit` in fixture: use the queue. Run the queue.\n"
     );
     assert_eq!(
+        blocked(&d, "=git commit -m x"),
+        "Blocked: `git commit` in fixture: use the queue. Run the queue.\n"
+    );
+    assert_eq!(
         blocked(&d, "git stash"),
         "Blocked: `git stash` in fixture: it touches shared state. Ask first.\n",
         "defaults for a rule without its own texts"

@@ -370,7 +370,11 @@ pub fn public_text(
         reason: format!("claude-guard bash: {PUBLIC_TEXT}: {why}"),
         crash: false,
     };
-    match public::problem(&map, command, &str_field(&obj, "cwd")) {
+    let cwd = str_field(&obj, "cwd");
+    let problem = std::iter::once(command.to_string())
+        .chain(crate::bash::zsh_equals::readings(command))
+        .find_map(|c| public::problem(&map, &c, &cwd));
+    match problem {
         None => v,
         Some(public::Problem::Refused(said)) => block(format!(
             "{said}. Reword it. If the repository is private, name it with -R owner/repo or have the user add it to [public_text]."

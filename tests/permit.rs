@@ -294,6 +294,17 @@ fn check(rows: &[(&str, &str, &str)]) {
 #[test]
 fn tofu_and_terraform() {
     check(&[
+        // zsh runs whatever `=tofu` finds first.
+        (
+            "prompt",
+            "infra",
+            "=tofu -chdir=stacks/staging/api apply plan.tfplan",
+        ),
+        (
+            "prompt",
+            "infra",
+            "cd stacks/staging/api && tofu apply =plan.tfplan",
+        ),
         (
             "allow",
             "infra",

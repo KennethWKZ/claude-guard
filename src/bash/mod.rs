@@ -149,6 +149,7 @@ mod values;
 mod waiter;
 mod wrapped_writes;
 mod wrappers;
+pub(crate) mod zsh_equals;
 mod zsh_modifier;
 
 use crate::hookio::{self, py_truthy, py_type_name};
@@ -4405,6 +4406,9 @@ fn check_mode(
     if past_deadline() {
         return Ok(Some(deadline_reason()));
     }
+    // The first pass keeps the text as written, so what it stops stays stopped.
+    let named = lines.then(|| zsh_equals::written_out(command)).flatten();
+    let command = named.as_deref().unwrap_or(command);
     // What interpreter code in this command can read: its variables, the cwd, files it writes.
     let _frame = context::push(command, cwd_str(cwd));
     // The text with its heredoc bodies, for rules that read code fed to an interpreter (`python3 - <<EOF`).
@@ -5605,6 +5609,26 @@ fn crash_reason(path: &str, error: &str) -> String {
 
 /// The verdict for one hook input (raw stdin bytes). Never panics: a panic inside the check is a crash.
 pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
+    let mut verdict = decide_as_written(input, crash_log);
+    let Ok(mut payload) = hookio::parse_py(input) else {
+        return verdict;
+    };
+    let command = payload["tool_input"]["command"].as_str().unwrap_or("");
+    for reading in zsh_equals::readings(command) {
+        if verdict != Verdict::Allow && needs_the_person(&verdict).is_none() {
+            break;
+        }
+        payload["tool_input"]["command"] = reading.into();
+        let read = decide_as_written(payload.to_string().as_bytes(), crash_log);
+        if verdict == Verdict::Allow || read != Verdict::Allow && needs_the_person(&read).is_none()
+        {
+            verdict = read;
+        }
+    }
+    verdict
+}
+
+fn decide_as_written(input: &[u8], crash_log: &str) -> Verdict {
     let payload = match hookio::parse_py(input) {
         Ok(v) => v,
         Err(hookio::ParseError::Invalid) => return Verdict::Allow,

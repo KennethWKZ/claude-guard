@@ -211,12 +211,14 @@ pub(crate) fn text_checks(text: &str) -> R<()> {
 }
 
 /// The first character the shell would act on rather than pass through: unquoted `$`, backticks, globs, braces,
-/// `#` and `~`; inside double quotes only `$` and backticks; nothing inside single quotes. Control characters
+/// `#` and `~`, and the `=` of zsh's `=NAME`; inside double quotes only `$` and backticks; nothing inside single quotes. Control characters
 /// (other than newline, tab and CR) count anywhere. An escaped character outside quotes still counts.
 fn active_char(text: &str) -> R<Option<char>> {
     let mut q: Option<char> = None;
-    let mut chars = text.chars();
+    let mut chars = text.chars().peekable();
+    let mut starts_word = true;
     while let Some(c) = chars.next() {
+        let first = std::mem::replace(&mut starts_word, c.is_whitespace() || ";&|".contains(c));
         if c.is_control() && !"\n\t\r".contains(c) {
             return Ok(Some(c));
         }
@@ -242,6 +244,9 @@ fn active_char(text: &str) -> R<Option<char>> {
                 }
             }
             None if "$`#*?[]{}~".contains(c) => return Ok(Some(c)),
+            None if c == '=' && first && chars.peek().is_some_and(|n| !" \t\n=".contains(*n)) => {
+                return Ok(Some(c));
+            }
             None => {}
         }
     }

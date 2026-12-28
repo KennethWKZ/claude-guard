@@ -812,6 +812,7 @@ fn every_other_push_waits_while_away() {
         "git push origin away/x",
         "git push origin :feature/x",
         "cd . && git push origin feature/x",
+        "=git push origin feature/x",
     ];
     for command in pushes {
         assert_eq!(h.bash(command), "allow", "{command}, here");

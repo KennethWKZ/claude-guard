@@ -836,13 +836,25 @@ pub fn decide(input: &[u8], crash_log: Option<&str>) -> Decision {
             Err(()) => crashes.push(format!("{name} panic")),
         }
     };
-    if let Some(l) = &cfg.logs {
-        run("logs-insights", &|| {
-            Ok(check_logs(&data, l)?.map(|m| (m, "logs-insights".to_string())))
-        });
+    let mut readings = vec![data];
+    let written = command_of(&readings[0]).unwrap_or_default();
+    for command in crate::bash::zsh_equals::readings(written.as_str().unwrap_or("")) {
+        let mut data = readings[0].clone();
+        data.insert(
+            "tool_input".into(),
+            serde_json::json!({ "command": command }),
+        );
+        readings.push(data);
     }
-    if let Some(t) = &cfg.tree {
-        run("tree", &|| check_tree(&data, t, &project));
+    for data in &readings {
+        if let Some(l) = &cfg.logs {
+            run("logs-insights", &|| {
+                Ok(check_logs(data, l)?.map(|m| (m, "logs-insights".to_string())))
+            });
+        }
+        if let Some(t) = &cfg.tree {
+            run("tree", &|| check_tree(data, t, &project));
+        }
     }
     Decision {
         verdict: match block {

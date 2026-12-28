@@ -571,6 +571,7 @@ fn the_guards_own_ask_goes_away_for_the_same_pushes_only() {
         ("tool", "git push origin main; aws s3 rb s3://shop", "ask"),
         ("tool", "git push --force origin main", "deny"),
         ("tool", "git push origin main; sudo ls", "deny"),
+        ("tool", "=git push origin main", "ask"),
     ] {
         assert_eq!(guard(repo, cmd), want, "{cmd} in {repo}");
     }
@@ -1005,6 +1006,7 @@ fn text_posted_in_public_goes_through_the_persons_check() {
         ("tool", "gh issue comment 9 -b SECRET", "caught"),
         ("tool", "gh pr review 4 --approve -b SECRET", "caught"),
         ("tool", "gh pr close 4 -c SECRET", "caught"),
+        ("tool", "=gh pr close 4 -c SECRET", "caught"),
         (
             "tool",
             "gh issue create -t x -b \"$(cat <<'E'\nSECRET\nE\n)\"",
