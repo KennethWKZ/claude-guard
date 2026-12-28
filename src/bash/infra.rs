@@ -26,8 +26,9 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use super::held_values::{Held, NOTHING};
 use super::scripts::{MAX_SCRIPT, Script};
-use super::{pyfs, re};
+use super::{context, pyfs, re};
 
 static DROP: LazyLock<Regex> = LazyLock::new(|| {
     re(
@@ -193,7 +194,9 @@ fn segment_db(
     let seg = &segs[k].0;
     let (tool, args) = tool_words(seg);
     if let Some(w) = wipe_command(tool, args) {
-        if framework_on_local_test(tool, args, seg, whole, read) {
+        if framework_on_local_test(tool, args, seg, whole, read)
+            || tool == "mysqladmin" && local_test(tool, args, &Names::of(whole, read))
+        {
             return None;
         }
         return Some(w);
@@ -211,7 +214,7 @@ fn segment_db(
     }
     let (texts, too_big) = client_texts(segs, k, whole, lang, read);
     if matches!(name, "mysql" | "mariadb") {
-        let names = Names::with_sourced(whole, segs, read);
+        let names = Names::of(whole, read);
         // Redirections (`< dump.sql`, `2>&1`, `2>/dev/null`) are the shell's, not the client's options or database:
         // the descriptor number the lexer leaves in front of the operator goes too.
         let no_fd: Vec<String> = args
@@ -470,118 +473,74 @@ pub(super) fn loop_lists(command: &str) -> Vec<(String, Vec<String>)> {
     out.into_iter().filter_map(|(n, w)| Some((n, w?))).collect()
 }
 
-/// Names the command gives values: once by assignment, or as a loop's word list. A name given both is unknown.
+/// Every value the names in a command may hold where they are used (`held_values`).
 #[derive(Default)]
-pub(super) struct Names {
-    vars: Vec<(String, String)>,
-    loops: Vec<(String, Vec<String>)>,
-}
+pub(super) struct Names(Held);
+
+/// An expansion in text: a name, or what stands in the braces.
+static EXPANSION: LazyLock<Regex> =
+    LazyLock::new(|| re(r"\$(?:([A-Za-z_]\w*)|\{([^{}]*)\}|[\d@*#?!$-])?"));
 
 impl Names {
-    #[cfg(test)]
-    pub(super) fn of(command: &str) -> Self {
-        Self::with_sourced(command, &[], &mut |_| Script::Skip)
+    pub(super) fn of(command: &str, read: &mut dyn FnMut(&str) -> Script) -> Self {
+        Names(Held::of(command, read))
     }
 
-    /// `of`, plus the plain values a file the command sources (`. f`, `source f`) assigns, read through `read` (the
-    /// project or a temp folder). A name the command and a file, or two files, set differently is unknown.
-    pub(super) fn with_sourced(
-        command: &str,
-        segs: &[(Vec<String>, String)],
-        read: &mut dyn FnMut(&str) -> Script,
-    ) -> Self {
-        let mut vars = env_vars(command).0;
-        let mut unknown: Vec<String> = Vec::new();
-        for (seg, _) in segs {
-            if !matches!(seg.first().map(String::as_str), Some("." | "source")) {
-                continue;
-            }
-            let Some(file) = seg.get(1) else { continue };
-            let Script::Text(text, _) = read(file) else {
-                continue;
-            };
-            let (file_vars, assigned) = env_vars(&text);
-            for n in assigned {
-                if !file_vars.iter().any(|(v, _)| *v == n) {
-                    unknown.push(n);
-                }
-            }
-            for (n, v) in file_vars {
-                match vars.iter().find(|(m, _)| *m == n) {
-                    Some((_, old)) if *old != v => unknown.push(n),
-                    Some(_) => {}
-                    None => vars.push((n, v)),
-                }
-            }
-        }
-        vars.retain(|(n, _)| !unknown.contains(n));
-        let loops = loop_lists(command);
-        let both = |n: &str| vars.iter().any(|(v, _)| v == n) && loops.iter().any(|(l, _)| l == n);
-        Names {
-            vars: vars.iter().filter(|(n, _)| !both(n)).cloned().collect(),
-            loops: loops.iter().filter(|(n, _)| !both(n)).cloned().collect(),
-        }
-    }
-
-    /// Every value a word may take: each `$NAME` or `${NAME}` in it (`${P}_${d}_test`) replaced by the value the
-    /// command sets, or by each word of its loop list. A word with a name the command doesn't set, or with more than
-    /// `MAX` values, stays as written.
-    fn values(&self, word: &str) -> Vec<String> {
+    /// Every value a word may take; None when one of its expansions isn't known, or there are too many.
+    fn values(&self, word: &str) -> Option<Vec<String>> {
         const MAX: usize = 64;
-        let mut out = vec![String::new()];
-        let mut rest = word;
-        while let Some(at) = rest.find('$') {
-            let (lit, tail) = rest.split_at(at);
-            let tail = &tail[1..];
-            let (name, after) = match tail.strip_prefix('{') {
-                Some(t) => match t.find('}') {
-                    Some(e) => (&t[..e], &t[e + 1..]),
-                    None => return vec![word.to_string()],
-                },
-                None => {
-                    let e = tail
-                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                        .unwrap_or(tail.len());
-                    (&tail[..e], &tail[e..])
-                }
-            };
-            let named = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-            let choices: Vec<String> = match self.vars.iter().find(|(v, _)| v == name) {
-                Some((_, v)) if named => vec![v.clone()],
-                _ => match self.loops.iter().find(|(l, _)| l == name) {
-                    Some((_, l)) if named => l.clone(),
-                    _ => return vec![word.to_string()],
-                },
-            };
-            if out.len() * choices.len() > MAX {
-                return vec![word.to_string()];
+        let mut all = vec![String::new()];
+        let mut from = 0;
+        for c in EXPANSION.captures_iter(word) {
+            let at = c.get(0)?;
+            let name = c.get(1).or_else(|| c.get(2))?.as_str();
+            // A name the command never sets (`${P}_test`) is a mistake to look at, not an empty one.
+            let values = self.0.values(name).filter(|v| {
+                **v != [String::new()] || at.as_str() == NOTHING || self.0.given(name).is_some()
+            })?;
+            if all.len() * values.len() > MAX {
+                return None;
             }
-            out = out
+            let before = &word[from..at.start()];
+            all = all
                 .iter()
-                .flat_map(|o| choices.iter().map(move |c| format!("{o}{lit}{c}")))
+                .flat_map(|a| values.iter().map(move |v| format!("{a}{before}{v}")))
                 .collect();
-            rest = after;
+            from = at.end();
         }
-        out.into_iter().map(|o| o + rest).collect()
-    }
-
-    /// The plain value the command gives `name` once, if any.
-    fn var(&self, name: &str) -> Option<String> {
-        self.vars
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v.clone())
+        Some(all.into_iter().map(|a| a + &word[from..]).collect())
     }
 
     /// Whether every value the word may take is `value`.
     fn always(&self, word: &str, value: &str) -> bool {
-        self.values(word).iter().all(|v| v == value)
+        self.values(word)
+            .is_some_and(|all| all.iter().all(|v| v == value))
     }
 
-    /// Whether every value the word may take names a test database.
-    fn test_db(&self, word: &str) -> bool {
-        self.values(word).iter().all(|v| test_db(v))
+    /// Whether every value the word may take names a test database; `empty`: some may be nothing.
+    fn test_db(&self, word: &str, empty: bool) -> bool {
+        self.values(word).is_some_and(|all| {
+            all.iter().all(|v| test_db(v) || empty && v.is_empty())
+                && (word == NOTHING || all.iter().any(|v| test_db(v)))
+        })
+    }
+
+    /// Whether `value`, the one the command's text gives `name`, is what `name` holds: nothing else the command runs
+    /// (`read`, `eval`, a sourced file) may give it another. One test database for another is fine.
+    fn keeps(&self, name: &str, value: &str) -> bool {
+        self.0.given(name).is_none_or(|all| {
+            all.is_some_and(|all| {
+                all.iter()
+                    .all(|v| v == value || test_db(v) && test_db(value))
+            })
+        })
+    }
+
+    /// The command's own values (`env_vars`) that hold.
+    fn env_vars(&self, command: &str) -> (Vec<(String, String)>, Vec<String>) {
+        let (mut vars, assigned) = env_vars(command);
+        vars.retain(|(n, v)| self.keeps(n, v));
+        (vars, assigned)
     }
 }
 
@@ -591,8 +550,8 @@ impl Names {
 fn local_test(name: &str, args: &[String], names: &Names) -> bool {
     let (host, port, operands, db) = mysql_options(args);
     // The client reads MYSQL_HOST and MYSQL_TCP_PORT when the command line gives none.
-    let host = host.or_else(|| names.var("MYSQL_HOST"));
-    let port = port.or_else(|| names.var("MYSQL_TCP_PORT"));
+    let host = host.or_else(|| Some("$MYSQL_HOST".into()));
+    let port = port.or_else(|| Some("$MYSQL_TCP_PORT".into()));
     // `localhost` means the socket, unless `--protocol=TCP` sends it to the port.
     let tcp = args.iter().enumerate().any(|(i, a)| {
         a.strip_prefix("--protocol=")
@@ -612,12 +571,24 @@ fn local_test(name: &str, args: &[String], names: &Names) -> bool {
     } else {
         db.or_else(|| operands.first().cloned())
     };
+    // An unquoted `$M` may hold options, another host among them.
+    let one_word = |o: &String| {
+        !o.starts_with('$')
+            || names.values(o).is_some_and(|all| {
+                all.iter()
+                    .all(|v| !v.starts_with('-') && !v.contains(char::is_whitespace))
+            })
+    };
+    if !operands.iter().all(one_word) {
+        return false;
+    }
     let h = host.as_deref().unwrap_or("");
     (names.always(h, "127.0.0.1")
         || names.always(h, "host.docker.internal")
         || (tcp && names.always(h, "localhost")))
         && names.always(port.as_deref().unwrap_or(""), "3307")
-        && db.is_none_or(|d| names.test_db(&d))
+        // An empty name is no database, unless the word after it takes its place.
+        && db.is_none_or(|d| names.test_db(&d, operands.last() == Some(&d) || operands.is_empty()))
 }
 
 /// Whether a framework wipe (`artisan migrate:fresh`, `rails db:drop`, `prisma migrate reset`, ...) runs against the
@@ -658,7 +629,7 @@ fn framework_on_local_test(
     if !FRAMEWORKS.contains(&tool) {
         return false;
     }
-    let (vars, assigned) = env_vars(whole);
+    let (vars, assigned) = Names::of(whole, read).env_vars(whole);
     let flag = |names: &[&str]| -> Option<String> {
         args.iter().enumerate().find_map(|(i, a)| {
             names.iter().find_map(|n| {
@@ -1193,23 +1164,43 @@ fn test_db(name: &str) -> bool {
 /// command's own values put in; the read-only `information_schema` and `performance_schema` may be named too.
 /// `needs_name`: with no default database, the text must name one.
 fn names_test_dbs_only(text: &str, names: &Names, needs_name: bool) -> bool {
-    // Backtick-quoted names (`` `app_test` ``) are names, not strings.
-    let (code, _) = strip(&text.replace('`', ""), false);
+    // Each expansion stands as `$N$` while the SQL is read: `${p##*:}` holds what SQL takes for a comment.
+    let mut expansions: Vec<String> = Vec::new();
+    let marked = EXPANSION.replace_all(text, |c: &regex::Captures| {
+        expansions.push(c[0].to_string());
+        format!("${}$", expansions.len() - 1)
+    });
+    let word = |marked: &str| {
+        let mut w = String::new();
+        for (k, part) in marked.split('$').enumerate() {
+            match part.parse::<usize>().ok().filter(|_| k % 2 == 1) {
+                Some(n) => w.push_str(&expansions[n]),
+                None => w.push_str(part),
+            }
+        }
+        w
+    };
+    // Backtick-quoted names (`` `app_test` ``, `` \`app_test\` `` in a shell string) are names, not strings.
+    let (code, _) = strip(&marked.replace("\\`", "").replace('`', ""), false);
     let mut named = false;
     let switched = NAMES_DB.captures_iter(&code).all(|c| {
         named = true;
-        names.test_db(&c[1])
+        // With no name the statement fails, unless what follows is taken for one.
+        let after = c.get(1).map_or("", |m| &code[m.end()..]).trim_start();
+        names.test_db(&word(&c[1]), after.is_empty() || after.starts_with(';'))
     });
     let qualified = QUALIFIED_DB.captures_iter(&code).all(|c| {
-        let ok = names.values(&c[1]).iter().all(|d| {
-            test_db(d)
-                || matches!(
-                    d.to_ascii_lowercase().as_str(),
-                    "information_schema" | "performance_schema"
-                )
-        });
-        named |= names.test_db(&c[1]);
-        ok
+        let db = word(&c[1]);
+        named |= names.test_db(&db, false);
+        names.values(&db).is_some_and(|all| {
+            all.iter().all(|d| {
+                test_db(d)
+                    || matches!(
+                        d.to_ascii_lowercase().as_str(),
+                        "information_schema" | "performance_schema"
+                    )
+            })
+        })
     });
     switched && qualified && (named || !needs_name)
 }
@@ -1637,7 +1628,11 @@ pub(super) fn aws_local_test(args: &[String], command: &str) -> bool {
     static LOOPBACK: LazyLock<Regex> = LazyLock::new(|| {
         re(r"^https?://(?:localhost|127\.0\.0\.1|\[::1\]|host\.docker\.internal)(?::\d+)?(?:/.*)?$")
     });
-    let (vars, assigned) = env_vars(command);
+    let mut read = |f: &str| match context::file(f) {
+        Some(t) => Script::Text(t, f.into()),
+        None => Script::Skip,
+    };
+    let (vars, assigned) = Names::of(command, &mut read).env_vars(command);
     let var = |n: &str| -> Option<Option<String>> {
         match vars.iter().find(|(v, _)| v == n) {
             Some((_, v)) => Some(Some(v.clone())),
@@ -2626,10 +2621,14 @@ mod tests {
         ));
     }
 
+    fn held(command: &str) -> Names {
+        Names::of(command, &mut |_| Script::Skip)
+    }
+
     #[test]
     fn local_test_loop_word_lists() {
-        let names = Names::of(
-            "for d in app_test app_two_test; do mysql -h127.0.0.1 -P3307 -e \"DROP DATABASE $d\"; done",
+        let names = held(
+            "for d in app_test app_two_test; do mysql -h127.0.0.1 -P3307 -D $d -e \"DROP DATABASE $d\"; done",
         );
         assert!(names_test_dbs_only(
             "DROP DATABASE IF EXISTS $d; CREATE DATABASE $d",
@@ -2641,12 +2640,12 @@ mod tests {
             "for d in app_test prod; do :; done",
             "for d in *_test; do :; done",
             "for d in $(cat dbs.txt); do :; done",
-            "for d in \"$A\" b_test; do :; done",
+            "for d in \"$(a)\" b_test; do :; done",
             "for d in a_test; do :; done; for d in prod; do :; done",
-            "d=prod; for d in a_test b_test; do :; done",
+            "for d in a_test b_test; do :; done; d=prod",
             "for d; do :; done",
         ] {
-            let names = Names::of(cmd);
+            let names = held(&format!("{cmd}; echo $d"));
             assert!(
                 !names_test_dbs_only("DROP DATABASE $d", &names, true),
                 "{cmd}"
@@ -2668,7 +2667,7 @@ mod tests {
     #[test]
     fn local_test_values_and_no_default_database() {
         let vars = plain_vars("S=app_scratch_test; P=3307; X=$(date); Y=a; Y=b; export Q='q_test'");
-        let names = Names::of("S=app_scratch_test; P=3307; X=$(date); Y=a; Y=b; export Q='q_test'");
+        let names = held("S=app_scratch_test; P=3307; X=$(date); Y=a; Y=b; echo $S $P $X $Y");
         assert_eq!(
             vars,
             [

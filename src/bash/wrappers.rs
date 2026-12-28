@@ -23,8 +23,11 @@
 //! stdin to a shell that runs it (`ssh HOST`, `docker exec -i C sh`, `timeout 9 bash`), for heredocs, here-strings
 //! and pipes.
 
+use super::command_start::{Scan, is_name, unquoted};
 use super::{dash_letters_contain, runs_stdin, segments_with_seps};
 use crate::pyfs;
+use regex::Regex;
+use std::sync::LazyLock;
 
 /// One word of a command line: as is when it needs no quoting, else in single quotes.
 pub(super) fn shell_quote(w: &str) -> String {
@@ -734,6 +737,27 @@ fn container_env(seg: &[String]) -> Vec<String> {
     env
 }
 
+/// Whether docker is told to use another machine's containers, by its options, the command around it or the environment.
+fn on_other_docker(options: &[String]) -> bool {
+    static SET: LazyLock<Regex> = LazyLock::new(|| {
+        super::re(r"\bDOCKER_(?:HOST|CONTEXT)=['\x22]?([^\s;&|)'\x22]*)|\bdocker\s+context\s+use\b")
+    });
+    let local = |v: &str| v.is_empty() || v.starts_with("unix://");
+    let option = options.iter().any(|o| {
+        ["-H", "-c", "--host", "--context"]
+            .iter()
+            .any(|n| o == n || o.starts_with(&format!("{n}=")))
+    });
+    option
+        || super::context::any_text(|t| {
+            SET.captures_iter(t)
+                .any(|c| c.get(1).is_none_or(|v| !local(v.as_str())))
+        })
+        || ["DOCKER_HOST", "DOCKER_CONTEXT"]
+            .iter()
+            .any(|n| std::env::var(n).is_ok_and(|v| !local(&v)))
+}
+
 /// The command a container runs: `docker exec -it C CMD...`, `docker run [opts] IMAGE CMD...` (with
 /// `--entrypoint`), `docker compose exec|run SVC CMD...`, `kubectl exec POD -- CMD...`.
 fn container_inner(seg: &[String]) -> Option<Vec<String>> {
@@ -772,9 +796,10 @@ fn container_inner(seg: &[String]) -> Option<Vec<String>> {
             // The shared local test MySQL container: its own client reaches the same server as
             // 127.0.0.1:3307 from the Mac, so it is read that way (a host or port the command gives itself, later,
             // still wins). Rust only.
+            let here = target == "local-mysql" && !on_other_docker(&args[..k]);
             if sub == "exec"
                 && verb != "docker-compose"
-                && target == "local-mysql"
+                && here
                 && inner.first().is_some_and(|c| {
                     matches!(pyfs::basename(c), "mysql" | "mariadb" | "mysqladmin")
                 })
@@ -782,7 +807,7 @@ fn container_inner(seg: &[String]) -> Option<Vec<String>> {
                 inner.splice(1..1, ["-h127.0.0.1".to_string(), "-P3307".to_string()]);
             } else if sub == "exec"
                 && verb != "docker-compose"
-                && target == "local-mysql"
+                && here
                 && inner.len() >= 3
                 && matches!(pyfs::basename(&inner[0]), "sh" | "bash" | "dash" | "zsh")
                 && inner[1] == "-c"
@@ -1241,29 +1266,48 @@ pub(super) fn expands_on_host(seg: &[String]) -> bool {
 
 /// A shell string run inside the local-mysql container with `-h127.0.0.1 -P3307` put after each `mysql`, `mariadb`
 /// or `mysqladmin` that starts a command, so it reads as the local test container (a host or port it gives later
-/// still wins). None when it doesn't lex. Rust only.
+/// still wins). The rest stays as written, so the values it sets can be followed. None when it doesn't lex. Rust only.
 fn local_mysql_string(text: &str) -> Option<String> {
-    let tokens = super::lex_lines(text).ok()?;
-    let mut out: Vec<String> = Vec::new();
-    let mut starts = true;
-    for t in &tokens {
-        let op = t == "\n" || super::OPERATORS.contains(&t.as_str());
-        out.push(if op { t.clone() } else { shell_quote(t) });
-        if op {
-            starts = !matches!(
-                t.as_str(),
-                "<" | ">" | ">>" | "<<" | "<<<" | ">&" | "<&" | "&>" | "&>>" | ">|" | "<>"
-            );
-            continue;
+    let mut s = Scan::of(text);
+    let mut out = String::new();
+    let mut copied = 0;
+    while s.i < s.c.len() {
+        let command = s.i;
+        let mut starts = true;
+        loop {
+            s.blanks();
+            let from = s.i;
+            if s.arithmetic() || s.redirect()? {
+                continue;
+            }
+            if s.ends() {
+                break;
+            }
+            s.word(false, 0)?;
+            let word = unquoted(&s.text(from));
+            if s.i == from {
+                return None;
+            }
+            if starts && matches!(pyfs::basename(&word), "mysql" | "mariadb" | "mysqladmin") {
+                out.push_str(&s.text(copied));
+                out.push_str(" -h127.0.0.1 -P3307");
+                copied = s.i;
+            }
+            // An assignment or a keyword in front (`MYSQL_PWD=x mysql …`, `do mysql …`) keeps the command position.
+            starts &= super::contains(super::KEYWORDS, &word)
+                || word.split_once('=').is_some_and(|(n, _)| is_name(n));
         }
-        if starts && matches!(pyfs::basename(t), "mysql" | "mariadb" | "mysqladmin") {
-            out.push("-h127.0.0.1".into());
-            out.push("-P3307".into());
+        // The first pass reads `);` as one word, and the command after it as more words of the one before.
+        out.push_str(&s.text(copied));
+        out.push(' ');
+        copied = s.i;
+        s.separator()?;
+        if s.i == command {
+            return None;
         }
-        // An assignment in front (`MYSQL_PWD=x mysql …`) keeps the command position.
-        starts = starts && t.contains('=') && !t.starts_with('=') && !t.starts_with('-');
     }
-    Some(out.join(" "))
+    out.push_str(&s.text(copied));
+    Some(out)
 }
 
 /// Every command line a wrapper in this simple command runs.

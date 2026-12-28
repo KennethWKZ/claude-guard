@@ -197,7 +197,7 @@ fn find_pgrep_wait(command: &str, cwd: &Cwd, depth: usize, expand: bool) -> Opti
     if depth > MAX_DEPTH || past_deadline() {
         return None;
     }
-    let _frame = context::push(command, cwd_str(cwd));
+    let _frame = context::push(command, cwd_str(cwd), false);
     let (text, shell_bodies, mut written) = split_heredocs(command, true);
     context::add_written(&written);
     let tokens = lex_lines(&text).ok()?;

@@ -133,6 +133,7 @@ mod env_code;
 mod fetch_env;
 mod filters;
 mod git_rules;
+mod held_values;
 mod infra;
 mod interp;
 mod key_files;
@@ -3459,7 +3460,7 @@ fn pip_in_nested_mode(
     let masked = ssm::mask(command);
     let command: &str = &masked;
     let whole = command;
-    let _frame = context::push(command, cwd_str(cwd));
+    let _frame = context::push(command, cwd_str(cwd), false);
     let (command, bodies, mut written) = split_heredocs(command, true);
     context::add_written(&written);
     if bodies.iter().any(|b| pip_in_nested(b, cwd, depth + 1)) {
@@ -4403,6 +4404,8 @@ fn deadline_reason() -> String {
 thread_local! {
     /// The next check reads one of `every_reading`'s texts, whose other readings are checked beside it.
     static WRITTEN_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The next check reads the command being checked, written another way.
+    static REWRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The most other readings of one text.
@@ -4444,6 +4447,7 @@ fn check_mode(
     // Set when this check runs a rebuilt wrapper line (`RunHome::Rebuilt`); taken first, so it reaches this check only.
     let rebuilt = REBUILT.with(|r| r.borrow_mut().take());
     let written_out = WRITTEN_OUT.with(std::cell::Cell::take);
+    let rewritten = REWRITTEN.with(std::cell::Cell::take);
     if depth > MAX_DEPTH {
         return Err(Crash(
             "RecursionError: maximum recursion depth exceeded".into(),
@@ -4467,7 +4471,7 @@ fn check_mode(
     let named = lines.then(|| zsh_equals::written_out(command)).flatten();
     let command = named.as_deref().unwrap_or(command);
     // What interpreter code in this command can read: its variables, the cwd, files it writes.
-    let _frame = context::push(command, cwd_str(cwd));
+    let _frame = context::push(command, cwd_str(cwd), rewritten);
     // The text with its heredoc bodies, for rules that read code fed to an interpreter (`python3 - <<EOF`).
     let whole = command;
     let (command, shell_bodies, mut written) = split_heredocs(command, lines);
@@ -4563,6 +4567,7 @@ fn check_mode(
     // What wrappers run: `timeout 9 CMD`, `ssh HOST CMD`, `docker exec C CMD`, `su -c STRING`, `find -exec CMD`.
     // The command's own values for them, read once (`outer_values`).
     let mut outer: Option<OuterValues> = None;
+    let mut held: Option<held_values::Held> = None;
     for (i, rs) in raw_segs.iter().enumerate() {
         let h = home_of(raw_homes.get(i).cloned().flatten());
         // A dotenv loader's command, with the database keys of the safe test files it loads in front, so the
@@ -4588,13 +4593,34 @@ fn check_mode(
             };
             nested.push((wrappers::shell_join(&words), Some(r)));
         }
-        nested.extend(wrappers::wrapped_commands(rs).into_iter().map(|s| {
+        let mut runs = wrappers::wrapped_commands(rs);
+        // A database client behind a wrapper (`docker exec`, `timeout`, `sh -c`) gets its words as this shell writes them
+        // out. What isn't known stays a name there, with no value in front that a rule could trust.
+        let client = held_values::runs_client(rs) && runs.iter().any(|s| s.contains('$'));
+        if client {
+            let held = held.get_or_insert_with(|| {
+                held_values::Held::of(whole, &mut |f| match written
+                    .iter()
+                    .find(|(w, _)| same_path(w, f))
+                {
+                    Some((_, body)) => scripts::Script::Text(body.clone(), f.into()),
+                    None => read_script_cd(f, cwd, true, &cd_targets(&segs, cwd)),
+                })
+            });
+            if let Some(ways) = held.written_out(rs) {
+                runs = ways
+                    .iter()
+                    .flat_map(|w| wrappers::wrapped_commands(w))
+                    .collect();
+            }
+        }
+        nested.extend(runs.into_iter().map(|s| {
             let r = RunHome::Rebuilt {
                 home: h.clone(),
                 command: judged_by.clone(),
             };
             // Only a wrapped command that uses a variable needs the command's own values.
-            let s = if s.contains('$') && wrappers::expands_on_host(rs) {
+            let s = if !client && s.contains('$') && wrappers::expands_on_host(rs) {
                 let (vars, loops) = outer.get_or_insert_with(|| {
                     (infra::plain_vars(&command), infra::loop_lists(&command))
                 });
@@ -5132,8 +5158,13 @@ fn check_mode(
     {
         block!(r);
     }
+    // The first pass takes the next line's words for the client's own (`mysql … -e "$q"⏎echo done`): the second one, which
+    // reads the same text line by line, tells.
+    let reads_lines = lines || lex_lines(&command).is_err();
     for r in [
-        infra::db_drop(&segs_seps, whole, &mut read_sql),
+        reads_lines
+            .then(|| infra::db_drop(&segs_seps, whole, &mut read_sql))
+            .flatten(),
         infra::cloud_delete(&segs_seps, &command),
         own_files::ask_reason(&raw_seps, &command, cwd, &cds),
         persist::ask_reason(&segs_seps, &command, cwd, &cds),
@@ -5301,6 +5332,7 @@ fn check_mode(
     }
     for reading in others {
         WRITTEN_OUT.with(|w| w.set(true));
+        REWRITTEN.with(|r| r.set(true));
         let _variant = ssm::enter_variant();
         if let Some(r) = check_mode(&reading, cwd, depth + 1, lines, true)? {
             return Ok(Some(r));
@@ -5337,11 +5369,13 @@ fn check_mode(
     }
     if let Some(x) = expanded {
         let _variant = ssm::enter_variant();
+        REWRITTEN.with(|r| r.set(true));
         if let Some(r) = check_mode(&x, cwd, depth + 1, lines, false)? {
             return Ok(Some(r));
         }
     }
     for x in loops {
+        REWRITTEN.with(|r| r.set(true));
         if let Some(r) = check_mode(&x, cwd, depth + 1, lines, false)? {
             return Ok(Some(r));
         }
@@ -5352,6 +5386,7 @@ fn check_mode(
         if let Some(flat) = flatten_substitutions(&command) {
             let _variant = ssm::enter_variant();
             WRITTEN_OUT.with(|w| w.set(written_out));
+            REWRITTEN.with(|r| r.set(true));
             if let Some(r) = check_mode(&flat, cwd, depth + 1, lines, expand)? {
                 return Ok(Some(r));
             }

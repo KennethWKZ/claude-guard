@@ -165,7 +165,7 @@ impl Scan {
     }
 
     /// Skips a comment, when one starts here.
-    fn comment(&mut self) -> bool {
+    pub(super) fn comment(&mut self) -> bool {
         let starts = self.comments.starts(&self.c, self.i);
         while starts && self.at(0).is_some_and(|c| c != '\n') {
             self.i += 1;
@@ -174,7 +174,7 @@ impl Scan {
     }
 
     /// A newline in code, with the heredoc bodies after it.
-    fn newline(&mut self) {
+    pub(super) fn newline(&mut self) {
         self.i += 1;
         for (tabs, end) in std::mem::take(&mut self.heredocs) {
             while self.i < self.c.len() {

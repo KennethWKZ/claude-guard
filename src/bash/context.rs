@@ -19,6 +19,8 @@ struct Frame {
     vars: Vec<(String, String)>,
     cwd: Option<String>,
     written: Vec<(String, String)>,
+    /// The command of the frame around it, written another way.
+    rewritten: bool,
 }
 
 thread_local! {
@@ -66,8 +68,9 @@ static ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
-/// A frame for checking `command` (its variable assignments) in `cwd`.
-pub(super) fn push(command: &str, cwd: Option<&str>) -> Guard {
+/// A frame for checking `command` (its variable assignments) in `cwd`. `rewritten`: it is the command being checked,
+/// written another way.
+pub(super) fn push(command: &str, cwd: Option<&str>, rewritten: bool) -> Guard {
     let vars = ASSIGN
         .captures_iter(command)
         .map(|c| {
@@ -86,6 +89,7 @@ pub(super) fn push(command: &str, cwd: Option<&str>) -> Guard {
             vars,
             cwd: cwd.map(str::to_string),
             written: Vec::new(),
+            rewritten,
         })
     });
     Guard
@@ -98,6 +102,28 @@ pub(super) fn outer_texts() -> Vec<String> {
         let n = f.len().saturating_sub(1);
         f[..n].iter().map(|fr| fr.text.clone()).collect()
     })
+}
+
+/// `outer_texts` without the commands that the check's own command, or one around it, is only another way of writing.
+pub(super) fn texts_around() -> Vec<String> {
+    FRAMES.with(|f| {
+        let f = f.borrow();
+        let mut out = Vec::new();
+        let mut same = true;
+        for fr in f.iter().rev() {
+            if !same {
+                out.push(fr.text.clone());
+            }
+            same = fr.rewritten;
+        }
+        out.reverse();
+        out
+    })
+}
+
+/// Whether the command being checked, or one around it, matches.
+pub(super) fn any_text(test: impl Fn(&str) -> bool) -> bool {
+    FRAMES.with(|f| f.borrow().iter().any(|fr| test(&fr.text)))
 }
 
 /// Files the command writes (`echo ... > f`, `cat > f <<EOF`), for later reads in the same command.

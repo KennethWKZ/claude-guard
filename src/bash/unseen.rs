@@ -2336,7 +2336,7 @@ mod tests {
     fn literal_base64_is_decoded_not_asked() {
         let decoded = |c: &str| {
             let segs = simple(c);
-            let _f = super::super::context::push(c, None);
+            let _f = super::super::context::push(c, None, false);
             ask(&segs, c, c)
         };
         for c in [

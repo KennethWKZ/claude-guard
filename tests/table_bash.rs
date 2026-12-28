@@ -6199,6 +6199,10 @@ fn local_test_database_loop_lists() {
         ),
         (
             format!("d=prod; for d in app_test; do :; done; {m} -e \"DROP DATABASE $d\""),
+            "allow",
+        ),
+        (
+            format!("for d in app_test; do :; done; d=prod; {m} -e \"DROP DATABASE $d\""),
             "ask",
         ),
         // The loop's values reach the command `docker exec` and `timeout` run: the shell expands it here.
@@ -6754,13 +6758,13 @@ fn local_test_database_names_from_parts() {
         ),
         (
             format!(". {dir}/twice-setup.sh && {m} -e \"DROP DATABASE ${{P}}_users_test\""),
-            "ask",
+            "allow",
         ),
         (
             format!(
                 ". {dir}/db-setup.sh && P=prod_main; {m} -e \"DROP DATABASE ${{P}}_users_test\""
             ),
-            "ask",
+            "allow",
         ),
         (format!("P=prod; {m} -e \"DROP DATABASE ${{P}}\""), "ask"),
         (

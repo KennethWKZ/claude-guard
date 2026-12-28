@@ -13,7 +13,7 @@ use std::sync::LazyLock;
 
 /// Variables a shell fills in by itself (zsh and bash started with an empty environment, and what `read`, `getopts`,
 /// `mapfile` and `[[ =~ ]]` leave).
-const SHELLS_OWN: &[&str] = &[
+pub(super) const SHELLS_OWN: &[&str] = &[
     "_",
     "aliases",
     "ARGC",
@@ -116,7 +116,7 @@ const SHELLS_OWN: &[&str] = &[
     "WORDCHARS",
 ];
 /// Builtins that set the variables they name.
-const SETTERS: &[&str] = &[
+pub(super) const SETTERS: &[&str] = &[
     "read",
     "vared",
     "getopts",
@@ -133,7 +133,7 @@ const SETTERS: &[&str] = &[
     "coproc",
     "wait",
 ];
-const DECLARE: &[&str] = &[
+pub(super) const DECLARE: &[&str] = &[
     "export", "local", "declare", "typeset", "readonly", "integer", "float",
 ];
 const REMOTE: &[&str] = &[
@@ -159,15 +159,16 @@ const MAX_NEST: usize = 16;
 
 static LOGIN_SHELL: LazyLock<Regex> =
     LazyLock::new(|| re(r"\b(?:ba|z|k)?sh\s+(?:-\w+\s+)*(?:--login|--interactive|-\w*[li])"));
-static ARITHMETIC_SET: LazyLock<Regex> =
+pub(super) static ARITHMETIC_SET: LazyLock<Regex> =
     LazyLock::new(|| re(r"([A-Za-z_]\w*)(?:\[[^\]]*\])?\s*(?:[-+*/%&|^]|<<|>>)?="));
 static PRINTED_CODE: LazyLock<Regex> =
     LazyLock::new(|| re(r"^<\((?:echo|printf)\s[^$`]*(?:\$\w[^$`]*)*\)$"));
-static DEFAULT_SET: LazyLock<Regex> = LazyLock::new(|| re(r"\$\{(?:\([^)]*\))?(\w+):?:?="));
+pub(super) static DEFAULT_SET: LazyLock<Regex> =
+    LazyLock::new(|| re(r"\$\{(?:\([^)]*\))?(\w+):?:?="));
 
 /// What a variable holds, as far as the text tells.
 #[derive(Clone, Debug, PartialEq)]
-enum Held {
+pub(super) enum Held {
     Nothing,
     /// Emptied, then given something only under a condition (`DRY=; [ $n ] && DRY=echo`).
     Perhaps,
@@ -195,7 +196,7 @@ struct Set {
 }
 
 /// The commands around this one, read only when a variable needs them.
-struct Around {
+pub(super) struct Around {
     /// Outermost first.
     texts: Vec<String>,
     command: String,
@@ -203,6 +204,14 @@ struct Around {
 }
 
 impl Around {
+    pub(super) fn of(texts: Vec<String>, command: &str) -> Self {
+        Around {
+            texts,
+            command: command.to_string(),
+            sets: OnceCell::new(),
+        }
+    }
+
     fn sets(&self) -> &[Set] {
         self.sets.get_or_init(|| {
             let read = |(k, t): (usize, &String)| {
@@ -231,7 +240,7 @@ impl Around {
     }
 
     /// What the commands around give `name`, the nearest first; None when nothing there may set it.
-    fn held(&self, name: &str) -> Option<Held> {
+    pub(super) fn held(&self, name: &str) -> Option<Held> {
         for s in self.sets().iter().rev() {
             if s.unread || s.remote {
                 return Some(Held::Unknown);
@@ -277,11 +286,7 @@ fn written_out(command: &str, typed: bool) -> Option<String> {
     if !command.contains(['$', '`']) {
         return None;
     }
-    let around = Around {
-        texts: context::outer_texts(),
-        command: command.to_string(),
-        sets: OnceCell::new(),
-    };
+    let around = Around::of(context::outer_texts(), command);
     let mut first = Writer::new(Some(&around), typed);
     first.text(command, 0)?;
     let mut w = Writer::new(Some(&around), typed);
@@ -564,7 +569,10 @@ impl<'a> Writer<'a> {
         if let Some(h) = self.set.held.get(name) {
             return h.clone();
         }
-        let own = contains(SHELLS_OWN, name) || name.starts_with("ZSH_");
+        // `held_values` left it to be seen.
+        let own = contains(SHELLS_OWN, name)
+            || name.starts_with("ZSH_")
+            || super::held_values::NOTHING.contains(name) && name.starts_with("cg_");
         if self.set.unread || own || std::env::var_os(name).is_some_and(|v| !v.is_empty()) {
             return Held::Unknown;
         }
@@ -827,7 +835,7 @@ impl Parameter {
 }
 
 /// `value` after the operator of `${NAME...}`: `#abc`, `%abc`, `/a/b`, `:1:2`, `^^`.
-fn trimmed(value: &str, operator: &str) -> Option<String> {
+pub(super) fn trimmed(value: &str, operator: &str) -> Option<String> {
     let v: Vec<char> = value.chars().collect();
     if v.len() > MAX_VALUE || operator.len() > MAX_VALUE || operator.contains(['$', '`']) {
         return None;
@@ -1057,15 +1065,15 @@ mod tests {
             ),
             ("bash -c '$cg_z b'", " b"),
         ] {
-            let _around = context::push(around, None);
-            let _this = context::push("$cg_z b", None);
+            let _around = context::push(around, None, false);
+            let _this = context::push("$cg_z b", None, false);
             assert_eq!(out("$cg_z b"), want, "{around:?}");
         }
-        let _outer = context::push("cg_y=a bash -c '$cg_y b; $cg_z b'; echo $cg_z", None);
-        let _this = context::push("$cg_y b; $cg_z b", None);
+        let _outer = context::push("cg_y=a bash -c '$cg_y b; $cg_z b'; echo $cg_z", None, false);
+        let _this = context::push("$cg_y b; $cg_z b", None, false);
         assert_eq!(out("$cg_y b; $cg_z b"), "$cg_y b;  b");
-        let _remote = context::push("ssh a '$cg_z b'", None);
-        let _there = context::push("$cg_z b", None);
+        let _remote = context::push("ssh a '$cg_z b'", None, false);
+        let _there = context::push("$cg_z b", None, false);
         assert_eq!(out("$cg_z b"), "same");
     }
 
