@@ -6,6 +6,7 @@ use crate::permit::command::{
     INERT, Op, R, git_program, real_dir, segments, slug, text_checks, unwrap_words,
 };
 use crate::permit::map::{self, Value};
+use crate::shell_cd::Here;
 use std::path::{Path, PathBuf};
 
 const QUIET_FLAGS: &[&str] = &[
@@ -204,8 +205,24 @@ fn host(url: &str) -> Option<&str> {
     Some(rest.split(':').next().unwrap_or(rest))
 }
 
-/// `git push` in `dir` with `args` after `push`: the repository and branch it moves, or why it isn't a plain push.
-fn plain_push(dir: &Path, args: &[String], hosts: &[String]) -> R<(String, String)> {
+/// One plain push: the repository and branch it moves, and where it takes that from.
+struct Push {
+    to: (String, String),
+    dir: PathBuf,
+    remote: String,
+    from: String,
+}
+
+/// A branch, remote or pattern that is nothing but a name.
+fn name_ok(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains("..")
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))
+}
+
+/// `git push` in `dir` with `args` after `push`, or why it isn't a plain push.
+fn plain_push(dir: &Path, args: &[String], hosts: &[String]) -> R<Push> {
     let mut words = Vec::new();
     for a in args {
         if a.starts_with('-') {
@@ -218,12 +235,6 @@ fn plain_push(dir: &Path, args: &[String], hosts: &[String]) -> R<(String, Strin
     }
     let [remote, refspec] = words[..] else {
         return Err("name the remote and one branch: git push origin BRANCH".into());
-    };
-    let name_ok = |s: &str| {
-        !s.is_empty()
-            && !s.contains("..")
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))
     };
     if !name_ok(remote) || remote.contains('/') {
         return Err("the remote isn't a plain name".into());
@@ -301,16 +312,216 @@ fn plain_push(dir: &Path, args: &[String], hosts: &[String]) -> R<(String, Strin
     {
         return Err(format!("it changes {f}, which decides what a push starts"));
     }
-    Ok((repo, branch))
+    Ok(Push {
+        to: (repo, branch),
+        dir: dir.to_path_buf(),
+        remote: remote.into(),
+        from: from.into(),
+    })
+}
+
+/// A `git fetch` or `git ls-remote` beside the push, checked once the push is known.
+struct Read {
+    dir: PathBuf,
+    fetches: bool,
+    args: Vec<String>,
+}
+
+const FETCH_FLAGS: &[&str] = &[
+    "-q",
+    "--quiet",
+    "-v",
+    "--verbose",
+    "-p",
+    "--prune",
+    "--no-tags",
+    "--progress",
+];
+const LS_REMOTE_FLAGS: &[&str] = &[
+    "-q",
+    "--quiet",
+    "--heads",
+    "--branches",
+    "-t",
+    "--tags",
+    "--refs",
+    "--exit-code",
+    "--symref",
+];
+
+/// Whether `read` leaves every push what the checks saw: it asks the same remote for plain names, and what a fetch
+/// brings goes to `refs/remotes/` only, while the push sends `HEAD` or a local branch.
+fn leaves_alone(read: &Read, pushes: &[Push]) -> R<()> {
+    let what = if read.fetches { "fetch" } else { "ls-remote" };
+    let flags = if read.fetches {
+        FETCH_FLAGS
+    } else {
+        LS_REMOTE_FLAGS
+    };
+    let config =
+        |key: &str| git(&read.dir, &["config", "--get-all", key]).map(|v| v.trim().to_string());
+    let mut names = Vec::new();
+    for a in &read.args {
+        if a.starts_with('-') {
+            if !flags.contains(&a.as_str()) {
+                return Err(format!("git {what} {a} beside the push"));
+            }
+        } else if !name_ok(a) || a == "tag" {
+            return Err(format!("git {what} {a} beside the push"));
+        } else {
+            names.push(a.as_str());
+        }
+    }
+    let remote = match names.first() {
+        Some(r) => r.to_string(),
+        None => {
+            if config("fetch.all").is_some_and(|v| v != "false") {
+                return Err(format!(
+                    "git {what} reads every remote here; name the push's"
+                ));
+            }
+            git(&read.dir, &["symbolic-ref", "--short", "HEAD"])
+                .and_then(|b| config(&format!("branch.{}.remote", b.trim())))
+                .unwrap_or_else(|| "origin".into())
+        }
+    };
+    for key in ["uploadpack", "vcs"] {
+        if config(&format!("remote.{remote}.{key}")).is_some() {
+            return Err(format!("git's remote.{remote}.{key} runs another program"));
+        }
+    }
+    for p in pushes {
+        if p.remote != remote || p.dir != read.dir {
+            return Err(format!(
+                "git {what} of another remote or folder beside the push"
+            ));
+        }
+        if !read.fetches {
+            continue;
+        }
+        let own = format!("refs/remotes/{remote}/");
+        let maps = config(&format!("remote.{remote}.fetch")).unwrap_or_default();
+        if maps.is_empty()
+            || !maps.lines().all(|m| {
+                m.split_once(':')
+                    .is_some_and(|(_, to)| to.starts_with(&own))
+            })
+        {
+            return Err("git's settings make a fetch change more than what was fetched".into());
+        }
+        let local = format!("refs/heads/{}", p.from);
+        if p.from != "HEAD" && git(&read.dir, &["show-ref", "--verify", "-q", &local]).is_none() {
+            return Err(format!(
+                "a fetch beside the push can move {}; push HEAD or a local branch",
+                p.from
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `command` with what the shell fills in the same way every time written out: the home folder where `cd` or `git -C`
+/// takes it (`~/x`, `$HOME/x`, `"$HOME/x"`), and a digit for the `$?` an `echo` prints. Anything else stays as it is,
+/// for `text_checks` to refuse.
+fn written_out(command: &str, home: &str) -> R<String> {
+    let plain_home = home.starts_with('/')
+        && home
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c));
+    let ends = |rest: &str, quoted: bool| match rest.chars().next() {
+        None => !quoted,
+        Some('/') => true,
+        Some('"') => quoted,
+        Some(c) => !quoted && (c.is_whitespace() || ";&|".contains(c)),
+    };
+    let mut out = String::new();
+    let (mut quote, mut word, mut before, mut first) =
+        (None, String::new(), String::new(), String::new());
+    let mut piped = false;
+    let mut i = 0;
+    while let Some(c) = command[i..].chars().next() {
+        let rest = &command[i..];
+        if quote.is_none() && (c.is_whitespace() || ";&|()".contains(c)) {
+            if !word.is_empty() {
+                if first.is_empty() {
+                    first.clone_from(&word);
+                }
+                before = std::mem::take(&mut word);
+            }
+            if c == '\n' || ";&|()".contains(c) {
+                first.clear();
+                before.clear();
+            }
+            piped |= c == '|';
+        } else {
+            let opens = word.is_empty() || word == "\"" && quote == Some('"');
+            if plain_home && opens && matches!(before.as_str(), "cd" | "-C") {
+                let quoted = quote.is_some();
+                let forms: &[&str] = if quoted {
+                    &["$HOME", "${HOME}"]
+                } else {
+                    &["~", "$HOME", "${HOME}"]
+                };
+                if let Some(f) = forms
+                    .iter()
+                    .find(|f| rest.strip_prefix(**f).is_some_and(|r| ends(r, quoted)))
+                {
+                    out.push_str(home.trim_end_matches('/'));
+                    word.push_str(home);
+                    i += f.len();
+                    continue;
+                }
+            }
+            if first == "echo" && quote != Some('\'') && rest.starts_with("$?") {
+                if piped {
+                    return Err("after a pipe, `$?` isn't the push's own result".into());
+                }
+                out.push('0');
+                word.push('0');
+                i += 2;
+                continue;
+            }
+            match quote {
+                Some(q) if c == q => quote = None,
+                None if c == '\'' || c == '"' => quote = Some(c),
+                _ => {}
+            }
+            word.push(c);
+            if c == '\\' && quote != Some('\'') {
+                out.push(c);
+                i += 1;
+                let Some(next) = command[i..].chars().next() else {
+                    break;
+                };
+                word.push(next);
+                out.push(next);
+                i += next.len_utf8();
+                continue;
+            }
+        }
+        out.push(c);
+        i += c.len_utf8();
+    }
+    Ok(out)
+}
+
+/// Whether `command` commits as well as pushes. Read loosely: a commit message can hold anything, and a yes only
+/// changes what the refusal says.
+pub fn commits_too(command: &str) -> bool {
+    static COMMIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?:^|[;&|(\n])\s*(?:rtk\s+)?git\s+(?:-[cC]\s+\S+\s+)*commit\b").unwrap()
+    });
+    COMMIT.is_match(command)
 }
 
 /// The push `command` makes when it is one of `named`, still on the safe list, with only reads around it.
 pub fn covered(named: &[(String, String)], command: &str, cwd: &str) -> R<String> {
     let safe = read_safe_list()?;
+    let command = &written_out(command, &crate::home())?;
     text_checks(command)?;
-    let mut dir: PathBuf =
-        std::fs::canonicalize(cwd).map_err(|_| "the session's folder doesn't exist")?;
-    let mut pushed = Vec::new();
+    let mut here = Here::start(cwd).ok_or("the session's folder doesn't exist")?;
+    let mut pushes: Vec<Push> = Vec::new();
+    let mut reads = Vec::new();
     for seg in segments(command, false)? {
         let words = unwrap_words(&seg.words)?;
         let (name, args) = words.split_first().ok_or("an empty command")?;
@@ -322,12 +533,12 @@ pub fn covered(named: &[(String, String)], command: &str, cwd: &str) -> R<String
         }
         match name.as_str() {
             "cd" => match args {
-                [to] if seg.after == Op::And && !to.starts_with('-') => dir = real_dir(&dir, to)?,
+                [to] if seg.after == Op::And && !to.starts_with('-') => here = here.cd(to)?,
                 _ => return Err("a cd that can't be followed".into()),
             },
             n if INERT.contains(&n) => {}
             "git" => {
-                let (mut at, mut args) = (dir.clone(), args);
+                let (mut at, mut args) = (here.real()?, args);
                 while let [flag, to, rest @ ..] = args
                     && flag == "-C"
                 {
@@ -336,17 +547,31 @@ pub fn covered(named: &[(String, String)], command: &str, cwd: &str) -> R<String
                 }
                 match args.split_first() {
                     Some((verb, rest)) if verb == "push" => {
-                        pushed.push(plain_push(&at, rest, &safe.hosts)?)
+                        pushes.push(plain_push(&at, rest, &safe.hosts)?)
                     }
+                    Some((verb, rest)) if matches!(verb.as_str(), "fetch" | "ls-remote") => reads
+                        .push(Read {
+                            dir: at,
+                            fetches: verb == "fetch",
+                            args: rest.to_vec(),
+                        }),
                     Some((verb, rest))
                         if matches!(verb.as_str(), "status" | "log" | "rev-parse")
                             && !rest.iter().any(|a| a.starts_with("--output")) => {}
-                    _ => return Err("another git command beside the push".into()),
+                    _ => {
+                        return Err(
+                            "another git command beside the push; send the push by itself".into(),
+                        );
+                    }
                 }
             }
-            n => return Err(format!("{n} beside the push")),
+            n => return Err(format!("{n} beside the push; send the push by itself")),
         }
     }
+    for read in &reads {
+        leaves_alone(read, &pushes)?;
+    }
+    let pushed: Vec<_> = pushes.into_iter().map(|p| p.to).collect();
     if pushed.is_empty() {
         return Err("it isn't a push".into());
     }

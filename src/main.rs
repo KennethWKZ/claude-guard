@@ -68,6 +68,7 @@ mod repo_read;
 mod repo_tree;
 mod session_name;
 mod shadow;
+mod shell_cd;
 mod shell_words;
 mod shlex;
 mod web;

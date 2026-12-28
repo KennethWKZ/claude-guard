@@ -2,6 +2,7 @@
 //! Anything it can't read is an error: the caller then leaves the prompt to the person.
 
 use super::map::{Env, Map, prod_word};
+use crate::shell_cd::Here;
 use crate::shlex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -178,14 +179,14 @@ impl<'a> Ctx<'a> {
 
 /// Every target the command reaches, each proven non-prod; Err with the first reason it can't be.
 pub fn analyse(ctx: &mut Ctx, command: &str, cwd: &Path) -> R<Vec<Found>> {
-    let cwd = std::fs::canonicalize(cwd).map_err(|_| "the session's folder doesn't exist")?;
+    let here = Here::start(&cwd.to_string_lossy()).ok_or("the session's folder doesn't exist")?;
     let mut found = Vec::new();
     let command = if ctx.map.ssm_read.is_empty() {
         command.into()
     } else {
         super::server::send_and_fetch(command)
     };
-    run_text(ctx, &command, &cwd, Mode::Top, 0, &mut found)?;
+    run_text(ctx, &command, here, Mode::Top, 0, &mut found)?;
     if found.is_empty() {
         return Err("nothing in it is a deploy or apply permit approves".into());
     }
@@ -402,13 +403,13 @@ pub fn without_rtk(command: &str) -> String {
 fn run_text(
     ctx: &mut Ctx,
     text: &str,
-    cwd: &Path,
+    mut here: Here,
     mode: Mode,
     depth: usize,
     found: &mut Vec<Found>,
 ) -> R<()> {
     text_checks(text)?;
-    let mut cur = cwd.to_path_buf();
+    let mut cur = here.real()?;
     for seg in segments(text, false)? {
         let words = unwrap_words(&seg.words)?;
         let Some(name) = words.first().map(String::as_str) else {
@@ -432,14 +433,15 @@ fn run_text(
                 if args.len() != 1 || args[0].starts_with('-') {
                     return Err("a cd permit can't follow".into());
                 }
-                cur = real_dir(&cur, &args[0])?;
+                here = here.cd(&args[0])?;
+                cur = here.real()?;
             }
             n if INERT.contains(&n) => {}
             "sls" | "serverless" => found.push(serverless(ctx.map, args)?),
             "npx" if matches!(args.first().map(String::as_str), Some("sls" | "serverless")) => {
                 found.push(serverless(ctx.map, &args[1..])?)
             }
-            "pnpm" => pnpm(ctx, args, &cur, depth + 1, found)?,
+            "pnpm" => pnpm(ctx, args, &here, depth + 1, found)?,
             "tofu" | "terraform" if mode == Mode::Top => found.push(tofu(ctx, args, &cur)?),
             "aws" if mode == Mode::Top => found.extend(super::server::aws(ctx.map, args)?),
             "terramate" if mode == Mode::Top => found.push(terramate(ctx, args, &cur)?),
@@ -455,6 +457,7 @@ fn run_text(
     Ok(())
 }
 
+/// The folder a program told to run in `p` (`git -C`, `tofu -chdir`) uses: links followed, unlike `cd` (`Here`).
 pub(crate) fn real_dir(cur: &Path, p: &str) -> R<PathBuf> {
     if p.is_empty() {
         return Err("an empty folder name".into());
@@ -538,7 +541,13 @@ fn serverless(map: &Map, args: &[String]) -> R<Found> {
 
 // --- pnpm scripts -----------------------------------------------------------------------------------------------
 
-fn pnpm(ctx: &mut Ctx, args: &[String], cur: &Path, depth: usize, found: &mut Vec<Found>) -> R<()> {
+fn pnpm(
+    ctx: &mut Ctx,
+    args: &[String],
+    here: &Here,
+    depth: usize,
+    found: &mut Vec<Found>,
+) -> R<()> {
     if depth > MAX_PNPM_DEPTH {
         return Err(format!(
             "pnpm scripts nest more than {MAX_PNPM_DEPTH} levels"
@@ -563,7 +572,7 @@ fn pnpm(ctx: &mut Ctx, args: &[String], cur: &Path, depth: usize, found: &mut Ve
     if !run && PNPM_BUILTINS.contains(&script.as_str()) {
         return Err(format!("pnpm {script} is pnpm's own command, not a script"));
     }
-    let (dir, scripts) = package_scripts(cur)?;
+    let (dir, scripts) = package_scripts(&here.real()?)?;
     let body = scripts
         .get(script)
         .and_then(|v| v.as_str())
@@ -574,7 +583,7 @@ fn pnpm(ctx: &mut Ctx, args: &[String], cur: &Path, depth: usize, found: &mut Ve
         }
     }
     let before = found.len();
-    run_text(ctx, body, &dir, Mode::Script, depth, found)?;
+    run_text(ctx, body, here.in_program(&dir), Mode::Script, depth, found)?;
     if found.len() == before {
         return Err(format!(
             "pnpm script {script} deploys nothing permit approves"

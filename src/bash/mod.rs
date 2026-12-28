@@ -152,7 +152,7 @@ mod wrappers;
 mod zsh_modifier;
 
 use crate::hookio::{self, py_truthy, py_type_name};
-use crate::{pyfs, quiet_panic, shlex};
+use crate::{pyfs, quiet_panic, shell_cd, shlex};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -3772,28 +3772,51 @@ fn files_run(
     out
 }
 
+/// What moves the shell to a folder it names; `chdir` is zsh's other name for `cd`.
+const MOVES: &[&str] = &["cd", "chdir", "pushd"];
+
 /// The folders `cd DIR` moves to in this command (`cd sub && bash x.sh`): absolute, `~`/`$HOME` expanded, a relative
-/// one joined to the hook's `cwd`. `cd -` and a bare `cd` are left out. Rust only.
+/// one joined to the hook's `cwd` and to where the `cd`s before it may have led. `cd -` and a bare `cd` are left out.
+/// Rust only.
 fn cd_targets(segs: &[(Vec<String>, String)], cwd: &Cwd) -> Vec<String> {
-    let mut out = Vec::new();
-    for (s, _) in segs {
-        let Some(at) = s.iter().position(|w| w == "cd" || w == "pushd") else {
+    /// Each `cd` that may fail doubles where the next one can start; the first ones are those where none did.
+    const MOST: usize = 64;
+    let mut out: Vec<String> = Vec::new();
+    let start = cwd_str(cwd).map(shell_cd::start).unwrap_or_default();
+    let mut here = start.clone();
+    for (s, sep) in segs {
+        let Some(at) = s.iter().position(|w| MOVES.contains(&w.as_str())) else {
             continue;
         };
         let Some(dir) = s[at + 1..].iter().find(|a| !a.starts_with('-')) else {
             continue;
         };
         let p = home_path(dir);
-        let abs = if p.starts_with('/') {
-            p
-        } else if let Some(c) = cwd_str(cwd) {
-            format!("{}/{p}", c.trim_end_matches('/'))
+        let bases = if p.starts_with('/') {
+            vec!["/".to_string()]
         } else {
-            continue;
+            here.clone()
         };
-        if !out.contains(&abs) {
-            out.push(abs);
+        let mut to: Vec<String> = Vec::new();
+        for f in bases
+            .iter()
+            .chain(&start)
+            .flat_map(|b| shell_cd::all(b, &p))
+        {
+            if !to.contains(&f) {
+                to.push(f);
+            }
         }
+        for f in &to {
+            if !out.contains(f) {
+                out.push(f.clone());
+            }
+        }
+        if sep != "&&" {
+            to.extend(here);
+        }
+        to.truncate(MOST);
+        here = to;
     }
     out
 }
@@ -5069,7 +5092,7 @@ fn check_mode(
     ]
     .iter()
     .any(|v| command.contains(v));
-    let mut here: Vec<String> = cwd_str(cwd).map(str::to_string).into_iter().collect();
+    let mut here: Vec<String> = cwd_str(cwd).map(shell_cd::start).unwrap_or_default();
     // `W=/abs/tree; cd $W && git …`: the folder from the command's own assignments (`shellvals`).
     let mut no_files = |_: &str| scripts::Script::Skip;
     let cd_var = segs_seps.iter().any(|(s, _)| {
@@ -5157,20 +5180,17 @@ fn check_mode(
             .then(|| git_rules::stash_saves(seg))
             .flatten()
             .map(|s| (s, here.clone()));
-        if matches!(seg.first().map(String::as_str), Some("cd" | "pushd")) {
+        let seg = seg.strip_prefix(&["builtin".to_string()]).unwrap_or(seg);
+        if seg.first().is_some_and(|w| MOVES.contains(&w.as_str())) {
             if let Some(dir) = seg[1..].iter().find(|a| !a.starts_with('-')) {
                 let resolved = vals.as_mut().and_then(|v| v.path(dir));
                 let p = home_path(resolved.as_deref().unwrap_or(dir));
-                let to: Vec<String> = here
-                    .iter()
-                    .map(|h| {
-                        if p.starts_with('/') {
-                            p.clone()
-                        } else {
-                            format!("{}/{p}", h.trim_end_matches('/'))
-                        }
-                    })
-                    .collect();
+                let mut to: Vec<String> = Vec::new();
+                for f in here.iter().flat_map(|h| shell_cd::all(h, &p)) {
+                    if !to.contains(&f) {
+                        to.push(f);
+                    }
+                }
                 if sep == "&&" {
                     here = to;
                 } else {

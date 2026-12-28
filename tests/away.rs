@@ -864,6 +864,264 @@ fn an_away_branch_runs_where_the_start_opened_them() {
     );
 }
 
+/// Forms that ran in 0.4.11: a later version may read more, never less.
+#[test]
+fn every_form_that_ran_before_still_runs() {
+    let h = Home::new();
+    h.away_with_own_branches();
+    h.git(&["branch", "away/y"]);
+    std::fs::create_dir_all(format!("{}/sub", h.repo())).unwrap();
+    std::os::unix::fs::symlink(h.repo(), h.at("work/named")).unwrap();
+    let (repo, named) = (h.repo(), h.at("work/named"));
+    let push = "git push --no-follow-tags origin HEAD:away/x";
+    for command in [
+        push.to_string(),
+        "git push origin HEAD:away/x".into(),
+        "git push origin HEAD:refs/heads/away/x".into(),
+        "git push origin away/y".into(),
+        "git push origin away/y:away/x".into(),
+        "git push -u --no-follow-tags origin HEAD:away/x".into(),
+        "git push -q origin HEAD:away/x".into(),
+        "git push origin FETCH_HEAD:away/x".into(),
+        format!("{push} 2>&1"),
+        format!("{push} 2>&1 | tail -3"),
+        format!("{push} 2>&1 | grep -v x | head -5"),
+        format!("{push} | wc -l"),
+        format!("rtk {push}"),
+        format!("command {push}"),
+        format!("time {push}"),
+        format!("git -C {repo} push origin HEAD:away/x"),
+        format!("git -C {repo} -C sub push origin HEAD:away/x"),
+        format!("cd {repo} && {push}"),
+        format!("cd \"{repo}\" && {push}"),
+        format!("cd '{repo}' && {push}"),
+        format!("cd {named} && {push}"),
+        format!("cd sub && {push}"),
+        format!("cd sub/.. && {push}"),
+        format!("cd sub && cd .. && {push}"),
+        format!("cd {repo}/../named && {push}"),
+        format!("git status -sb && {push}"),
+        format!("git log --oneline -1; {push}"),
+        format!("git rev-parse HEAD && {push}"),
+        format!("{push} && git log --oneline -1"),
+        format!("{push}; git status"),
+        format!("{push} && echo done"),
+        format!("{push}\ngit status"),
+        format!("sleep 1 && {push}"),
+        format!("pwd; date; ls; true; {push}"),
+        format!("{push} && git push origin HEAD:away/z"),
+    ] {
+        if command.contains("FETCH_HEAD") {
+            put(&format!("{repo}/.git/FETCH_HEAD"), "");
+            h.git(&["fetch", "-q", ".", "HEAD"]);
+        }
+        assert_eq!(h.bash(&command), "allow", "{command}");
+        assert_eq!(h.bash_as(&command, Some("a1")).0, "queued", "{command}");
+    }
+}
+
+#[test]
+fn a_push_runs_from_a_folder_named_by_home() {
+    let h = Home::new();
+    h.away_with_own_branches();
+    let push = "git push --no-follow-tags origin HEAD:away/x";
+    for command in [
+        format!("cd ~/work/app && {push}"),
+        format!("cd $HOME/work/app && {push}"),
+        format!("cd ${{HOME}}/work/app && {push}"),
+        format!("cd \"$HOME/work/app\" && {push}"),
+        format!("cd ~ && cd work/app && {push}"),
+        "git -C ~/work/app push origin HEAD:away/x".into(),
+        "git -C \"$HOME/work/app\" push origin HEAD:away/x".into(),
+        format!("cd ~/work/app && git fetch -q origin && {push}; echo $?"),
+    ] {
+        assert_eq!(h.bash(&command), "allow", "{command}");
+        assert_eq!(h.bash_as(&command, Some("a1")).0, "queued", "{command}");
+    }
+    // Written so the shell reads another folder than the one it looks like, or none.
+    for command in [
+        format!("cd '~/work/app' && {push}"),
+        format!("cd \"~/work/app\" && {push}"),
+        format!("cd '$HOME/work/app' && {push}"),
+        format!("cd \\~/work/app && {push}"),
+        format!("cd ~+ && {push}"),
+        format!("cd ~- && {push}"),
+        format!("cd ~x && {push}"),
+        format!("cd ~root/work/app && {push}"),
+        format!("cd $HOMEX/work/app && {push}"),
+        format!("cd ${{HOME:-/tmp}}/work/app && {push}"),
+        format!("cd ~/work/$X && {push}"),
+        format!("cd ~/work/* && {push}"),
+        format!("cd ~/work/app/$HOME && {push}"),
+        format!("HOME=/tmp && cd ~/work/app && {push}"),
+        format!("export HOME=/tmp && cd ~/work/app && {push}"),
+        format!("HOME=/tmp cd ~/work/app && {push}"),
+        format!("echo ~/x && {push}"),
+        "git push origin HEAD:away/~".into(),
+        "git push origin HEAD:away/$HOME".into(),
+        format!("cd ~/work && {push}"),
+    ] {
+        assert_eq!(h.bash(&command), "queued", "{command}");
+    }
+}
+
+#[test]
+fn a_push_may_have_a_plain_fetch_ls_remote_or_exit_code_beside_it() {
+    let h = Home::new();
+    h.away_with_own_branches();
+    h.git(&["branch", "spare"]);
+    h.git(&[
+        "config",
+        "remote.origin.fetch",
+        "+refs/heads/*:refs/remotes/origin/*",
+    ]);
+    let push = "git push --no-follow-tags origin HEAD:away/x";
+    for command in [
+        format!("git fetch && {push}"),
+        format!("git fetch origin && {push}"),
+        format!("git fetch -q --prune origin && {push}"),
+        format!("git fetch origin main && {push}"),
+        "git fetch -q origin && git push origin spare:away/x".into(),
+        format!("{push} && git fetch -q origin"),
+        format!("{push} && git ls-remote origin away/x"),
+        format!("{push}; git ls-remote --heads origin refs/heads/away/x"),
+        format!("git ls-remote -q origin && {push}"),
+        format!("{push} && git ls-remote origin | grep away"),
+        format!("{push}; echo $?"),
+        format!("{push}; echo \"exit $?\""),
+        format!("{push}; echo \"push=$?\"; git status"),
+    ] {
+        assert_eq!(h.bash(&command), "allow", "{command}");
+        assert_eq!(h.bash_as(&command, Some("a1")).0, "queued", "{command}");
+    }
+    for command in [
+        // The fetch moves what the push sends after the guard looked at it.
+        "git fetch origin && git push origin origin/main:away/x".to_string(),
+        "git fetch origin && git push origin FETCH_HEAD:away/x".into(),
+        "git fetch origin main:spare && git push origin spare:away/x".into(),
+        "git fetch origin +main:spare && git push origin spare:away/x".into(),
+        "git fetch origin refs/heads/main:refs/heads/spare && git push origin spare:away/x".into(),
+        // Another place, or options that run a program or change what is fetched.
+        format!("git fetch other && {push}"),
+        format!("git fetch --all && {push}"),
+        format!("git fetch https://example.com/x.git && {push}"),
+        format!("git fetch origin tag v9 && {push}"),
+        format!("git fetch --refmap=x origin && {push}"),
+        format!("git fetch -f origin && {push}"),
+        format!("git -c protocol.ext.allow=always fetch origin && {push}"),
+        format!("{push} && git ls-remote other"),
+        format!("{push} && git ls-remote https://example.com/x.git"),
+        format!("{push} && git ls-remote --server-option=x origin"),
+        // `$?` only where it is printed, and only when it is the push's own.
+        format!("{push} | tail -1; echo $?"),
+        "git push origin HEAD:away/$?".into(),
+        format!("cd $? && {push}"),
+        format!("{push}; echo $?$X"),
+        format!("{push}; echo $! $?"),
+        format!("{push}; exit $?"),
+        format!("{push}; echo $? > f.txt"),
+        // Still beside it, still not read.
+        format!("git pull && {push}"),
+        format!("git switch main && {push}"),
+        format!("{push} && git push origin main"),
+    ] {
+        assert_ne!(h.bash(&command), "allow", "{command}");
+    }
+}
+
+#[test]
+fn a_fetch_beside_a_push_needs_the_usual_settings() {
+    let command = "git fetch -q origin && git push origin spare:away/x";
+    let usual = "+refs/heads/*:refs/remotes/origin/*";
+    let cases: &[(&str, &str, &[&str])] = &[
+        ("usual", "allow", &["config", "fetch.prune", "true"]),
+        (
+            "over local branches",
+            "queued",
+            &[
+                "config",
+                "--add",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/heads/*",
+            ],
+        ),
+        (
+            "none",
+            "queued",
+            &["config", "--unset-all", "remote.origin.fetch"],
+        ),
+        (
+            "a program",
+            "queued",
+            &["config", "remote.origin.uploadpack", "/tmp/x"],
+        ),
+        ("a helper", "queued", &["config", "remote.origin.vcs", "x"]),
+    ];
+    for (name, expected, change) in cases {
+        let h = Home::new();
+        h.away_with_own_branches();
+        h.git(&["branch", "spare"]);
+        h.git(&["config", "remote.origin.fetch", usual]);
+        h.git(change);
+        assert_eq!(h.bash(command), *expected, "{name}");
+    }
+    for (key, value) in [("fetch.all", "true"), ("branch.main.remote", "other")] {
+        let h = Home::new();
+        h.away_with_own_branches();
+        h.git(&["config", "remote.origin.fetch", usual]);
+        h.git(&["config", key, value]);
+        let push = "git push origin HEAD:away/x";
+        assert_eq!(h.bash(&format!("git fetch && {push}")), "queued", "{key}");
+        assert_eq!(
+            h.bash(&format!("git fetch origin && {push}")),
+            "allow",
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn a_commit_and_a_push_in_one_command_are_sent_back() {
+    let h = Home::new();
+    let push = "git push --no-follow-tags origin HEAD:away/x";
+    let commands = [
+        format!("git add -A && git commit -qm x && {push}"),
+        format!("git commit -am x && {push}"),
+        format!(
+            "cd {} && git add f.txt && git commit -m \"$(cat <<'EOF'\nfix: it's done\nEOF\n)\" && {push}",
+            h.repo()
+        ),
+        format!("git -C {} commit -qam x; {push}", h.repo()),
+        "git commit -qam x && git push origin main".into(),
+    ];
+    h.away_with_own_branches();
+    for command in &commands {
+        let (kind, reason) = h.bash_as(command, None);
+        assert_eq!(kind, "block", "{command}: {reason}");
+        assert!(
+            reason.contains("Commit first, then send the push by itself"),
+            "{reason}"
+        );
+        assert_eq!(h.bash_as(command, Some("a1")).0, "queued", "{command}");
+    }
+    let list = h.run(&["away", "list"], "").1;
+    let subagents = commands.len();
+    assert!(
+        list.contains(&format!("Waiting for you ({subagents})")),
+        "only the subagent's: {list}"
+    );
+    assert!(h.log().iter().any(|l| l["outcome"] == "sent back"));
+    // Nothing a second command could push, or something else that needs them: it waits as before.
+    assert_eq!(
+        h.bash(&format!(
+            "git commit -qam x && {push} && gh release delete v1"
+        )),
+        "queued"
+    );
+    h.away();
+    assert_eq!(h.bash(&commands[0]), "queued", "--no-push");
+}
+
 #[test]
 fn an_away_branch_is_checked_against_the_repository() {
     type Change = fn(&Home);

@@ -65,7 +65,7 @@ fn pushes(lease: &Lease) -> String {
         return "Push nothing: every push waits.".into();
     }
     format!(
-        "Only these pushes run: {}. Use one of the named branches only if they told this session to; otherwise push your work to a new one with `git push --no-follow-tags origin HEAD:away/<short-name>`, from the main session.",
+        "Only these pushes run: {}. Use one of the named branches only if they told this session to; otherwise commit, then push your work to a new one with `git push --no-follow-tags origin HEAD:away/<short-name>` as its own command, from the main session.",
         names(&lease.pushes)
     )
 }

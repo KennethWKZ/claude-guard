@@ -4,9 +4,10 @@
 
 use super::github::{Reader, Word, command_at, statements, word};
 use super::map::{Map, names};
+use crate::shell_cd::{self, Here};
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -33,7 +34,7 @@ pub fn problem(map: &Map, command: &str, cwd: &str) -> Option<Problem> {
         return None;
     }
     let mut parts = Vec::new();
-    if collect(map, command, std::fs::canonicalize(cwd).ok(), 0, &mut parts).is_err() {
+    if collect(map, command, Here::start(cwd), 0, &mut parts).is_err() {
         return Some(Problem::Unread("the command".into()));
     }
     parts.into_iter().find_map(|(name, text)| match text {
@@ -50,7 +51,7 @@ pub fn problem(map: &Map, command: &str, cwd: &str) -> Option<Problem> {
 fn collect(
     map: &Map,
     command: &str,
-    mut dir: Option<PathBuf>,
+    mut here: Option<Here>,
     depth: usize,
     out: &mut Vec<(String, Option<String>)>,
 ) -> Result<(), String> {
@@ -65,7 +66,7 @@ fn collect(
         // `URL=$(gh issue create …)`
         for w in words.iter().filter(|_| depth < 4) {
             for inner in crate::shell_words::substitutions(&w.raw, "$`") {
-                collect(map, &inner, dir.clone(), depth + 1, out)?;
+                collect(map, &inner, here.clone(), depth + 1, out)?;
             }
         }
         for w in &words {
@@ -78,19 +79,34 @@ fn collect(
         let args = words.get(at + 1..).unwrap_or_default();
         match words.get(at).map(|w| w.raw.as_str()) {
             Some("cd") => {
-                dir = args
+                here = args
                     .first()
                     .and_then(|w| w.text.as_deref())
-                    .and_then(|t| super::command::real_dir(dir.as_deref()?, t).ok())
+                    .and_then(|t| here.as_ref()?.cd(t).ok())
             }
+            Some(
+                "builtin" | "chdir" | "pushd" | "popd" | "set" | "setopt" | "shopt" | "eval"
+                | "source" | ".",
+            ) if moves(&words[at..]) => here = None,
             Some("gh") => {
                 let before: String = c[..s.words[0].start].iter().collect();
+                let dir = here.as_ref().and_then(|h| h.real().ok());
                 post(map, args, dir.as_deref(), &before, out)
             }
             _ => {}
         }
     }
     Ok(())
+}
+
+/// Whether a shell command other than `cd` can leave the shell in a folder this doesn't follow.
+fn moves(words: &[Word]) -> bool {
+    let mut args = words.iter().map(|w| w.raw.as_str());
+    match args.next() {
+        Some("set") => shell_cd::follows_links(args),
+        Some("builtin") => args.next() == Some("cd"),
+        _ => true,
+    }
 }
 
 fn post(

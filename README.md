@@ -583,7 +583,7 @@ It allows a call only when all of these hold:
 3. The command reads completely: simple commands joined by `&&`, `;`, newlines and pipes into `tail`, `head`, `grep`
    or `wc`, with `2>&1` allowed. Variables, substitutions, globs, comments, `~`, other redirections, `||`, `&`,
    subshells, `eval` and `bash -c` all prompt. A leading `rtk` (and `rtk bypass`/`err`), `command`, `time` and `noglob`
-   are read through. A `cd DIR &&` moves the folder the rest is judged in; `cd` with `;`, `||` or a pipe prompts.
+   are read through. A `cd DIR &&` moves the folder the rest is judged in, by name as the shell does (`docs/adr/0016-cd-is-followed-by-name.md`); `cd` with `;`, `||` or a pipe prompts.
 4. Every simple command is either in scope and proven non-prod, or harmless (`cd`, `echo`, `true`, `pwd`, `date`,
    `sleep`, `ls`, `tail`, `head`, `grep`, `wc`), and at least one is in scope:
    - `serverless`/`sls deploy [function]` with exactly one `--stage`/`-s` that is in `serverless.nonprod_stages`
@@ -796,8 +796,10 @@ without touching a branch you use: `git push --no-follow-tags origin HEAD:away/f
 the remote doesn't have yet except pipeline files; an existing one only moves forward. Every other push waits, feature
 branches included.
 
-A push runs only when the main session sends a plain `git push REMOTE BRANCH`, alone or beside `cd`, `git status` and
-`git log`, and the push moves that one branch forward. With `push.followTags` on in git's config, it has to say
+A push runs only when the main session sends a plain `git push REMOTE BRANCH`, alone or beside `cd`, `git status`,
+`git log`, a plain `git fetch` or `git ls-remote` of the same remote, and `echo $?`, and the push moves that one branch
+forward. The folder of `cd` and `git -C` may start with `~/` or `$HOME/`. A commit and a push in one command are sent back
+to Claude, not put on the list: the commit can't be checked before it exists, so it sends the push by itself after it. With `push.followTags` on in git's config, it has to say
 `--no-follow-tags`; the refusal tells Claude so. Tags, force, deletes, `--no-verify`, a remote with another
 address, and commits that touch a pipeline file (`.github/`, `.circleci/`, `.husky/`, `bitbucket-pipelines.yml`,
 `codemagic*.yaml`, `vercel.json` and the like) wait. List only branches whose push starts nothing you'd want to watch:

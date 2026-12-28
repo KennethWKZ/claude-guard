@@ -8,6 +8,7 @@
 
 use super::command::{Found, R, git_program, real_dir, slug};
 use super::map::Map;
+use crate::shell_cd::{self, Here};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -275,7 +276,7 @@ static REBINDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| 
 /// Commands that run text this can't see, or change the shell the write runs in.
 const SHELL_CHANGES: &[&str] = &[
     "eval", "source", ".", "alias", "unalias", "pushd", "popd", "setopt", "unsetopt", "function",
-    "case", "exec", "chroot", "trap",
+    "builtin", "chdir", "shopt", "emulate", "case", "exec", "chroot", "trap",
 ];
 const RUNNERS: &[&str] = &[
     "sh", "bash", "zsh", "dash", "ksh", "python", "python3", "node", "perl", "ruby", "xargs",
@@ -1246,6 +1247,11 @@ fn prove(map: &Map, command: &str, cwd: &str, subagent: bool) -> R<Settled> {
         if SHELL_CHANGES.contains(&named) {
             return Err(format!("{named} can change what the rest does"));
         }
+        if named == "set"
+            && shell_cd::follows_links(s.words[at + 1..].iter().map(|w| w.raw.as_str()))
+        {
+            return Err("it makes cd follow links".into());
+        }
         let moved = |w: &Word| assignment(w).is_some_and(|(n, _)| moves_tools(n));
         if s.words.iter().any(moved)
             || named == "unset"
@@ -1257,7 +1263,7 @@ fn prove(map: &Map, command: &str, cwd: &str, subagent: bool) -> R<Settled> {
         }
     }
     let mut vars: HashMap<String, String> = HashMap::new();
-    let mut dir = std::fs::canonicalize(cwd).ok();
+    let mut here = Here::start(cwd);
     let (mut found, mut why, mut cuts) = (Vec::new(), None, Vec::new());
     let mut pushes = false;
     for (n, s) in stmts.iter().enumerate() {
@@ -1312,11 +1318,9 @@ fn prove(map: &Map, command: &str, cwd: &str, subagent: bool) -> R<Settled> {
                 [w] if straight && at == 0 => w.text.as_deref(),
                 _ => None,
             };
-            dir = to
-                .filter(|t| !t.starts_with('-') && !t.is_empty())
-                .and_then(|t| {
-                    real_dir(dir.as_deref().unwrap_or(Path::new("/nonexistent")), t).ok()
-                });
+            here = to
+                .filter(|t| !t.starts_with('-'))
+                .and_then(|t| here.as_ref()?.cd(t).ok());
             continue;
         }
         // Something further down the pipe would run what the write prints.
@@ -1334,6 +1338,7 @@ fn prove(map: &Map, command: &str, cwd: &str, subagent: bool) -> R<Settled> {
             why = Some("its output goes to something that runs it".into());
             continue;
         }
+        let dir = here.as_ref().and_then(|h| h.real().ok());
         let proved = match name {
             "git" if args.iter().any(|w| w.raw == "push") => r.push(dir.as_deref(), args),
             "gh" if is_gh_write(args) => r.gh(dir.as_deref(), &vars, args),

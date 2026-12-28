@@ -129,10 +129,16 @@ pub fn instead_of_asking(verdict: Verdict, input: &[u8]) -> Verdict {
         Err(why) => why,
     };
     let rule = verdict.rule();
+    let opened_push = ["git-deploy-push", "git-away-push"].contains(&rule)
+        && matches!(&state, State::On(l) if !l.pushes.is_empty());
+    if opened_push && let Some(reason) = commit_first(input) {
+        return Verdict::Deny {
+            reason,
+            crash: false,
+        };
+    }
     record(input, "queued", rule, &command);
-    let note = if ["git-deploy-push", "git-away-push"].contains(&rule)
-        && matches!(&state, State::On(l) if !l.pushes.is_empty())
-    {
+    let note = if opened_push {
         format!(
             " (not one of the pushes opened at the start: {why}). A form that runs when the repository is one they opened: git push --no-follow-tags origin HEAD:away/<short-name>"
         )
@@ -146,6 +152,17 @@ pub fn instead_of_asking(verdict: Verdict, input: &[u8]) -> Verdict {
         ),
         crash: false,
     }
+}
+
+/// A commit and a push in one command: sent back to be split, as the push can't be checked before its commit exists.
+/// Nothing waits for the person, since the push alone is judged when it comes.
+fn commit_first(input: &[u8]) -> Option<String> {
+    let (command, _, subagent) = command_of(input);
+    if subagent || !push::commits_too(&command) {
+        return None;
+    }
+    record(input, "sent back", "a commit and a push", &command);
+    Some("claude-guard away: Not run, and not on the waiting list: a push is checked before the command starts, when its commit doesn't exist yet. Commit first, then send the push by itself as a second command: git push --no-follow-tags origin HEAD:away/<short-name>".into())
 }
 
 /// The PermissionRequest answer while the person is away, for a prompt nothing else approved: a JSON line, or None
