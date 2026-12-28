@@ -50,6 +50,31 @@ static SECRET_NAME: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
+/// `MYSQL_PWD="$X" mysql …`: the value goes to that client only.
+static CLIENT_LOGIN: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r#"(?:^|[\s;&|({'])(?:MYSQL_PWD|PGPASSWORD|REDISCLI_AUTH)=(?:"(\$\w+|\$\{\w+\})"|(\$\w+|\$\{\w+\}))\s+(?:mysql|mysqladmin|mysqldump|mariadb|psql|pg_dump|redis-cli|valkey-cli)\s"#,
+    )
+});
+
+/// Where in `word` a substitution hands a value to a client that way.
+fn client_logins(word: &str) -> Vec<usize> {
+    if !word.contains("$(") {
+        return Vec::new();
+    }
+    // The word has lost its quotes, so a `#` in its text would look like a comment.
+    let chars: Vec<char> = word.replace('#', "_").chars().collect();
+    let spans = super::substitution_spans(&chars);
+    CLIENT_LOGIN
+        .captures_iter(word)
+        .filter_map(|c| c.get(1).or(c.get(2)).map(|m| m.start()))
+        .filter(|at| {
+            let n = word[..*at].chars().count();
+            spans.iter().any(|s| s.body.contains(&n))
+        })
+        .collect()
+}
+
 fn verb(seg: &[String]) -> &str {
     seg.first().map_or("", |w| pyfs::basename(w))
 }
@@ -249,9 +274,10 @@ pub(super) fn secret_name(n: &str) -> bool {
 /// `${#TOKEN}` (its length) or `${TOKEN:+set}` (a fixed word when set).
 fn printed_secret(word: &str) -> Option<String> {
     let b = word.as_bytes();
+    let logins = client_logins(word);
     let mut i = 0;
     while i < b.len() {
-        if b[i] != b'$' {
+        if b[i] != b'$' || logins.contains(&i) {
             i += 1;
             continue;
         }
@@ -303,6 +329,23 @@ mod tests {
             Some("STRIPE_KEY_LIVE".into())
         );
         assert_eq!(printed_secret("$TOKENIZERS_PARALLELISM"), None);
+        let login = "MYSQL_PWD=\"$DB_PASSWORD\" mysql -e x";
+        assert_eq!(printed_secret(&format!("é $({login})")), None);
+        assert_eq!(printed_secret(&format!("## a (b: $({login}))")), None);
+        for printed in [
+            login.to_string(),
+            format!("$(date) {login}"),
+            format!("$({login}) $DB_PASSWORD"),
+            "$(MYSQL_PWD=$DB_PASSWORD; echo $MYSQL_PWD)".into(),
+            "$(MYSQL_PWD=$DB_PASSWORD env)".into(),
+            format!("## $({login}; echo $DB_PASSWORD)"),
+        ] {
+            assert_eq!(
+                printed_secret(&printed),
+                Some("DB_PASSWORD".into()),
+                "{printed}"
+            );
+        }
     }
 
     #[test]

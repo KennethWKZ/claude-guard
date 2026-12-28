@@ -126,6 +126,13 @@ const STILL_ASKED: &[&str] = &[
 
 /// A server that isn't surely the local one.
 const OTHER_SERVER: &[&str] = &[
+    "mysql -h127.0.0.1 -P3307 -uroot -Nhfar a_test -e 'DROP TABLE users'",
+    "mysql -h127.0.0.1 -P3307 -uroot -Bh far a_test -e 'DROP TABLE users'",
+    "mysql -h127.0.0.1 -P3307 -uroot -NP3306 a_test -e 'DROP TABLE users'",
+    "mysql -h127.0.0.1 -P3307 -uroot -Ne 'DROP DATABASE prod'",
+    "mysql -h127.0.0.1 -P3307 -uroot -ND prod -e 'DROP TABLE users'",
+    "docker exec local-mysql mysql -uroot -Nhfar -e 'DROP DATABASE a_test'",
+    "docker exec local-mysql mysql -uroot -Ne 'DROP DATABASE prod'",
     "M='-h far'; mysql -h127.0.0.1 -P3307 -uroot -D a_test $M -e 'DROP TABLE users'",
     "M=-hfar; mysql -h127.0.0.1 -P3307 -uroot -D a_test $M -e 'DROP TABLE users'",
     "M=$(cat f); mysql -h127.0.0.1 -P3307 -uroot -D a_test $M -e 'DROP TABLE users'",
@@ -144,6 +151,12 @@ const OTHER_SERVER: &[&str] = &[
 
 /// Asked before; every name ends `_test`.
 const NOW_PASS: &[&str] = &[
+    "docker exec local-mysql mysql -uroot -Ne 'DROP DATABASE a_test'",
+    "docker exec local-mysql mysql -uroot -BNe \"DROP DATABASE IF EXISTS a_test; CREATE DATABASE a_test\"",
+    "docker exec local-mysql mysql -uroot -Nse'DROP DATABASE a_test'",
+    "docker exec local-mysql sh -c 'mysql -uroot -p\"$MYSQL_ROOT_PASSWORD\" -Ne \"DROP DATABASE a_test\"'",
+    "mysql -Nh127.0.0.1 -NP3307 -uroot -Ne 'DROP DATABASE a_test'",
+    "mysql -Nh 127.0.0.1 -BP 3307 -Nuroot -ND a_test -Ne 'DROP TABLE users'",
     "cat > new.sh <<'E'\nd=n_test\nE\n. ./new.sh; @",
     "docker exec local-mysql mysql -uroot -e \"DROP DATABASE \\`a_test\\`\"",
     "for p in a:x_test; do d=${p#*:}; docker exec local-mysql mysql -uroot -e \"DROP DATABASE IF EXISTS \\`$d\\`; CREATE DATABASE \\`$d\\`;\"; done",

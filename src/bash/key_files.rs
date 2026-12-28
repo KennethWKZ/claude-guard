@@ -26,6 +26,8 @@
 //!   captured or used it is allowed (`secrets`). `gh auth status`, `gcloud auth list` and `aws configure list` stay
 //!   allowed.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -398,6 +400,30 @@ pub(super) fn bases(args: &[String], cwd: &Cwd, cds: &[String]) -> Vec<String> {
     out
 }
 
+thread_local! {
+    /// Every reading of a command asks for the same paths. The home it runs with decides too.
+    static JUDGED: RefCell<HashMap<(String, Option<String>), bool>> = RefCell::default();
+}
+
+/// Forgets the paths judged for the command before.
+pub(super) fn reset() {
+    JUDGED.with(|j| j.borrow_mut().clear());
+}
+
+fn names_key_at(path: &str) -> bool {
+    let key = (path.to_string(), super::context::home());
+    if let Some(known) = JUDGED.with(|j| j.borrow().get(&key).copied()) {
+        return known;
+    }
+    let hit = if path.contains(['*', '?', '[']) {
+        glob_key(path)
+    } else {
+        key_path(path)
+    };
+    JUDGED.with(|j| j.borrow_mut().insert(key, hit));
+    hit
+}
+
 /// True if `word` (an argument, braces and globs included) names a key or credential file, directly or in one of
 /// `bases`.
 pub(super) fn names_key(word: &str, bases: &[String], depth: usize) -> Result<bool, Crash> {
@@ -413,14 +439,7 @@ pub(super) fn names_key(word: &str, bases: &[String], depth: usize) -> Result<bo
             candidates.extend(bases.iter().map(|b| pyfs::join(b, &p)));
         }
         for c in &candidates {
-            let hit = if pyfs::basename(c).contains(['*', '?', '['])
-                || pyfs::dirname(c).contains(['*', '?', '['])
-            {
-                glob_key(c)
-            } else {
-                key_path(c)
-            };
-            if hit {
+            if names_key_at(c) {
                 return Ok(true);
             }
         }

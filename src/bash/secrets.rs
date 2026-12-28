@@ -166,7 +166,8 @@ impl Level {
     }
 
     /// The sink of each substitution body at this level (`T=$(…)`: captured; `echo "$(…)"`: where this level's
-    /// output goes; `curl -v -H "$(…)"`: the terminal). A body in several places takes the worst.
+    /// output goes; `curl -v -H "$(…)"`: the terminal). A body in several places takes the worst, and is there once for
+    /// each place alike: `Captures` counts them.
     pub(super) fn substitution_sinks(&self, current: Sink) -> Vec<(String, Sink)> {
         let xtrace = xtrace_on(&self.tokens);
         let mut out: Vec<(String, Sink)> = Vec::new();
@@ -181,13 +182,14 @@ impl Level {
                         Place::Inherit => current,
                         Place::Terminal => Sink::Terminal,
                     };
-                    match out.iter_mut().find(|(b, _)| b == body) {
-                        Some((_, s)) => {
-                            if sink == Sink::Terminal {
-                                *s = Sink::Terminal;
-                            }
+                    let first = out.iter().find(|(b, _)| b == body).map(|(_, s)| *s);
+                    if sink == Sink::Terminal {
+                        for (_, s) in out.iter_mut().filter(|(b, _)| b == body) {
+                            *s = Sink::Terminal;
                         }
-                        None => out.push((body.clone(), sink)),
+                    }
+                    if first.is_none_or(|s| s == sink) {
+                        out.push((body.clone(), sink));
                     }
                 }
             }

@@ -1538,13 +1538,14 @@ fn dry_run(args: &[String], names: &[&str]) -> bool {
     last_bool(args, names, true) == Some(true)
 }
 
-/// Cloud storage, backup and snapshot deletes.
+/// Cloud storage, backup and snapshot deletes, but for `aws s3 rm|sync --delete` of a `-test` bucket on the local emulator.
 fn storage(seg: &[String], command: &str) -> Option<String> {
     let (tool, args) = tool_words(seg);
-    // `aws s3 rm|sync --delete` of a `-test` bucket on the local emulator (`infra::aws_local_test`).
-    if tool == "aws" && super::infra::aws_local_test(args, command) {
-        return None;
-    }
+    storage_delete(seg).filter(|_| tool != "aws" || !super::infra::aws_local_test(args, command))
+}
+
+fn storage_delete(seg: &[String]) -> Option<String> {
+    let (tool, args) = tool_words(seg);
     if args.iter().any(|a| a == "--help") {
         return None;
     }

@@ -1210,6 +1210,12 @@ fn names_test_dbs_only(text: &str, names: &Names, needs_name: bool) -> bool {
     switched && qualified && (named || !needs_name)
 }
 
+/// The client's one-letter options without a value. `i`, `c` and `w` take one in `mysqladmin`, `p` and `#` may.
+const MYSQL_SWITCHES: &[char] = &[
+    'A', 'B', 'b', 'C', 'E', 'f', 'G', 'H', 'L', 'N', 'n', 'o', 'q', 'r', 's', 'T', 't', 'U', 'v',
+    'W', 'X',
+];
+
 /// mysql's `-h`/`--host`, `-P`/`--port`, `-D`/`--database` values and its operands.
 fn mysql_options(args: &[String]) -> (Option<String>, Option<String>, Vec<String>, Option<String>) {
     let (mut host, mut port, mut db) = (None, None, None);
@@ -1236,6 +1242,10 @@ fn mysql_options(args: &[String]) -> (Option<String>, Option<String>, Vec<String
                 None => {}
             }
         } else if let Some(short) = a.strip_prefix('-').filter(|s| !s.is_empty()) {
+            // `-Ne SQL`, `-Nhfar`: letters that take no value may stand before one that does.
+            let short = Some(short.trim_start_matches(MYSQL_SWITCHES))
+                .filter(|s| !s.is_empty())
+                .unwrap_or(short);
             let letter = &short[..short.chars().next().map_or(0, char::len_utf8)];
             if "hPDuSe".contains(letter) {
                 let glued = &short[letter.len()..];

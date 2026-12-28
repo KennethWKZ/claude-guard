@@ -132,6 +132,7 @@ const FILES: &[(&str, &str)] = &[
         "aws ssm send-command --instance-ids i-1 --document-name AWS-RunShellScript --parameters \"$1\"\n",
     ),
     ("empty.sh", "$y sudo ls\n"),
+    ("pipfn.sh", "q() {\n  pip \"$@\"\n}\n"),
     ("sets.sh", "read y\nbash empty.sh\n"),
     (
         "built.sh",
@@ -270,11 +271,16 @@ const ALSO: &[(&str, &str)] = &[
     ("f() { cat \"$1\"; }; f a; bash built.sh dry x", "ask"),
     ("bash built.sh dry \"$(cat x)\"", "ask"),
     ("read y; bash empty.sh; bash -c 'bash empty.sh'", "pass"),
+    ("q() { \"$@\"; }; q pip install x", "deny"),
+    ("q() { pip3 \"$@\"; }; q install x", "deny"),
+    ("q() { python3 -m pip \"$1\" x; }; q install", "deny"),
+    (". ./pipfn.sh; q install x", "deny"),
     ("q() { kubectl \"$@\"; }; q exec p -- sudo ls", "deny"),
 ];
 
 /// Ordinary functions and shell strings.
 const PASS: &[&str] = &[
+    "q() { MYSQL_PWD=$(docker exec local-mysql printenv MYSQL_ROOT_PASSWORD) mysql -uroot -h127.0.0.1 -P3307 -e \"$1\"; }; q 'select 1'; q 'select 2'",
     "q() { \"$@\"; }; q ls -la",
     "q() { echo \"== $1\"; shift; \"$@\"; }; q build cargo build",
     "q() { rm -rf \"$1\"; }; q /tmp/claude-test/x",

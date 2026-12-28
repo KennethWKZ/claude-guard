@@ -3447,6 +3447,10 @@ fn pip_in_nested(command: &str, cwd: &Cwd, depth: usize) -> bool {
     pip_in_nested_mode(command, cwd, depth, true, false)
 }
 
+/// Without either, no call written out gets a `pip install`: the word, or a file whose functions the command may call.
+static MAY_CALL_PIP: LazyLock<Regex> =
+    LazyLock::new(|| re(r"\bpip3?\b|(?:^|[\s;&|({])(?:source|\.)\s+\S"));
+
 fn pip_in_nested_mode(
     command: &str,
     cwd: &Cwd,
@@ -3477,7 +3481,7 @@ fn pip_in_nested_mode(
                 ..Default::default()
             }
         } else {
-            every_reading(whole, depth == 0, true)
+            every_reading(whole, depth == 0, MAY_CALL_PIP.is_match(whole))
         };
         let pip =
             |x: &str, read| PIP.is_match(x) || pip_in_nested_mode(x, cwd, depth + 1, true, read);
@@ -4436,6 +4440,7 @@ fn check_from_top(command: &str, cwd: &Cwd) -> Result<Option<String>, Crash> {
         SCRIPTS_CLEAN.with(|c| c.borrow_mut().clear());
         empty_words::reset();
         shellvals::reset();
+        key_files::reset();
         CALLS_TIME.with(|t| t.set(std::time::Duration::ZERO));
         ASK.with(|a| a.borrow_mut().take());
         SPLIT.with(|s| s.borrow_mut().take());
@@ -4910,6 +4915,10 @@ fn check_mode(
             );
         }
     }
+    // The first pass joins the lines, so the next one's words look like this command's. A rule on a command's own arguments
+    // waits for the second pass: docs/adr/0023-words-of-the-next-line.md
+    let reads_lines = lines || lex_lines(&command).is_err();
+    let own_words = reads_lines || !command.contains('\n');
     let segs_seps = segs.clone();
     for (k, (seg, _)) in segs.into_iter().enumerate() {
         if past_deadline() {
@@ -5100,7 +5109,8 @@ fn check_mode(
         if let Some(r) = git_rules::push_block(&seg) {
             block!(r);
         }
-        if ["grep", "egrep", "fgrep"].contains(&verb.as_str())
+        if own_words
+            && ["grep", "egrep", "fgrep"].contains(&verb.as_str())
             && args
                 .iter()
                 .filter(|a| {
@@ -5113,7 +5123,8 @@ fn check_mode(
         {
             block!("recursive grep also reads .env files. Use rg (skips hidden and gitignored files) or the Grep tool.".into());
         }
-        if verb == "rg"
+        if own_words
+            && verb == "rg"
             && args.iter().any(|a| {
                 ["--hidden", "--no-ignore", "-uu", "-uuu", "-."].contains(&a.as_str())
                     || a.starts_with("--no-ignore")
@@ -5299,7 +5310,7 @@ fn check_mode(
         unseen_ask,
         unseen::hidden_chars(&command),
         // Captured (`export MYSQL_PWD=$(docker exec db printenv MYSQL_ROOT_PASSWORD)`), the value isn't printed.
-        (sink == secrets::Sink::Terminal)
+        (reads_lines && sink == secrets::Sink::Terminal)
             .then(|| {
                 fetch_env::secret_print(&segs_seps, |_, seg| {
                     !only_captured(&wrappers::shell_join(seg))
@@ -5307,7 +5318,7 @@ fn check_mode(
             })
             .flatten(),
         // Captured (`held=$(node -p process.env.X_TOKEN)`), the value isn't printed.
-        (sink == secrets::Sink::Terminal)
+        (reads_lines && sink == secrets::Sink::Terminal)
             .then(|| {
                 env_code::secret(&segs_seps, whole, |seg| {
                     !only_captured(&wrappers::shell_join(seg))
@@ -5348,9 +5359,6 @@ fn check_mode(
     {
         block!(r);
     }
-    // The first pass takes the next line's words for the client's own (`mysql … -e "$q"⏎echo done`): the second one, which
-    // reads the same text line by line, tells.
-    let reads_lines = lines || lex_lines(&command).is_err();
     for r in [
         reads_lines
             .then(|| infra::db_drop(&segs_seps, whole, &mut read_sql))

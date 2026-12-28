@@ -1373,6 +1373,7 @@ const KNOWN_KINDS: &[&str] = &[
     "process-substitution",
     "piped-script",
     "newline-separator",
+    "next-line-words",
     "quoted-heredoc",
     "heredoc-piped-to-shell",
     "glued-operator",
@@ -1450,6 +1451,18 @@ fn known_difference(
         && rust.stdout.contains("claude-guard bash crashed")
     {
         return Some("both-crashed");
+    }
+    // Python took the next line's words for the search's own (docs/adr/0023-words-of-the-next-line.md). Another rule may
+    // stop the command; it passes only when no line holds both the search and the option.
+    let searched = ["recursive grep also reads", "rg with --hidden/--no-ignore"]
+        .iter()
+        .find(|m| reference.stdout.contains(**m));
+    if searched.is_some_and(|m| !rust.stdout.contains(*m)) {
+        let command = input_command(input).replace("\\\n", " ");
+        let on_one_line = rx(r"(?m)\b(?:grep|egrep|fgrep|rg)\b.*\s-\S*(?:[rRu.]|hidden|no-ignore)");
+        if command.contains('\n') && (!rust.stdout.is_empty() || !on_one_line.is_match(&command)) {
+            return Some("next-line-words");
+        }
     }
     // git discards, force and mirror pushes, downloaded scripts and environment prints: rules the Python guard
     // never had, where it allowed the command.
