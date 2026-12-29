@@ -146,9 +146,10 @@ pub fn use_map(path: &str) {
     MAP.with(|m| *m.borrow_mut() = Some(path.to_string()));
 }
 
-/// Whether the map lists the script at `file` (canonical). The ask rules and permit then judge a run of it, by its
-/// arguments. Never with permit off.
-pub fn lists_script(file: &std::path::Path) -> bool {
+/// Whether the map lists the script at `file` (canonical) and every one of `runs` (the arguments of each) is for a
+/// non-prod environment, in a `command` that doesn't name prod: then a run of it is permit's to judge. Never with permit
+/// off.
+pub fn lists_nonprod_runs(file: &std::path::Path, runs: &[Vec<String>], command: &str) -> bool {
     if std::env::var("CLAUDE_GUARD_PERMIT").is_ok_and(|v| v == "off") {
         return false;
     }
@@ -157,7 +158,8 @@ pub fn lists_script(file: &std::path::Path) -> bool {
         .unwrap_or_else(|| Options::defaults().map);
     match map::load(&path) {
         map::Load::Ready(map) if map.enabled && !map.scripts.is_empty() => {
-            command::listed(&mut command::Ctx::new(&map), file)
+            command::names_prod(command).is_ok()
+                && command::listed_for_nonprod(&mut command::Ctx::new(&map), file, runs)
         }
         _ => false,
     }

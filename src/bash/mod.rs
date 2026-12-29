@@ -1134,13 +1134,15 @@ fn interp_file_commands(raw_segs: &[Vec<String>], cwd: &Cwd) -> Vec<String> {
     out
 }
 
-/// The script file an interpreter runs in a simple command.
-fn interp_file(rs: &[String]) -> Option<String> {
+/// The script file an interpreter runs in a simple command, and its arguments.
+fn interp_file(rs: &[String]) -> Option<(String, Vec<String>)> {
     let seg = strip_redirs(&unwrapped(rs));
-    match interp::source(&seg) {
-        Some((_, interp::Source::File(f))) => Some(f),
-        _ => seg.first().cloned(),
-    }
+    let file = match interp::source(&seg) {
+        Some((_, interp::Source::File(f))) => f,
+        _ => seg.first()?.clone(),
+    };
+    let at = seg.iter().position(|w| *w == file)?;
+    Some((file, seg[at + 1..].to_vec()))
 }
 
 /// Notes the ask for a script file the command runs whose text (in any of `texts`) deploys, writes to AWS or publishes.
@@ -4994,8 +4996,12 @@ fn check_mode(
             let runs = interp_file_commands(std::slice::from_ref(rs), cwd);
             if !ssm::server_mode() {
                 if let Some(what) = runs.iter().find_map(|s| script_writes::change(s)) {
-                    let file = interp_file(rs).unwrap_or_default();
-                    note_ask(script_writes::reason(&what, &file));
+                    let (file, args) = interp_file(rs).unwrap_or_default();
+                    let left = script_writes::found(&file, cwd_str(cwd))
+                        .is_some_and(|canon| script_writes::left_to_others(&canon, &[args]));
+                    if !left {
+                        note_ask(script_writes::reason(&what, &file));
+                    }
                 }
             }
             nested.extend(runs.into_iter().map(|s| (s, h.clone().map(RunHome::Set))));
@@ -5694,6 +5700,7 @@ fn check_mode(
             }
         }
     }
+    let times_run: Vec<String> = disk.iter().map(|(f, ..)| f.clone()).collect();
     for (file, explicit, chain, home) in disk {
         let _home = home.map(context::push_home);
         // A file the command around this one wrote is run as that text (`echo … > f; bash run.sh`, where run.sh
@@ -5716,7 +5723,17 @@ fn check_mode(
                     texts.push((t, false, every));
                     texts.extend(ways.into_iter().map(|w| (w, true, false)));
                 }
-                if !ssm::server_mode() && !script_writes::left_to_others(&canon) {
+                // The arguments of each run by name. One on a shell's input (`cat x.sh | bash`) has none here.
+                let runs: Vec<Vec<String>> = raw_segs
+                    .iter()
+                    .flat_map(|rs| files_and_arguments(rs))
+                    .filter(|(f, ..)| same_path(f, &file))
+                    .map(|(.., args)| args)
+                    .collect();
+                let by_name =
+                    times_run.iter().filter(|f| same_path(f, &file)).count() == runs.len();
+                let runs: &[Vec<String>] = if by_name { &runs } else { &[] };
+                if !ssm::server_mode() && !script_writes::left_to_others(&canon, runs) {
                     note_script_write(&raw_segs, &file, texts.iter().map(|(t, ..)| t));
                 }
                 for (t, given, filled_beside) in texts {

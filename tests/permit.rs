@@ -69,6 +69,12 @@ path = "tools/ship.sh"
 arg = 1
 nonprod = ["staging"]
 
+[[scripts]]
+repo = "example-org/infra"
+path = "tools/ship.py"
+arg = 1
+nonprod = ["staging"]
+
 [serverless]
 nonprod_stages = ["stg"]
 "#;
@@ -194,6 +200,23 @@ fn fixture() -> &'static Fixture {
             script(&format!("{infra}/tools/{name}.sh"));
             let deploys = "#!/bin/sh\ncd \"stacks/$1\" && tofu apply plan.tfplan\n";
             std::fs::write(format!("{infra}/tools/{name}.sh"), deploys).unwrap();
+        }
+        script(&format!("{infra}/tools/ship.py"));
+        let python = "#!/usr/bin/env python3\nimport os\nos.system('tofu apply plan.tfplan')\n";
+        std::fs::write(format!("{infra}/tools/ship.py"), python).unwrap();
+        for (name, text) in [
+            (
+                "both-staging",
+                "tools/ship.sh staging plan\ntools/ship.sh staging apply\n",
+            ),
+            (
+                "both",
+                "for e in staging live; do tools/ship.sh $e apply; done\n",
+            ),
+            ("passes-on", "tools/ship.sh \"$1\" apply\n"),
+        ] {
+            script(&format!("{infra}/tools/{name}.sh"));
+            std::fs::write(format!("{infra}/tools/{name}.sh"), text).unwrap();
         }
         let svc = format!("{root}/svc");
         repo(&svc, Some("https://github.com/example-org/service.git"));
@@ -680,36 +703,129 @@ fn terramate() {
     ]);
 }
 
-/// A listed script that deploys: the guard leaves it to permit, which judges the arguments. Any other asks.
+/// What the hook (not permit) answers in the infra repository with the map at `map`.
+fn hook_answer(command: &str, map: &str, permit: &str) -> String {
+    let f = fixture();
+    let input = serde_json::json!({"session_id": "s", "cwd": f.infra(), "hook_event_name": "PreToolUse",
+        "permission_mode": "bypassPermissions", "tool_name": "Bash", "tool_input": {"command": command}});
+    let mut c = Command::new(BIN);
+    c.args(["bash", "--no-log", "--map", map, "--crash-log", &f.crash]);
+    clean_env(&mut c);
+    c.env("CLAUDE_GUARD_PERMIT", permit)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    let mut to = child.stdin.take().unwrap();
+    to.write_all(input.to_string().as_bytes()).unwrap();
+    drop(to);
+    let out = child.wait_with_output().unwrap().stdout;
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
+    v["hookSpecificOutput"]["permissionDecision"]
+        .as_str()
+        .unwrap_or("pass")
+        .to_string()
+}
+
+/// Every run of the listed script is for staging.
+const LISTED_STAGING: &[&str] = &[
+    "tools/ship.sh staging apply",
+    "./tools/ship.sh staging apply",
+    "bash tools/ship.sh staging apply",
+    "bash -e tools/ship.sh 'staging' apply",
+    "timeout 600 tools/ship.sh staging apply 2>&1 | tail -3",
+    "cd tools && ./ship.sh staging apply",
+    "tools/ship.sh staging plan",
+    "tools/ship.sh staging plan && tools/ship.sh staging apply",
+    "bash tools/both-staging.sh",
+    "tools/ship.py staging apply",
+    "python3 tools/ship.py staging apply",
+];
+
+/// Some run of it isn't, or can't be told to be.
+const LISTED_OTHER: &[&str] = &[
+    "tools/ship.sh live apply",
+    "bash tools/ship.sh live apply",
+    "timeout 600 tools/ship.sh live apply",
+    "cd tools && ./ship.sh live apply",
+    "tools/ship.sh live plan",
+    "tools/ship.py live apply",
+    "python3 tools/ship.py live apply",
+    "tools/ship.py staging apply; tools/ship.py live apply",
+    "tools/ship.sh apply",
+    "tools/ship.sh",
+    "tools/ship.sh apply staging",
+    "tools/ship.sh Staging apply",
+    "tools/ship.sh staging2 apply",
+    "tools/ship.sh staging apply; tools/ship.sh live apply",
+    "tools/ship.sh live apply; tools/ship.sh staging apply",
+    "tools/ship.sh staging apply && bash tools/ship.sh live apply",
+    "tools/ship.sh staging production",
+    "tools/ship.sh staging apply --prod-go",
+    "tools/ship.sh staging destroy",
+    "tools/ship.sh staging apply && echo prod",
+    "tools/ship.sh $E apply",
+    "tools/ship.sh \"$(cat env)\" apply",
+    "tools/ship.sh $(cat env) apply",
+    "E=live; tools/ship.sh $E apply",
+    "for e in staging live; do tools/ship.sh $e apply; done",
+    "TF_WORKSPACE=live tools/ship.sh staging apply",
+    "env TF_WORKSPACE=live tools/ship.sh staging apply",
+    "export TF_WORKSPACE=live; tools/ship.sh staging apply",
+    "echo live | xargs tools/ship.sh",
+    "cat tools/ship.sh | bash",
+    "bash < tools/ship.sh",
+    "tools/ship.sh staging apply; bash -s live apply < tools/ship.sh",
+    "source tools/ship.sh",
+    "bash -c 'tools/ship.sh live apply'",
+    "bash tools/both.sh",
+    "bash tools/passes-on.sh live",
+];
+
+/// A listed script that deploys: the guard leaves a staging run to permit, and any other asks.
 #[test]
 fn a_listed_script_that_deploys() {
     check(&[
         ("allow", "infra", "tools/ship.sh staging apply"),
         ("allow", "infra", "bash tools/ship.sh staging apply"),
+        ("allow", "infra", "tools/ship.py staging apply"),
+        ("prompt", "infra", "tools/ship.py live apply"),
         ("prompt", "infra", "tools/ship.sh live apply"),
         ("prompt", "infra", "tools/unlisted.sh staging apply"),
     ]);
     let f = fixture();
-    let hook = |command: &str, map: &str, permit: &str| {
-        let input = serde_json::json!({"session_id": "s", "cwd": f.infra(), "hook_event_name": "PreToolUse",
-            "permission_mode": "bypassPermissions", "tool_name": "Bash", "tool_input": {"command": command}});
-        let mut c = Command::new(BIN);
-        c.args(["bash", "--no-log", "--map", map, "--crash-log", &f.crash]);
-        clean_env(&mut c);
-        c.env("CLAUDE_GUARD_PERMIT", permit)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
-        let mut child = c.spawn().unwrap();
-        let mut to = child.stdin.take().unwrap();
-        to.write_all(input.to_string().as_bytes()).unwrap();
-        drop(to);
-        let out = child.wait_with_output().unwrap().stdout;
-        String::from_utf8_lossy(&out).contains("\"ask\"")
+    let wrong = |commands: &[&str], want: &str| -> Vec<String> {
+        commands
+            .iter()
+            .filter_map(|c| {
+                let got = hook_answer(c, &f.map, "on");
+                (got != want).then(|| format!("{got} {c:?}"))
+            })
+            .collect()
     };
-    assert!(!hook("tools/ship.sh staging apply", &f.map, "on"));
-    assert!(hook("tools/unlisted.sh staging apply", &f.map, "on"));
-    assert!(hook("tools/ship.sh staging apply", &f.map, "off"));
-    assert!(hook("tools/ship.sh staging apply", "/nowhere.toml", "on"));
+    let mut bad = wrong(LISTED_STAGING, "pass");
+    bad.extend(wrong(LISTED_OTHER, "ask"));
+    assert!(bad.is_empty(), "{}: {bad:#?}", bad.len());
+    let staging = "tools/ship.sh staging apply";
+    assert_eq!(
+        hook_answer("tools/unlisted.sh staging apply", &f.map, "on"),
+        "ask"
+    );
+    assert_eq!(hook_answer(staging, &f.map, "off"), "ask");
+    assert_eq!(hook_answer(staging, "/nowhere.toml", "on"), "ask");
+}
+
+/// Permit approves nothing the guard would have asked about, and the guard leaves alone what permit approves.
+#[test]
+fn the_guard_and_permit_agree_on_a_listed_script() {
+    let f = fixture();
+    for c in LISTED_STAGING.iter().chain(LISTED_OTHER) {
+        if dry(c, &f.infra()).0 == "allow" {
+            assert_eq!(hook_answer(c, &f.map, "on"), "pass", "{c}");
+        }
+    }
+    for c in LISTED_OTHER {
+        assert_eq!(dry(c, &f.infra()).0, "prompt", "{c}");
+    }
 }
 
 #[test]

@@ -18,9 +18,12 @@ a deploy without a question.
   push, which have rules of their own, a dry run, and calls to an emulator on this machine. Reading goes on past them, so
   a write further down still asks.
 - A function in a sourced file counts when it is called.
-- Two kinds of script are left alone: `tf.sh`, which the ask rules judge by its arguments, and a script listed under
-  `[[scripts]]` in the permit map. `claude-guard permit` stays silent when the guard asks, so asking there would bring
-  back the question for staging.
+- `tf.sh` is left alone: the ask rules judge it by its arguments.
+- So is a script listed under `[[scripts]]` in the permit map, when every run of it in the command is for one of its
+  `nonprod` environments. `claude-guard permit` stays silent when the guard asks, so asking there would bring back the
+  question for staging. Both use the same check (`nonprod_environment`), so they can't disagree. Any other argument, a
+  missing one, a word permit always asks about (`destroy`, `state`), a mention of prod, a value the shell fills in, and a
+  script fed to a shell's input ask.
 
 ## Alternatives
 
@@ -30,5 +33,7 @@ a deploy without a question.
 ## Consequences
 
 - A script asks even when its arguments pick a branch that doesn't deploy. List it in the permit map, or split it.
-- A listed script runs unasked for any arguments the ask rules don't stop. List only scripts those rules cover.
+- A listed script asks for `plan` on another environment too: its text says it can deploy. A run that sets a variable
+  (`E=staging; ship.sh "$E" apply`) asks as well, since `permit` doesn't read variables either.
+- A listed script is trusted to go where its argument says, as `permit` trusts it.
 - `tests/script_deploys.rs` runs each script every way. Add a form there first.

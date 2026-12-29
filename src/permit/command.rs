@@ -1,7 +1,7 @@
 //! What a Bash command would do, read strictly enough to prove every target non-prod, or an error naming why not.
 //! Anything it can't read is an error: the caller then leaves the prompt to the person.
 
-use super::map::{Env, Map, prod_word};
+use super::map::{Env, Map, ScriptRule, prod_word};
 use crate::shell_cd::Here;
 use crate::shlex;
 use std::collections::HashMap;
@@ -193,21 +193,29 @@ pub fn analyse(ctx: &mut Ctx, command: &str, cwd: &Path) -> R<Vec<Found>> {
     Ok(found)
 }
 
+/// Refuses text that names prod or a flag that lifts a script's own safety stop.
+pub(super) fn names_prod(text: &str) -> R<()> {
+    if let Some(flag) = STOP_LIFTERS.iter().find(|f| text.contains(**f)) {
+        return Err(format!("{flag} always asks"));
+    }
+    if prod_word(text) {
+        return Err("it names prod".into());
+    }
+    Ok(())
+}
+
+const STOP_LIFTERS: &[&str] = &["--prod-go", "--allow-replace"];
+
 pub(crate) fn text_checks(text: &str) -> R<()> {
-    for flag in ["--prod-go", "--allow-replace"] {
-        if text.contains(flag) {
-            return Err(format!("{flag} always asks"));
-        }
+    if let Some(flag) = STOP_LIFTERS.iter().find(|f| text.contains(**f)) {
+        return Err(format!("{flag} always asks"));
     }
     if let Some(c) = active_char(text)? {
         return Err(format!(
             "{c:?} can change what runs (expansion, glob or comment), which permit doesn't read"
         ));
     }
-    if prod_word(text) {
-        return Err("it names prod".into());
-    }
-    Ok(())
+    names_prod(text)
 }
 
 /// The first character the shell would act on rather than pass through: unquoted `$`, backticks, globs, braces,
@@ -878,15 +886,7 @@ fn wrapper(ctx: &mut Ctx, path: &str, args: &[String], cur: &Path) -> R<Found> {
         .map
         .script(&slug, &rel)
         .ok_or_else(|| format!("{slug}:{rel} isn't a script in the map"))?;
-    let env_arg = args
-        .get(rule.arg - 1)
-        .ok_or("the script's environment argument is missing")?;
-    if let Some(w) = args.iter().find(|a| WRAPPER_ALWAYS.contains(&a.as_str())) {
-        return Err(format!("{w} always asks"));
-    }
-    if !rule.nonprod_arg(env_arg) {
-        return Err(format!("{env_arg} isn't a non-prod argument for {rel}"));
-    }
+    let env_arg = nonprod_environment(rule, args)?;
     let rest: Vec<&str> = args
         .iter()
         .enumerate()
@@ -902,12 +902,44 @@ fn wrapper(ctx: &mut Ctx, path: &str, args: &[String], cur: &Path) -> R<Found> {
     })
 }
 
-/// Whether the map lists the script at `file` (canonical), whatever its arguments.
-pub(super) fn listed(ctx: &mut Ctx, file: &Path) -> bool {
+/// The non-prod environment a listed script runs for with `args`, or why it isn't one.
+fn nonprod_environment<'a>(rule: &ScriptRule, args: &'a [String]) -> R<&'a String> {
+    let env_arg = args
+        .get(rule.arg - 1)
+        .ok_or("the script's environment argument is missing")?;
+    if let Some(w) = args.iter().find(|a| WRAPPER_ALWAYS.contains(&a.as_str())) {
+        return Err(format!("{w} always asks"));
+    }
+    if !rule.nonprod_arg(env_arg) {
+        return Err(format!(
+            "{env_arg} isn't a non-prod argument for {}",
+            rule.path
+        ));
+    }
+    Ok(env_arg)
+}
+
+/// Whether the map lists the script at `file` (canonical) and each of `runs` (its arguments, as the shell splits them)
+/// is for a non-prod environment, by the check `wrapper` makes.
+pub(super) fn listed_for_nonprod(ctx: &mut Ctx, file: &Path, runs: &[Vec<String>]) -> bool {
+    /// What the shell may still change in a word.
+    const OPEN: &[char] = &['$', '`', '*', '?', '[', '{', '~'];
     let Some((top, slug)) = file.parent().and_then(|dir| repo_of(ctx, dir).ok()) else {
         return false;
     };
-    rel_path(&top, file).is_ok_and(|rel| ctx.map.script(&slug, &rel).is_some())
+    let Some(rule) = rel_path(&top, file)
+        .ok()
+        .and_then(|rel| ctx.map.script(&slug, &rel))
+    else {
+        return false;
+    };
+    !runs.is_empty()
+        && runs.iter().all(|args| {
+            nonprod_environment(rule, args).is_ok()
+                && !args
+                    .iter()
+                    .any(|a| a.contains(OPEN) || a.contains("__substitution__"))
+        })
 }
 
 // --- Repositories -----------------------------------------------------------------------------------------------

@@ -27,10 +27,28 @@ pub(super) fn reason(what: &str, file: &str) -> String {
     )
 }
 
+/// The file `written` names from the folder `cwd`, with its links resolved.
+pub(super) fn found(written: &str, cwd: Option<&str>) -> Option<std::path::PathBuf> {
+    let path = super::home_path(written);
+    std::fs::canonicalize(Path::new(cwd.unwrap_or("/")).join(path)).ok()
+}
+
 /// Whether another check answers for this file: `tf.sh`, which the ask rules judge by its arguments, or a script the
-/// permit map lists.
-pub(super) fn left_to_others(file: &Path) -> bool {
-    file.file_name().is_some_and(|n| n == "tf.sh") || crate::permit::lists_script(file)
+/// permit map lists, when each of `runs` (the arguments of each run) is for a non-prod environment.
+pub(super) fn left_to_others(file: &Path, runs: &[Vec<String>]) -> bool {
+    /// Something set around the run can send it elsewhere: `TF_WORKSPACE=live`, `export …`.
+    static SETS: LazyLock<Regex> =
+        LazyLock::new(|| re(r"(?:^|[\s;&|({])(?:[A-Za-z_]\w*\+?=|export\s|declare\s|typeset\s)"));
+    static ELSEWHERE: LazyLock<Regex> =
+        LazyLock::new(|| re(r"\bTF_(?:WORKSPACE|DATA_DIR|CLI_ARGS\w*)="));
+    if file.file_name().is_some_and(|n| n == "tf.sh") {
+        return true;
+    }
+    let texts = context::all_texts();
+    let typed = texts.first().map_or("", String::as_str);
+    !SETS.is_match(typed)
+        && !texts.iter().any(|t| ELSEWHERE.is_match(t))
+        && crate::permit::lists_nonprod_runs(file, runs, typed)
 }
 
 /// What `text` changes when a shell runs it.
