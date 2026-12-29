@@ -2,6 +2,7 @@
 
 use serde_json::{Value, json};
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 
 const BIN: &str = env!("CARGO_BIN_EXE_claude-guard");
@@ -17,6 +18,11 @@ impl Place {
             std::process::id()
         );
         std::fs::create_dir_all(format!("{d}/home/.local/state/claude-guard")).unwrap();
+        // Not every macOS has `timeout`: `prints` finds this one first.
+        std::fs::create_dir_all(format!("{d}/bin")).unwrap();
+        let timeout = format!("{d}/bin/timeout");
+        std::fs::write(&timeout, "#!/bin/sh\nshift\nexec \"$@\"\n").unwrap();
+        std::fs::set_permissions(&timeout, std::fs::Permissions::from_mode(0o755)).unwrap();
         Place(d)
     }
 

@@ -192,8 +192,7 @@ fn the_shells_agree() {
         bad.extend((!ran(&c)).then_some(c));
     }
     for c in SCRIPTS {
-        // No `timeout` on a Mac without coreutils.
-        let c = c.replace("timeout 9 ", "").replace('F', "./x.sh");
+        let c = c.replace('F', "./x.sh");
         bad.extend((!ran(&c)).then_some(c));
     }
     for c in &HARMLESS[..3] {
