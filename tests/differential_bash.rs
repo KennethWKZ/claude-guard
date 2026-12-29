@@ -52,7 +52,7 @@ fn sv(v: &[&str]) -> Vec<String> {
 /// A folder with secrets files, templates, sub-folders, odd names and a link out of temp, for the glob and
 /// realpath paths.
 fn fixture_dir() -> String {
-    let d = std::env::temp_dir().join(format!("claude-guard-diff-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("claude-guard-diff-{:07}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     for sub in ["sub", ".hidden", "dir.env"] {
         std::fs::create_dir_all(d.join(sub)).unwrap();
@@ -1463,6 +1463,13 @@ fn known_difference(
         if command.contains('\n') && (!rust.stdout.is_empty() || !on_one_line.is_match(&command)) {
             return Some("next-line-words");
         }
+    }
+    // Python took a `#` inside a word for a comment and read nothing after it (docs/adr/0017-a-comment-starts-a-word.md).
+    if reference.stdout.trim().is_empty()
+        && !rust.stdout.is_empty()
+        && rx(r"[^\s;&|()<>`]#").is_match(&input_command(input))
+    {
+        return Some("hash-inside-a-word");
     }
     // git discards, force and mirror pushes, downloaded scripts and environment prints: rules the Python guard
     // never had, where it allowed the command.
