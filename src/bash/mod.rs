@@ -144,6 +144,7 @@ mod ops;
 mod own_files;
 mod persist;
 mod revshell;
+mod script_writes;
 mod scripts;
 mod secrets;
 mod shell_options;
@@ -1131,6 +1132,37 @@ fn interp_file_commands(raw_segs: &[Vec<String>], cwd: &Cwd) -> Vec<String> {
         }
     }
     out
+}
+
+/// The script file an interpreter runs in a simple command.
+fn interp_file(rs: &[String]) -> Option<String> {
+    let seg = strip_redirs(&unwrapped(rs));
+    match interp::source(&seg) {
+        Some((_, interp::Source::File(f))) => Some(f),
+        _ => seg.first().cloned(),
+    }
+}
+
+/// Notes the ask for a script file the command runs whose text (in any of `texts`) deploys, writes to AWS or publishes.
+fn note_script_write<'a>(
+    raw_segs: &[Vec<String>],
+    file: &str,
+    texts: impl Iterator<Item = &'a String>,
+) {
+    let verbs: Vec<&str> = raw_segs
+        .iter()
+        .filter(|rs| runs_files(rs).iter().any(|(f, _)| same_path(f, file)))
+        .map(|rs| pyfs::basename(&rs[0]))
+        .collect();
+    let sourced = !verbs.is_empty() && verbs.iter().all(|v| matches!(*v, "source" | "."));
+    let mut texts = texts;
+    let what = texts.find_map(|t| match sourced {
+        true => script_writes::change_when_sourced(t, raw_segs),
+        false => script_writes::change(t),
+    });
+    if let Some(what) = what {
+        note_ask(script_writes::reason(&what, file));
+    }
 }
 
 /// The file a heredoc's command writes its body to: `cat > f <<EOF`, `cat <<EOF >> f`, `tee [-a] f <<EOF`.
@@ -4888,11 +4920,13 @@ fn check_mode(
                     (s, h)
                 }),
         );
+        let mut written_ways: Vec<Vec<String>> = Vec::new();
         for (file, body) in &written {
             let (ways, every) = with_arguments(&raw_segs, file, body, &[]);
             if every {
                 filled_scripts.push(body.clone());
             }
+            written_ways.push(ways.clone());
             nested.extend(ways.into_iter().map(|w| (w, None)));
         }
         // Script files on disk it runs (`bash scripts/x.sh`, `cat x | bash`), checked last. Their text is the
@@ -4927,6 +4961,13 @@ fn check_mode(
             .map(|(f, ..)| f)
             .chain(scripts::built_from_files(&command))
             .collect();
+        if !ssm::server_mode() {
+            for ((file, body), ways) in written.iter().zip(&written_ways) {
+                if runs.iter().any(|f| same_path(f, file)) {
+                    note_script_write(&raw_segs, file, std::iter::once(body).chain(ways));
+                }
+            }
+        }
         if let Some((r, splits)) = unread_script(&raw_segs, &heredocs, &runs) {
             if splits {
                 SPLIT.with(|s| *s.borrow_mut() = Some(r.clone()));
@@ -4950,11 +4991,14 @@ fn check_mode(
         // Interpreter scripts on disk (`python3 x.py`, `node x.js`, `./x.rb`): the commands their code runs.
         for (i, rs) in raw_segs.iter().enumerate() {
             let h = home_of(raw_homes.get(i).cloned().flatten());
-            nested.extend(
-                interp_file_commands(std::slice::from_ref(rs), cwd)
-                    .into_iter()
-                    .map(|s| (s, h.clone().map(RunHome::Set))),
-            );
+            let runs = interp_file_commands(std::slice::from_ref(rs), cwd);
+            if !ssm::server_mode() {
+                if let Some(what) = runs.iter().find_map(|s| script_writes::change(s)) {
+                    let file = interp_file(rs).unwrap_or_default();
+                    note_ask(script_writes::reason(&what, &file));
+                }
+            }
+            nested.extend(runs.into_iter().map(|s| (s, h.clone().map(RunHome::Set))));
         }
     }
     // The first pass joins the lines, so the next one's words look like this command's. A rule on a command's own arguments
@@ -5672,6 +5716,9 @@ fn check_mode(
                     texts.push((t, false, every));
                     texts.extend(ways.into_iter().map(|w| (w, true, false)));
                 }
+                if !ssm::server_mode() && !script_writes::left_to_others(&canon) {
+                    note_script_write(&raw_segs, &file, texts.iter().map(|(t, ..)| t));
+                }
                 for (t, given, filled_beside) in texts {
                     let key = (
                         canon.to_string_lossy().into_owned(),
@@ -5866,6 +5913,8 @@ pub fn rule_of(reason: &str) -> &'static str {
         "git-push-unknown"
     } else if r.starts_with(wrapped_writes::REASON) {
         "wrapped-write"
+    } else if r.starts_with(script_writes::REASON) {
+        "script-write"
     } else if r.starts_with(waiter::REASON) {
         "foreground-wait"
     } else if r.starts_with(waiter::PGREP_REASON) {

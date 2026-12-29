@@ -168,7 +168,7 @@ fn first_word<'a>(args: &'a [String], with_value: &[&str]) -> Option<(usize, &'a
 }
 
 /// What `seg` writes, named for the reason (`git push`, `aws s3 rm`, `terraform apply`), if it's one of the writes.
-fn write_of(seg: &[String]) -> Option<String> {
+pub(super) fn write_of(seg: &[String]) -> Option<String> {
     let verb = pyfs::basename(seg.first()?);
     let args = &seg[1..];
     if verb == "git" {
@@ -253,7 +253,7 @@ fn write_of(seg: &[String]) -> Option<String> {
 
 /// What a call of the infrastructure wrapper script `tf.sh` changes or prints (`scripts/tf.sh prod apply`, also
 /// `bash scripts/tf.sh …`): it runs OpenTofu, and takes the subcommand anywhere among its words.
-fn tf_script(seg: &[String]) -> Option<String> {
+pub(super) fn tf_script(seg: &[String]) -> Option<String> {
     files_and_arguments(seg)
         .into_iter()
         .filter(|(file, ..)| pyfs::basename(file) == "tf.sh")
@@ -399,7 +399,7 @@ fn aws_vault_inner(seg: &[String]) -> Option<Vec<String>> {
 }
 
 /// One wrapper layer off `seg`, if it has one.
-fn peel(seg: &[String]) -> Option<Vec<String>> {
+pub(super) fn peel(seg: &[String]) -> Option<Vec<String>> {
     let inner = wrappers::argv_wrapper_inner(seg)
         .or_else(|| aws_vault_inner(seg))
         .or_else(|| runner_inner(seg))?;

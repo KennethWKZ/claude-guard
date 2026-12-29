@@ -278,6 +278,10 @@ A cloud write or a deploy that `ssh`, a container, `su -c`, `find -exec` or inte
 `bash -c '…'` does: Claude Code's own ask rules can't see it there. A plain one is left to those rules (Rust only;
 [ADR 0026](docs/adr/0026-hidden-deploys-ask.md)).
 
+A script file that deploys, writes to AWS or publishes a package asks when a command runs it, in any language read
+below. AWS reads don't, nor does a script the permit map lists (Rust only;
+[ADR 0027](docs/adr/0027-a-script-that-deploys-asks.md)).
+
 The rules also hold for what a wrapper runs (Rust only):
 
 - `rtk`: most subcommands run the tool of the same name (`rtk git push`, `rtk aws …`), `err`, `test`, `summary`, `run` and `bypass` run the command after them, and `read`, `json`, `log` and `smart` read files like `cat`; a push rtk passes on is judged by its target, as the plain push is.

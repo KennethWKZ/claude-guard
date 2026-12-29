@@ -63,6 +63,12 @@ path = "auth/scripts/tf.sh"
 arg = 1
 nonprod = ["staging"]
 
+[[scripts]]
+repo = "example-org/infra"
+path = "tools/ship.sh"
+arg = 1
+nonprod = ["staging"]
+
 [serverless]
 nonprod_stages = ["stg"]
 "#;
@@ -184,6 +190,11 @@ fn fixture() -> &'static Fixture {
         script(&format!("{infra}/infrastructure/scripts/tf.sh"));
         script(&format!("{infra}/auth/scripts/tf.sh"));
         script(&format!("{infra}/tools/other.sh"));
+        for name in ["ship", "unlisted"] {
+            script(&format!("{infra}/tools/{name}.sh"));
+            let deploys = "#!/bin/sh\ncd \"stacks/$1\" && tofu apply plan.tfplan\n";
+            std::fs::write(format!("{infra}/tools/{name}.sh"), deploys).unwrap();
+        }
         let svc = format!("{root}/svc");
         repo(&svc, Some("https://github.com/example-org/service.git"));
         std::fs::write(format!("{svc}/package.json"), PACKAGE).unwrap();
@@ -667,6 +678,38 @@ fn terramate() {
         ),
         ("prompt", "infra", "terramate fmt"),
     ]);
+}
+
+/// A listed script that deploys: the guard leaves it to permit, which judges the arguments. Any other asks.
+#[test]
+fn a_listed_script_that_deploys() {
+    check(&[
+        ("allow", "infra", "tools/ship.sh staging apply"),
+        ("allow", "infra", "bash tools/ship.sh staging apply"),
+        ("prompt", "infra", "tools/ship.sh live apply"),
+        ("prompt", "infra", "tools/unlisted.sh staging apply"),
+    ]);
+    let f = fixture();
+    let hook = |command: &str, map: &str, permit: &str| {
+        let input = serde_json::json!({"session_id": "s", "cwd": f.infra(), "hook_event_name": "PreToolUse",
+            "permission_mode": "bypassPermissions", "tool_name": "Bash", "tool_input": {"command": command}});
+        let mut c = Command::new(BIN);
+        c.args(["bash", "--no-log", "--map", map, "--crash-log", &f.crash]);
+        clean_env(&mut c);
+        c.env("CLAUDE_GUARD_PERMIT", permit)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        let mut to = child.stdin.take().unwrap();
+        to.write_all(input.to_string().as_bytes()).unwrap();
+        drop(to);
+        let out = child.wait_with_output().unwrap().stdout;
+        String::from_utf8_lossy(&out).contains("\"ask\"")
+    };
+    assert!(!hook("tools/ship.sh staging apply", &f.map, "on"));
+    assert!(hook("tools/unlisted.sh staging apply", &f.map, "on"));
+    assert!(hook("tools/ship.sh staging apply", &f.map, "off"));
+    assert!(hook("tools/ship.sh staging apply", "/nowhere.toml", "on"));
 }
 
 #[test]

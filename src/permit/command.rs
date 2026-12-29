@@ -902,6 +902,14 @@ fn wrapper(ctx: &mut Ctx, path: &str, args: &[String], cur: &Path) -> R<Found> {
     })
 }
 
+/// Whether the map lists the script at `file` (canonical), whatever its arguments.
+pub(super) fn listed(ctx: &mut Ctx, file: &Path) -> bool {
+    let Some((top, slug)) = file.parent().and_then(|dir| repo_of(ctx, dir).ok()) else {
+        return false;
+    };
+    rel_path(&top, file).is_ok_and(|rel| ctx.map.script(&slug, &rel).is_some())
+}
+
 // --- Repositories -----------------------------------------------------------------------------------------------
 
 fn git_top(dir: &Path) -> Option<PathBuf> {

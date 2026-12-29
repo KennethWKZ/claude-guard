@@ -108,6 +108,7 @@ fn str_field(obj: &serde_json::Map<String, Value>, k: &str) -> String {
 
 /// The decision for one hook input.
 pub fn decide(input: &[u8], opts: &Options) -> Outcome {
+    use_map(&opts.map);
     let Some(Value::Object(obj)) = hookio::parse(input) else {
         return Outcome::prompt("input isn't a JSON object");
     };
@@ -134,6 +135,32 @@ pub fn decide(input: &[u8], opts: &Options) -> Outcome {
     let mut out = ids(decide_command(command, cwd, input, opts));
     out.command = command.to_string();
     out
+}
+
+thread_local! {
+    /// The map in use when it isn't the installed one.
+    static MAP: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn use_map(path: &str) {
+    MAP.with(|m| *m.borrow_mut() = Some(path.to_string()));
+}
+
+/// Whether the map lists the script at `file` (canonical). The ask rules and permit then judge a run of it, by its
+/// arguments. Never with permit off.
+pub fn lists_script(file: &std::path::Path) -> bool {
+    if std::env::var("CLAUDE_GUARD_PERMIT").is_ok_and(|v| v == "off") {
+        return false;
+    }
+    let path = MAP
+        .with(|m| m.borrow().clone())
+        .unwrap_or_else(|| Options::defaults().map);
+    match map::load(&path) {
+        map::Load::Ready(map) if map.enabled && !map.scripts.is_empty() => {
+            command::listed(&mut command::Ctx::new(&map), file)
+        }
+        _ => false,
+    }
 }
 
 fn decide_command(command: &str, cwd: &str, input: &[u8], opts: &Options) -> Outcome {

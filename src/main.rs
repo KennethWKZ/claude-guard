@@ -426,6 +426,9 @@ fn main() {
             if crash_log == bash::default_crash_log() && away::on() {
                 bash::ask_every_push();
             }
+            if let Some(map) = &map {
+                permit::use_map(map);
+            }
             let v = bash::decide(&input, &crash_log);
             // As installed, or with a map named: the test suites must not read the person's own.
             let v = if map.is_some() || crash_log == bash::default_crash_log() {
