@@ -659,7 +659,7 @@ pub(super) fn quoted(word: &str) -> String {
 }
 
 /// Whether every `aws` in it talks to an emulator on this machine.
-fn only_local(text: &str) -> bool {
+pub(super) fn only_local(text: &str) -> bool {
     static AWS: LazyLock<Regex> = LazyLock::new(|| re(r"(?:^|[\s;&|(/])aws\s"));
     static LOCAL: LazyLock<Regex> = LazyLock::new(|| {
         re(r#"--endpoint-url[= ]["']?https?://(?:localhost|127\.0\.0\.1)[:/"'\s]"#)

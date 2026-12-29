@@ -274,6 +274,10 @@ A shell's options are read as the shell reads them, to find the script, string o
 A file named after a plain lookup in a file command (`cp $K/$(basename d/x.go) d/x.go`) isn't taken for a script the
 command runs (Rust only; [ADR 0025](docs/adr/0025-a-lookup-is-an-argument.md)).
 
+A cloud write or a deploy that `ssh`, a container, `su -c`, `find -exec` or interpreter code runs asks, as one in
+`bash -c '…'` does: Claude Code's own ask rules can't see it there. A plain one is left to those rules (Rust only;
+[ADR 0026](docs/adr/0026-hidden-deploys-ask.md)).
+
 The rules also hold for what a wrapper runs (Rust only):
 
 - `rtk`: most subcommands run the tool of the same name (`rtk git push`, `rtk aws …`), `err`, `test`, `summary`, `run` and `bypass` run the command after them, and `read`, `json`, `log` and `smart` read files like `cat`; a push rtk passes on is judged by its target, as the plain push is.

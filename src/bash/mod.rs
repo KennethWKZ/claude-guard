@@ -4820,6 +4820,11 @@ fn check_mode(
                     .collect();
             }
         }
+        if lines && !ssm::server_mode() {
+            if let Some(r) = wrapped_writes::hidden(rs, &runs) {
+                note_ask(r);
+            }
+        }
         nested.extend(runs.into_iter().map(|s| {
             let r = RunHome::Rebuilt {
                 home: h.clone(),

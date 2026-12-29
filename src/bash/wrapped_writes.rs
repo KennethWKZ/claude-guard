@@ -17,8 +17,15 @@
 //! matching its ask rules, so those forms already prompt there; this rule asks for them too, so the prompt doesn't
 //! depend on that list, and covers what it leaves: `env …`, `xargs` with flags, `aws-vault exec`, package runners and
 //! strings run by `bash -c`, `sh -c` or `eval`.
+//!
+//! Also a write or deploy (not a push, which `git_rules` judges by its target) that `ssh HOST`, `docker run|exec`,
+//! `kubectl exec`, `su -c`, `find -exec` or interpreter code runs (`hidden`). docs/adr/0026-hidden-deploys-ask.md has
+//! the reasoning.
 
-use super::{is_assignment, lex_lines, nested_commands, pyfs, raw_segments, wrappers};
+use super::{
+    arguments, files_and_arguments, is_assignment, lex_lines, nested_commands, pyfs, raw_segments,
+    wrappers,
+};
 
 pub(crate) const REASON: &str = "runs a push, cloud write or deploy behind a wrapper";
 
@@ -71,6 +78,10 @@ const AWS_VERBS: &[&str] = &[
     "invoke",
     "deploy",
     "batch",
+    "submit",
+    "setup",
+    "continue",
+    "skip",
     "assume-role",
     "get-login",
     "decrypt",
@@ -79,7 +90,9 @@ const AWS_VERBS: &[&str] = &[
     "get-parameter",
     "get-object",
 ];
-const AWS_S3: &[&str] = &["cp", "mv", "rm", "sync", "mb", "rb", "presign"];
+const AWS_S3: &[&str] = &["cp", "mv", "rm", "sync", "mb", "rb", "presign", "website"];
+/// `aws deploy` operations that are one word.
+const AWS_DEPLOY: &[&str] = &["push", "install", "uninstall"];
 /// AWS CLI global options that take a value.
 const AWS_OPT_VALUES: &[&str] = &[
     "--profile",
@@ -181,6 +194,8 @@ fn write_of(seg: &[String]) -> Option<String> {
         let (_, op) = first_word(&args[i + 1..], AWS_OPT_VALUES)?;
         let hit = if service == "s3" {
             AWS_S3.contains(&op)
+        } else if service == "deploy" && AWS_DEPLOY.contains(&op) {
+            true
         } else {
             AWS_VERBS
                 .iter()
@@ -235,6 +250,24 @@ fn write_of(seg: &[String]) -> Option<String> {
     }
     None
 }
+
+/// What a call of the infrastructure wrapper script `tf.sh` changes or prints (`scripts/tf.sh prod apply`, also
+/// `bash scripts/tf.sh …`): it runs OpenTofu, and takes the subcommand anywhere among its words.
+fn tf_script(seg: &[String]) -> Option<String> {
+    files_and_arguments(seg)
+        .into_iter()
+        .filter(|(file, ..)| pyfs::basename(file) == "tf.sh")
+        .find_map(|(_, _, args)| {
+            args.iter()
+                .find(|a| *a == "workspace" || (*a != "show" && IAC_SUBS.contains(&a.as_str())))
+                .map(|a| format!("tf.sh {a}"))
+        })
+}
+
+/// Wrappers Claude Code reads past when it matches its ask rules.
+const SEEN_THROUGH: &[&str] = &[
+    "timeout", "time", "nice", "nohup", "stdbuf", "env", "xargs", "command",
+];
 
 /// Script names that deploy, release or change production, from the team's package.json files.
 const DEPLOY_SCRIPT_PREFIXES: &[&str] = &[
@@ -381,10 +414,15 @@ pub(super) fn ask(raw: &[String]) -> Option<String> {
     let mut layers = 0;
     // Every layer peeled so far was rtk, which rewrites Claude's commands without changing what they do.
     let mut rtk_only = true;
+    // Claude Code's rules for the script see past every layer peeled so far, and `permit` may answer them.
+    let mut seen = true;
     for _ in 0..8 {
         if layers > 0 {
             // A push rtk passes on is judged by its target (`git_rules::push_target`), as the plain push is.
             if let Some(w) = write_of(&seg).filter(|w| !(rtk_only && w == "git push")) {
+                return Some(reason(&w));
+            }
+            if let Some(w) = tf_script(&seg).filter(|_| !seen) {
                 return Some(reason(&w));
             }
         } else if let Some((script, true)) = pm_script(&seg) {
@@ -402,7 +440,7 @@ pub(super) fn ask(raw: &[String]) -> Option<String> {
                 if inner.is_empty() {
                     continue;
                 }
-                if let Some(w) = write_of(&inner) {
+                if let Some(w) = write_of(&inner).or_else(|| tf_script(&inner)) {
                     return Some(reason(&w));
                 }
                 if let Some(r) = ask(&inner) {
@@ -412,7 +450,9 @@ pub(super) fn ask(raw: &[String]) -> Option<String> {
         }
         match peel(&seg) {
             Some(inner) if !inner.is_empty() => {
-                rtk_only &= seg.first().is_some_and(|v| pyfs::basename(v) == "rtk");
+                let verb = seg.first().map_or("", |v| pyfs::basename(v));
+                rtk_only &= verb == "rtk";
+                seen &= SEEN_THROUGH.contains(&verb);
                 seg = inner;
                 layers += 1;
             }
@@ -428,7 +468,38 @@ pub(super) fn ask_text(text: &str) -> Option<String> {
     raw_segments(&tokens)
         .into_iter()
         .filter(|inner| !inner.is_empty())
-        .find_map(|inner| write_of(&inner).map(|w| reason(&w)).or_else(|| ask(&inner)))
+        .find_map(|inner| {
+            write_of(&inner)
+                .or_else(|| tf_script(&inner))
+                .map(|w| reason(&w))
+                .or_else(|| ask(&inner))
+        })
+}
+
+/// The reason to ask for a simple command that runs a write or deploy on another machine, in a container or from
+/// code, if it does. `runs`: the command lines it runs (`wrappers::wrapped_commands`).
+pub(super) fn hidden(seg: &[String], runs: &[String]) -> Option<String> {
+    let through = seg
+        .first()
+        .is_some_and(|v| SEEN_THROUGH.contains(&pyfs::basename(v)));
+    let write = |words: &[String]| {
+        write_of(words)
+            .filter(|w| w != "git push" && !w.contains(" batch-get-"))
+            .or_else(|| tf_script(words).filter(|_| !through))
+    };
+    let in_text = |text: &String| {
+        if arguments::only_local(text) {
+            return None;
+        }
+        raw_segments(&lex_lines(text).ok()?)
+            .iter()
+            .filter(|words| !words.is_empty())
+            .find_map(|words| write(words))
+    };
+    runs.iter()
+        .find_map(in_text)
+        .or_else(|| write_of(&wrappers::image_command(seg)?))
+        .map(|w| reason(&w))
 }
 
 fn reason(what: &str) -> String {

@@ -6,7 +6,7 @@
 //!   `$x = ...`, `local x = ...`, `set x to ...`, and `+=` / `.=` appends); every value a name gets is kept
 //!   (at most `MAX_PER_NAME`), so a command assigned on any branch is checked.
 //! - `eval` reads an expression: literals (with escapes), known variables, concatenation (`+`, `.`, `..`, `&`),
-//!   lists, interpolation (`${x}`, `#{x}`, f-string `{x}`, perl and php `"$x"`), `" ".join([...])`, `[...].join(" ")`,
+//!   lists (also joined with `+` and unpacked with `*`), a string split at its blanks, interpolation (`${x}`, `#{x}`, f-string `{x}`, perl and php `"$x"`), `" ".join([...])`, `[...].join(" ")`,
 //!   perl `join`, python `%` and `.format()`. An unknown name inside a concatenation or interpolation reads as the
 //!   word `x` (a path built on it stays relative); an unknown expression on its own has no value.
 //!
@@ -329,14 +329,89 @@ fn is_var(t: &str, lang: Lang) -> bool {
     }
 }
 
+/// The words of lists joined with `+` (`['rm', '-rf'] + [path]`): one list, not one text.
+fn joined_lists(t: &str, lang: Lang, env: &Env, depth: usize) -> Option<Vec<String>> {
+    if !matches!(lang, Lang::Python | Lang::Ruby) || !t.contains('+') {
+        return None;
+    }
+    let pieces = split_concat(t, lang);
+    if pieces.len() < 2 {
+        return None;
+    }
+    let values: Vec<Val> = pieces
+        .iter()
+        .filter_map(|p| eval(p, lang, env, depth + 1).into_iter().next())
+        .collect();
+    if !values.iter().any(|v| matches!(v, Val::List(_))) {
+        return None;
+    }
+    let words = values.into_iter().flat_map(|v| match v {
+        Val::List(l) => l,
+        Val::Str(s) => vec![s],
+    });
+    Some(words.collect())
+}
+
+/// The words of a string split at its blanks: `"rm -rf x".split()`, `.split(" ")`, node's `.split(/\s+/)`, python
+/// `shlex.split("…")`, ruby `.split` and `.shellsplit`.
+fn split_words(t: &str, lang: Lang, env: &Env, depth: usize) -> Option<Vec<String>> {
+    static METHOD: LazyLock<Regex> = LazyLock::new(|| {
+        super::re(
+            r#"(?s)^(.+?)\s*\.\s*(?:split|shellsplit)\s*(\(\s*(?:None|"\s*"|'\s*'|/\\s\+?/|/ \+?/)?\s*\))?$"#,
+        )
+    });
+    static SHELL: LazyLock<Regex> = LazyLock::new(|| {
+        super::re(r"(?s)^(?:shlex\.split|Shellwords\.(?:split|shellwords))\s*\((.*)\)$")
+    });
+    if !matches!(lang, Lang::Python | Lang::Node | Lang::Ruby) || !t.contains("split") {
+        return None;
+    }
+    if split_concat(t, lang).len() > 1 {
+        return None;
+    }
+    let text = |e: &str| match eval(e, lang, env, depth + 1).into_iter().next()? {
+        Val::Str(s) => Some(s),
+        Val::List(_) => None,
+    };
+    if let Some(c) = SHELL.captures(t) {
+        let line = text(top_level_split(&c[1]).first()?)?;
+        return Some(
+            super::lex_lines(&line)
+                .unwrap_or_else(|_| line.split_whitespace().map(str::to_string).collect()),
+        );
+    }
+    let c = METHOD.captures(t)?;
+    if c.get(2).is_none() && lang != Lang::Ruby {
+        return None;
+    }
+    Some(
+        text(&c[1])?
+            .split_whitespace()
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
 /// The values of an expression (none when it can't be read).
 pub(super) fn eval(expr: &str, lang: Lang, env: &Env, depth: usize) -> Vec<Val> {
     if depth > MAX_DEPTH {
         return Vec::new();
     }
     let t = trim_parens(expr);
+    // An unpacked list (`*words`, node's `...words`) is its items.
+    let t = match lang {
+        Lang::Python | Lang::Ruby => t.strip_prefix('*').map_or(t, trim_parens),
+        Lang::Node => t.strip_prefix("...").unwrap_or(t),
+        _ => t,
+    };
     if t.is_empty() {
         return Vec::new();
+    }
+    if let Some(words) = split_words(t, lang, env, depth) {
+        return vec![Val::List(words)];
+    }
+    if let Some(words) = joined_lists(t, lang, env, depth) {
+        return vec![Val::List(words)];
     }
     if let Some(items) = list_items(t, lang) {
         if !(lang == Lang::Perl && t.starts_with('(') && items.len() < 2) {

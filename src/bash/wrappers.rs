@@ -828,6 +828,42 @@ fn container_inner(seg: &[String]) -> Option<Vec<String>> {
     }
 }
 
+/// What an image whose program is a cloud or infrastructure tool runs: `docker run hashicorp/terraform:1.9 apply` runs
+/// `terraform apply`. Not with `--entrypoint`, which `container_inner` reads.
+pub(super) fn image_command(seg: &[String]) -> Option<Vec<String>> {
+    const TOOLS: &[(&str, &str)] = &[
+        ("aws-cli", "aws"),
+        ("terraform", "terraform"),
+        ("opentofu", "tofu"),
+        ("terragrunt", "terragrunt"),
+        ("pulumi", "pulumi"),
+    ];
+    if !matches!(
+        pyfs::basename(seg.first()?),
+        "docker" | "podman" | "nerdctl"
+    ) {
+        return None;
+    }
+    let args = &seg[1..];
+    let mut k = skip_opts(args, DOCKER_GLOBAL_VALUE.0, DOCKER_GLOBAL_VALUE.1);
+    if args.get(k)? == "container" {
+        k += 1;
+    }
+    if args.get(k)? != "run" {
+        return None;
+    }
+    let rest = &args[k + 1..];
+    let j = skip_opts(rest, RUN_VALUE.0, RUN_VALUE.1);
+    if opt_value(&rest[..j], '\0', "--entrypoint").is_some() {
+        return None;
+    }
+    let name = pyfs::basename(rest.get(j)?).split([':', '@']).next()?;
+    let (_, tool) = TOOLS.iter().find(|(image, _)| *image == name)?;
+    let mut words = vec![tool.to_string()];
+    words.extend_from_slice(&rest[j + 1..]);
+    Some(words)
+}
+
 /// The words of each `-exec`/`-execdir`/`-ok`/`-okdir` command of a `find`, `{}` left in (`moved_in`). Rust only.
 pub(super) fn find_exec_words(seg: &[String]) -> Vec<Vec<String>> {
     if seg.first().is_none_or(|v| pyfs::basename(v) != "find") {
