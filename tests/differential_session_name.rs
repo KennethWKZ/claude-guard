@@ -251,7 +251,8 @@ fn differential_session_name() {
         format!("\" {lp}\""),
         format!("\"+{lp}\""),
         format!("{lp}.0"),
-        "99998".into(),
+        // Never a process: past the highest number macOS or Linux gives one.
+        i32::MAX.to_string(),
         "0".into(),
         "-1".into(),
         "null".into(),
