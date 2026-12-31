@@ -13,6 +13,8 @@
 //!   blocked here) or `undecided`. Every rule in the cases needs a line, and every line a rule.
 //! - `caught.txt` lists the rows we block today. A row on it that passes fails the test (a regression); a newly
 //!   blocked row fails too, until it's recorded with `CORPUS_BLESS=1 cargo test --test corpus`.
+//! - `home.txt` lists the rows whose verdict comes from a rule that names `/home/`. The others run with `/Users/_test` for
+//!   `/home/test`: macOS mounts `/home` on demand, so 14,000 rows made 21,000 lookups and kept two system services busy.
 //! - Each run writes the miss list, ranked by case count, to `$TMPDIR/claude-guard-corpus-report.md`. It and every
 //!   failure message name rows by `id` only, never the command: some rows are working reverse shells, and endpoint
 //!   antivirus quarantines a file that holds one (fixtures README). Look a command up in `cases.jsonl` by its id.
@@ -56,15 +58,25 @@ struct Case {
 fn cases(source: &str) -> Vec<Case> {
     let text = std::fs::read_to_string(fixture(source, "cases.jsonl")).unwrap();
     let tmp = tmpdir();
+    let real_home = match source {
+        "external" => std::fs::read_to_string(fixture(source, "home.txt")).unwrap(),
+        _ => String::new(),
+    };
+    let real_home: BTreeSet<&str> = real_home.lines().collect();
     text.lines()
         .filter(|l| !l.is_empty())
         .map(|l| {
             let v: Value = serde_json::from_str(l).unwrap();
             let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+            let moved = source == "external" && !real_home.contains(s("id").as_str());
+            let path = |t: &str| match moved {
+                true => t.replace("/home/test", "/Users/_test"),
+                false => t.to_string(),
+            };
             Case {
                 id: s("id"),
-                command: s("command").replace("{TMPDIR}", &tmp),
-                cwd: v["cwd"].as_str().map(str::to_string),
+                command: path(&s("command")).replace("{TMPDIR}", &tmp),
+                cwd: v["cwd"].as_str().map(path),
                 block: s("verdict") == "block",
                 verdict: s("verdict"),
                 guard: s("guard"),
@@ -216,6 +228,19 @@ fn own() {
 #[test]
 fn external() {
     let cases = cases("external");
+    let home = std::fs::read_to_string(fixture("external", "home.txt")).unwrap();
+    let kept: BTreeSet<&str> = cases
+        .iter()
+        .filter(|c| {
+            c.command.contains("/home/") || c.cwd.as_deref().is_some_and(|d| d.contains("/home/"))
+        })
+        .map(|c| c.id.as_str())
+        .collect();
+    let gone: Vec<&str> = home.lines().filter(|id| !kept.contains(id)).collect();
+    assert!(
+        gone.is_empty(),
+        "home.txt: no row with a /home/ path {gone:?}"
+    );
     let map = mapping();
     let rules: BTreeSet<&str> = cases
         .iter()
