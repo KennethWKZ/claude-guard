@@ -60,7 +60,22 @@ pub fn tmp() -> String {
 
 /// A fresh empty folder under $TMPDIR.
 pub fn fresh_dir(tag: &str) -> String {
-    let d = format!("{}/claude-guard-{tag}-{}", tmp(), std::process::id());
+    fresh_dir_in(&tmp(), tag)
+}
+
+/// Like `fresh_dir`, for tests that make dependency folders: in `/tmp/claude-<uid>/wt` where the machine has it (a
+/// virus scanner can skip dependency folders there), else under $TMPDIR.
+pub fn fresh_deps_dir(tag: &str) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let wt = std::fs::metadata(home())
+        .map(|m| format!("/tmp/claude-{}/wt", m.uid()))
+        .ok()
+        .filter(|d| std::path::Path::new(d).is_dir());
+    fresh_dir_in(&wt.unwrap_or_else(tmp), tag)
+}
+
+fn fresh_dir_in(base: &str, tag: &str) -> String {
+    let d = format!("{base}/claude-guard-{tag}-{}", std::process::id());
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d

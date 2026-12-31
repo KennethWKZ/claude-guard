@@ -40,10 +40,16 @@ struct Repo {
     settings: String,
 }
 
+impl Drop for Repo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
 /// origin (one commit, `pushed`), main = its clone plus one unpushed commit (`local`), an empty settings file and
 /// fake installers that log their arguments to `<root>/calls` and print to stdout.
 fn repo(tag: &str) -> Repo {
-    let root = fresh_dir(&format!("worktree-{tag}"));
+    let root = fresh_deps_dir(&format!("worktree-{tag}"));
     let root = fs::canonicalize(&root)
         .unwrap()
         .to_string_lossy()
