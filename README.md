@@ -749,9 +749,9 @@ mode = "log"                       # or "block"; "log" when left out
 folders = ["/tmp/scratch/*", "/tmp/scratch/*/*"]
 ```
 
-A `git clone`, a dependency install (npm, pnpm, yarn, bun, composer, uv, `python -m venv`) or a cargo build in any other
-temp folder then gets a `log` line in `bash.log`, or is blocked with the folders to use. Your repositories and their
-`.claude/worktrees/` are never judged, and installs inside a script aren't seen
+A dependency install (npm, pnpm, yarn, bun, composer, uv, `python -m venv`) or a cargo build in any other temp folder
+then gets a `log` line in `bash.log`, or is blocked with the folders to use. A `git clone` alone passes. Your repositories
+and their `.claude/worktrees/` are never judged, and installs inside a script aren't seen
 ([0028](docs/adr/0028-dependencies-in-temp-go-where-you-say.md)). To list what was logged:
 `jq -r 'select(.verdict == "log") | [.time, .reason] | @tsv' ~/.local/state/claude-guard/bash.log`.
 

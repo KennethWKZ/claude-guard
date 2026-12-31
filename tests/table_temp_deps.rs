@@ -1,4 +1,4 @@
-//! `[temp_deps]`: dependency installs and clones in a temp folder the person didn't list. The folders are real ones under
+//! `[temp_deps]`: dependency installs in a temp folder the person didn't list. The folders are real ones under
 //! $TMPDIR, the setting is a map of the test's own, and nothing is installed: the hook only reads the command.
 
 mod common;
@@ -88,11 +88,6 @@ impl Place {
 
 /// `@`: the test's folder. It is in temp, `@/wt/*` and `@/wt/*/*` are listed.
 const WRONG: &[(&str, &str)] = &[
-    ("git clone -q https://example.invalid/x.git", "@"),
-    ("git clone https://example.invalid/x.git @/foo", "/"),
-    ("git -C @ clone https://example.invalid/x.git foo", "/"),
-    ("git clone https://example.invalid/x.git @/wt/a/b/c", "/"),
-    ("git clone https://example.invalid/x.git $TMPDIR/foo", "/"),
     ("pnpm install", "@/other"),
     ("pnpm i --frozen-lockfile", "@/other/packages/p"),
     ("cd @/other && pnpm install", "/"),
@@ -118,18 +113,18 @@ const WRONG: &[(&str, &str)] = &[
     ("cargo build --manifest-path @/other/Cargo.toml", "/"),
     ("pnpm install", "@/wt/a/case/deep"),
     ("(cd @/other && pnpm install)", "/Users/_x/app"),
+    (
+        "git clone https://example.invalid/x.git @/foo && cd @/foo && pnpm install",
+        "/",
+    ),
     ("if true; then cd @/other; npm ci; fi", "/Users/_x/app"),
     ("cd @/other\nnpm ci", "/Users/_x/app"),
 ];
 
 const FINE: &[(&str, &str)] = &[
-    ("git clone https://example.invalid/x.git @/wt/foo", "/"),
-    ("git clone https://example.invalid/x.git", "@/wt/a"),
-    ("git clone --bare https://example.invalid/x.git @/foo", "/"),
-    (
-        "git clone https://example.invalid/x.git",
-        "/Users/_x/Repositories",
-    ),
+    // A clone alone holds no dependencies.
+    ("git clone https://example.invalid/x.git @/foo", "/"),
+    ("git clone https://example.invalid/x.git && ls x", "@"),
     ("pnpm install", "@/wt/a"),
     ("pnpm install", "@/wt/a/case"),
     ("cd @/wt/a && composer install", "@/other"),
@@ -208,11 +203,6 @@ fn the_reason_names_the_project_root_and_the_folders_to_use() {
         "{out:?}"
     );
     assert!(p.blocked("pnpm install", &format!("{r}/wt/mono/packages/p/src")));
-    let (out, _) = p.hook("git clone https://example.invalid/x.git 2>&1 | tail -1", r);
-    assert!(
-        out.stdout.contains(&format!("git clone in {r}/x.")),
-        "{out:?}"
-    );
 }
 
 #[test]

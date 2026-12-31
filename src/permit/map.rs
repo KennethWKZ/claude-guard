@@ -71,7 +71,7 @@ impl GithubRule {
     }
 }
 
-/// `[temp_deps]`: the temp folders dependencies and clones may go in (`*` stands for one name), and whether another one
+/// `[temp_deps]`: the temp folders dependencies may go in (`*` stands for one name), and whether another one
 /// is blocked or only logged.
 #[derive(Debug, Clone)]
 pub struct TempDeps {

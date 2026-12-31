@@ -172,16 +172,6 @@ pub(super) fn created_tree(seg: &[String]) -> Option<String> {
     }
 }
 
-/// Where a `git clone` with a working tree run in `dir` puts it: the folder git starts in, and the destination.
-pub(super) fn clone_dest(seg: &[String], dir: &str) -> Option<(String, String)> {
-    let call = parse(seg)?;
-    if call.sub != "clone" || call.rest.iter().any(|w| w == "--bare" || w == "--mirror") {
-        return None;
-    }
-    let base = folders(&call, &[dir.to_string()]).pop()?;
-    Some((base, created_tree(seg)?))
-}
-
 /// `real` (links followed) is a temp folder or in one.
 pub(super) fn is_temp(real: &str) -> bool {
     in_temp(&format!("{}/x", real.trim_end_matches('/')))

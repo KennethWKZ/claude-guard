@@ -1,4 +1,4 @@
-//! Dependency installs and clones in a temp folder outside the ones the person listed in `[temp_deps]`: noted while the
+//! Dependency installs in a temp folder outside the ones the person listed in `[temp_deps]`: noted while the
 //! command is read, and logged or blocked once the setting is known (`permit::temp_deps`). docs/adr/0028.
 
 use super::{KEYWORDS, SEPARATORS, git_rules, home_path, is_assignment, shellvals, wrappers};
@@ -193,7 +193,7 @@ fn project_root(tool: &Tool, dir: &str) -> String {
         .unwrap_or_else(|| dir.to_string())
 }
 
-/// Note what a command (its tokens) installs or clones in a temp folder. One folder is followed, unlike the rules that
+/// Note what a command (its tokens) installs in a temp folder. One folder is followed, unlike the rules that
 /// must not miss one: a `cd` is taken to work, a subshell's ends with it, and after one that can't be read nothing is
 /// noted.
 pub(super) fn note(tokens: &[String], cwd: Option<&str>, vals: &mut shellvals::Values) {
@@ -236,7 +236,7 @@ pub(super) fn note(tokens: &[String], cwd: Option<&str>, vals: &mut shellvals::V
     }
 }
 
-/// `git clone URL 2>&1`: the `2` isn't a folder.
+/// `yarn 2>&1`: the `2` isn't a subcommand.
 fn drop_redirections(seg: &mut Vec<String>) {
     if let Some(at) = seg.iter().position(|w| w.starts_with(['>', '<'])) {
         let fd = at > 0 && seg[at - 1].chars().all(|c| c.is_ascii_digit());
@@ -284,8 +284,6 @@ fn simple(mut seg: Vec<String>, dir: &str, vals: &mut shellvals::Values) {
                 false => d,
             })
             .map(|d| (what, project_root(tool, &d)))
-    } else if let Some((base, dest)) = git_rules::clone_dest(&seg, dir) {
-        at(&base, &dest).map(|d| ("git clone".to_string(), d))
     } else {
         None
     };

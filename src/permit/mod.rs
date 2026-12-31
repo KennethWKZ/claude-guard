@@ -422,7 +422,7 @@ pub fn public_text(
     }
 }
 
-/// Dependencies or a clone in a temp folder outside `[temp_deps]`: blocked, or logged to `log`.
+/// Dependencies in a temp folder outside `[temp_deps]`: blocked, or logged to `log`.
 pub fn temp_deps(
     v: crate::bash::Verdict,
     input: &[u8],
