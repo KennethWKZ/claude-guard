@@ -13,8 +13,9 @@
 //!   blocked here) or `undecided`. Every rule in the cases needs a line, and every line a rule.
 //! - `caught.txt` lists the rows we block today. A row on it that passes fails the test (a regression); a newly
 //!   blocked row fails too, until it's recorded with `CORPUS_BLESS=1 cargo test --test corpus`.
-//! - `home.txt` lists the rows whose verdict comes from a rule that names `/home/`. The others run with `/Users/_test` for
-//!   `/home/test`: macOS mounts `/home` on demand, so 14,000 rows made 21,000 lookups and kept two system services busy.
+//! - `home.txt` lists rows that run as written; the others run with `/Users/_test` for `/home/test`. macOS mounts `/home`
+//!   on demand, so 14,000 rows made 21,000 lookups and kept two system services busy. Breaking a rule that names `/home/`,
+//!   or the one that knows it is kept in `/System/Volumes/Data`, must still fail the test: after changing one, check that.
 //! - Each run writes the miss list, ranked by case count, to `$TMPDIR/claude-guard-corpus-report.md`. It and every
 //!   failure message name rows by `id` only, never the command: some rows are working reverse shells, and endpoint
 //!   antivirus quarantines a file that holds one (fixtures README). Look a command up in `cases.jsonl` by its id.
