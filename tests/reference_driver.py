@@ -13,10 +13,12 @@ Usage: /usr/bin/python3 -I reference_driver.py bash <guard-bash.py>
        /usr/bin/python3 -I reference_driver.py web <web-guard.py>
          in/out as prompt (web-guard.py's own fail-open warning)
 """
+import atexit
 import importlib.util
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import traceback
@@ -26,7 +28,9 @@ spec = importlib.util.spec_from_file_location("hook_reference", ref)
 g = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(g)
 if hasattr(g, "CRASH_LOG"):
-    g.CRASH_LOG = os.path.join(tempfile.mkdtemp(prefix="hook-ref-"), "crash.log")
+    scratch = tempfile.mkdtemp(prefix="hook-ref-")
+    atexit.register(shutil.rmtree, scratch, ignore_errors=True)
+    g.CRASH_LOG = os.path.join(scratch, "crash.log")
 
 
 

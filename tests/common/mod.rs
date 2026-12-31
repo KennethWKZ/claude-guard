@@ -58,7 +58,7 @@ pub fn tmp() -> String {
         .to_string()
 }
 
-/// A fresh empty folder under $TMPDIR.
+/// A fresh empty folder under $TMPDIR, removed when the test program ends.
 pub fn fresh_dir(tag: &str) -> String {
     fresh_dir_in(&tmp(), tag)
 }
@@ -78,7 +78,26 @@ fn fresh_dir_in(base: &str, tag: &str) -> String {
     let d = format!("{base}/claude-guard-{tag}-{}", std::process::id());
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
+    remove_at_exit(&d);
     d
+}
+
+/// At exit, not on drop: some folders sit in a `static`, which is never dropped, and a failed test's go too.
+fn remove_at_exit(dir: &str) {
+    static MADE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    extern "C" fn remove() {
+        for d in MADE.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+    unsafe extern "C" {
+        fn atexit(f: extern "C" fn()) -> std::ffi::c_int;
+    }
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if made.is_empty() {
+        assert_eq!(unsafe { atexit(remove) }, 0);
+    }
+    made.push(dir.to_string());
 }
 
 pub struct Rng(pub u64);
