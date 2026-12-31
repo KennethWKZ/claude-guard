@@ -422,6 +422,47 @@ pub fn public_text(
     }
 }
 
+/// Dependencies or a clone in a temp folder outside `[temp_deps]`: blocked, or logged to `log`.
+pub fn temp_deps(
+    v: crate::bash::Verdict,
+    input: &[u8],
+    found: &[crate::bash::temp_deps::Found],
+    map: Option<&str>,
+    log: Option<&str>,
+) -> crate::bash::Verdict {
+    use crate::bash::{Verdict, temp_deps::REASON};
+    if found.is_empty() || matches!(v, Verdict::Deny { .. } | Verdict::Pip) {
+        return v;
+    }
+    let path = map.map_or_else(|| Options::defaults().map, str::to_string);
+    let map::Load::Ready(map::Map {
+        temp_deps: Some(rule),
+        ..
+    }) = map::load(&path)
+    else {
+        return v;
+    };
+    let Some(hit) = found.iter().find(|f| !rule.allows(&f.folder)) else {
+        return v;
+    };
+    let reason = format!(
+        "{REASON}: {} in {}. Use a folder of this shape instead: {}. A repository's own checkout or .claude/worktrees/<name> is fine too.",
+        hit.what,
+        hit.folder,
+        rule.folders.join(", ").replace('*', "<name>")
+    );
+    if rule.block {
+        return Verdict::Deny {
+            reason: format!("claude-guard bash: {reason}"),
+            crash: false,
+        };
+    }
+    if let Some(log) = log {
+        crate::bash::log_noted(log, input, &reason);
+    }
+    v
+}
+
 pub const PUBLIC_TEXT: &str = "text for a public GitHub page";
 
 /// The map error once per distinct message (a stamp file next to the log), so a broken map doesn't fill the log.

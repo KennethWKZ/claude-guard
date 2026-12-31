@@ -71,6 +71,30 @@ impl GithubRule {
     }
 }
 
+/// `[temp_deps]`: the temp folders dependencies and clones may go in (`*` stands for one name), and whether another one
+/// is blocked or only logged.
+#[derive(Debug, Clone)]
+pub struct TempDeps {
+    pub block: bool,
+    pub folders: Vec<String>,
+}
+
+impl TempDeps {
+    /// `real`: an absolute folder, links followed.
+    pub fn allows(&self, real: &str) -> bool {
+        self.folders.iter().any(|f| {
+            let fixed = f.split("/*").next().unwrap_or_default();
+            let Ok(root) = crate::pyfs::realpath(fixed) else {
+                return false;
+            };
+            let want = format!("{root}{}", &f[fixed.len()..]);
+            let (want, got) = (want.split('/'), real.split('/'));
+            want.clone().count() == got.clone().count()
+                && want.zip(got).all(|(w, g)| w == "*" || w == g)
+        })
+    }
+}
+
 /// `[public_text]`: the check for text posted in public, and the repositories (`owner/repo`, `owner/*`) that aren't.
 #[derive(Debug, Clone)]
 pub struct PublicText {
@@ -101,6 +125,7 @@ pub struct Map {
     /// SSH aliases of github.com (`Host` entries in ~/.ssh/config): only ever from the local file.
     pub github_hosts: Vec<String>,
     pub public: Option<PublicText>,
+    pub temp_deps: Option<Box<TempDeps>>,
 }
 
 #[derive(Debug)]
@@ -184,6 +209,7 @@ struct Part {
     github: Vec<GithubRule>,
     github_hosts: Vec<String>,
     public: Option<PublicText>,
+    temp_deps: Option<Box<TempDeps>>,
 }
 
 /// The team map and the local file merged. The local file only adds: its `prod` and `shared` stack rules go before
@@ -200,6 +226,7 @@ pub fn build(team: &str, local: Option<&str>) -> Result<Map, (bool, String)> {
         github: Vec::new(),
         github_hosts: Vec::new(),
         public: None,
+        temp_deps: None,
     };
     if let Some(local) = local {
         let l = part(local, "environments.local.toml", true).map_err(|e| (true, e))?;
@@ -211,6 +238,7 @@ pub fn build(team: &str, local: Option<&str>) -> Result<Map, (bool, String)> {
         map.github = l.github;
         map.github_hosts = l.github_hosts;
         map.public = l.public;
+        map.temp_deps = l.temp_deps;
         for s in l.stages {
             if !map.stages.contains(&s) {
                 map.stages.push(s);
@@ -231,6 +259,7 @@ fn part(text: &str, file: &str, local: bool) -> Result<Part, String> {
         github: Vec::new(),
         github_hosts: Vec::new(),
         public: None,
+        temp_deps: None,
     };
     let mut schema = None;
     for (k, v) in &doc.root {
@@ -279,6 +308,13 @@ fn part(text: &str, file: &str, local: bool) -> Result<Part, String> {
                 check: check.to_string(),
                 private,
             });
+            continue;
+        }
+        if name == "temp_deps" {
+            if !local {
+                return Err("[temp_deps] can only be set in environments.local.toml".into());
+            }
+            p.temp_deps = Some(Box::new(temp_deps(table)?));
             continue;
         }
         if name == "github_ssh" {
@@ -378,6 +414,31 @@ fn ssm_read(table: &Table, local: bool) -> Result<Vec<String>, String> {
 pub fn prod_word(text: &str) -> bool {
     text.split(|c: char| !c.is_ascii_alphanumeric())
         .any(|w| w.eq_ignore_ascii_case("prod") || w.eq_ignore_ascii_case("production"))
+}
+
+fn temp_deps(table: &Table) -> Result<TempDeps, String> {
+    only_keys(table, &["mode", "folders"])?;
+    let block = match get_str(table, "mode")? {
+        None | Some("log") => false,
+        Some("block") => true,
+        Some(_) => return Err("temp_deps.mode must be \"log\" or \"block\"".into()),
+    };
+    let folders = match table.iter().find(|(k, _)| k == "folders") {
+        Some((_, v)) => strings(v, "temp_deps.folders")?,
+        None => Vec::new(),
+    };
+    let fits = |f: &String| {
+        f.starts_with('/')
+            && f[1..].split('/').all(|c| {
+                !matches!(c, "" | "." | "..") && (c == "*" || !c.contains(['*', '?', '[', '{']))
+            })
+    };
+    if folders.is_empty() || !folders.iter().all(fits) {
+        return Err(
+            "temp_deps.folders must list absolute folders, with * only for one whole name".into(),
+        );
+    }
+    Ok(TempDeps { block, folders })
 }
 
 fn strings(v: &Value, what: &str) -> Result<Vec<String>, String> {

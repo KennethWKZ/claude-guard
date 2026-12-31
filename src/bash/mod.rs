@@ -151,6 +151,7 @@ mod shell_options;
 mod shellvals;
 mod skills_cli;
 mod ssm;
+pub mod temp_deps;
 mod unseen;
 mod values;
 mod waiter;
@@ -4741,6 +4742,11 @@ fn check_mode(
     // with every rule once the whole command has passed: a command the Python guard blocked keeps its verdict and
     // reason.
     let raw_segs = raw_segments(&raw);
+    if lines && depth == 0 && !ssm::server_mode() {
+        let mut no_files = |_: &str| scripts::Script::Skip;
+        let mut vals = shellvals::Values::new(&command, whole, &[], &mut no_files);
+        temp_deps::note(&raw, cwd_str(cwd), &mut vals);
+    }
     // Variables set in the command (`c='sudo ls'; bash -c "$c"`): the command once more with their values in,
     // checked without expanding again (newline pass).
     let expanded = if lines && expand {
@@ -6034,6 +6040,8 @@ pub fn rule_of(reason: &str) -> &'static str {
         "rust-anything"
     } else if r.starts_with(skills_cli::REASON) {
         "skills-cli"
+    } else if r.starts_with(temp_deps::REASON) {
+        "temp-deps"
     } else if r.starts_with("zsh reads ") {
         "zsh-modifier"
     } else if r.starts_with("claude-guard bash crashed") || r.starts_with("guard-bash crashed") {
@@ -6087,6 +6095,7 @@ pub(crate) fn readings(command: &str) -> Vec<String> {
 
 /// The verdict for one hook input (raw stdin bytes). Never panics: a panic inside the check is a crash.
 pub fn decide(input: &[u8], crash_log: &str) -> Verdict {
+    temp_deps::reset();
     quiet_panic::guarded(|| decide_every_reading(input, crash_log)).unwrap_or_else(|()| {
         let e = quiet_panic::panic_error();
         log_crash(crash_log, "readings", &e);
@@ -6293,6 +6302,15 @@ pub fn log_verdict(path: &str, input: &[u8], v: &Verdict) {
         Verdict::Deny { crash: true, .. } => ("crash", None),
         Verdict::Deny { .. } | Verdict::Pip => ("block", None),
     };
+    log_line(path, input, verdict, v.rule(), reason);
+}
+
+/// A line for something the person asked only to have logged (`[temp_deps]` with `mode = "log"`).
+pub fn log_noted(path: &str, input: &[u8], reason: &str) {
+    log_line(path, input, "log", rule_of(reason), Some(reason));
+}
+
+fn log_line(path: &str, input: &[u8], verdict: &str, rule: &str, reason: Option<&str>) {
     let payload = hookio::parse(input).unwrap_or(Value::Null);
     let field = |k: &str| {
         payload
@@ -6315,7 +6333,7 @@ pub fn log_verdict(path: &str, input: &[u8], v: &Verdict) {
         line.insert("agent_id".into(), agent.into());
     }
     line.insert("verdict".into(), verdict.into());
-    line.insert("rule".into(), v.rule().into());
+    line.insert("rule".into(), rule.into());
     match reason {
         Some(r) => {
             let r = r.strip_prefix("claude-guard bash: ").unwrap_or(r);

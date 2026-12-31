@@ -430,19 +430,22 @@ fn main() {
                 permit::use_map(map);
             }
             let v = bash::decide(&input, &crash_log);
+            let temp = bash::temp_deps::found();
+            let default =
+                (crash_log == bash::default_crash_log()).then(|| bash::default_log(&crash_log));
+            let log = log.unwrap_or(default);
             // As installed, or with a map named: the test suites must not read the person's own.
             let v = if map.is_some() || crash_log == bash::default_crash_log() {
                 quiet_panic::guarded(|| {
                     let v = permit::settled(v.clone(), &input, map.as_deref(), &crash_log);
-                    permit::public_text(v, &input, map.as_deref())
+                    let v = permit::public_text(v, &input, map.as_deref());
+                    permit::temp_deps(v, &input, &temp, map.as_deref(), log.as_deref())
                 })
                 .unwrap_or(v)
             } else {
                 v
             };
-            let default =
-                (crash_log == bash::default_crash_log()).then(|| bash::default_log(&crash_log));
-            if let Some(path) = log.unwrap_or(default) {
+            if let Some(path) = log {
                 bash::log_verdict(&path, &input, &v);
             }
             // As installed only: the test suites pass --crash-log and must not read whether the person is away.

@@ -120,7 +120,7 @@ use them. To check it works, ask Claude Code to run `grep -r x .`: the Bash guar
 | `~/.config/claude-guard/blocked-terms.txt` | `prompt`, `web pre` | Names to watch for (customers, projects): one per line, `#` starts a comment, matched in any case as whole words. Optional |
 | `~/.config/claude-guard/url-policy.json` | `web pre` | Your own `allow_hosts`, `block_hosts` and `warn_hosts` lists on top of the built-in ones. Optional |
 | `~/.config/claude-guard/environments.toml` | `permit` | Which stacks, wrapper-script arguments and Serverless stages are non-prod (see [`claude-guard permit`](#claude-guard-permit)). Read from the home folder in the user database, not `$HOME`. Without it `permit` is off and logs nothing |
-| `~/.config/claude-guard/environments.local.toml` | `permit` | Your own additions to that map, read after it; it can only add rules |
+| `~/.config/claude-guard/environments.local.toml` | `permit`, `bash` | Your own additions to that map, read after it; it can only add rules. `[public_text]` and `[temp_deps]` are read by `bash` |
 | `<repo>/.claude/repo-guard.json` | `repo pre-bash`, `repo pre-edit`, `repo edit-lock`, `repo post-read` | That repo's rules and wording (version 1): `error_log`; under `pre_bash.logs_insights` the `guard_module` name and the `raw_cli_reason`, `script_reason` (`{path}`), `inline_reason` and `block_message` (`{why}`) texts; for the shared-tree guard `repo_label`, `locked_dirs`, `output_dirs` and the `pre_bash.git` (`block_message` with `{op}` `{message}` `{advice}`, per-operation `messages` and `advice`, defaults, `saved_prune_message`), `shell_writes`, `interpreter_writes` and `write_ledger` (`dir`, `override_env`) sections. Each rule set is on when its section is there. For `repo post-read`, `post_read`: `tracked_dirs`, `untracked_dirs`, `generated`, `record_dir`, `layer_suffixes`, `entity_command` (`runner`, `command`, `schema_dir`, `folder_key`), `read_only_runner_commands` and the `messages` (`changed_elsewhere` and `during_command` with `{files}`, `stale`). For `repo pre-edit`, `pre_edit.rules`: an ordered list of `patterns` (Python regexes) and a `reason` (`{path}`). For `repo edit-lock`, `locked_dirs` and `edit_lock`: `lock_dir`, `skip_dirs`, `ledger_dir`, `tools`, `lease_seconds`, `wait_seconds`, optional `wait_env`, `empty_stale_seconds`, `guard_stale_seconds`, `blocked` (`{holder}` `{lock}`), `holder_lease`, `holder_pid` (`{pid}`) and `holder_unknown`; with a `post_read` section it also writes the session's record. Found through `CLAUDE_PROJECT_DIR`; missing or invalid, the hook allows and says so in a `systemMessage` |
 
 Logs go to `~/.local/state/claude-guard/` (owner-only files; `husky.log` and `bash-crash.log` rotate to `<log>.1` at
@@ -129,7 +129,7 @@ and rotate at 5 MB):
 
 | Log | Holds |
 | --- | --- |
-| `bash.log` | one JSON line per Bash ask or block: time, session id, folder, verdict, rule. An ask also keeps the reason and the command, with Malaysian IC numbers, known secret patterns and long key-like tokens masked, an `aws ssm send-command` payload cut to its first line and the instance ids, at most 300 characters; a block keeps only the command's SHA-256. Always on; `bash --log F` moves it, `--no-log` turns it off |
+| `bash.log` | one JSON line per Bash ask or block: time, session id, folder, verdict, rule. An ask also keeps the reason and the command, with Malaysian IC numbers, known secret patterns and long key-like tokens masked, an `aws ssm send-command` payload cut to its first line and the instance ids, at most 300 characters; a block keeps only the command's SHA-256. What `[temp_deps]` only logs has the verdict `log`, kept like an ask. Always on; `bash --log F` moves it, `--no-log` turns it off |
 | `web.log` | scheme, host and path of URLs denied or warned about (never query strings or page text), and DNS responder hits |
 | `allow-name.log` | one line per prompt that went through with a watched name: time, session id, folder; never the name |
 | `permit.log` | one JSON line per `permit` decision: time, session id, folder, outcome (`allow` or `prompt`), the reason, and for an allow the map rule and target; the command masked as in `bash.log`, or only its SHA-256 when it holds a secret-looking value or claude-guard bash would ask or block it. An invalid map is logged once (`outcome` `off`) until the error changes |
@@ -739,6 +739,21 @@ private = ["you/secret-repo", "your-company/*"]
 Refused text blocks the command with what the check printed. So does text the hook can't read (a variable, or a file the
 same command writes), with the form to use: `--body-file`, in a second command. If the check doesn't run, you are asked.
 `gh api`, `--fill` and posts made from code aren't read.
+
+**Dependencies in temp folders.** Off unless you set it. If your virus scanner skips dependency folders only in some temp
+folders, list those in `environments.local.toml`, `*` standing for one name:
+
+```toml
+[temp_deps]
+mode = "log"                       # or "block"; "log" when left out
+folders = ["/tmp/scratch/*", "/tmp/scratch/*/*"]
+```
+
+A `git clone`, a dependency install (npm, pnpm, yarn, bun, composer, uv, `python -m venv`) or a cargo build in any other
+temp folder then gets a `log` line in `bash.log`, or is blocked with the folders to use. Your repositories and their
+`.claude/worktrees/` are never judged, and installs inside a script aren't seen
+([0028](docs/adr/0028-dependencies-in-temp-go-where-you-say.md)). To list what was logged:
+`jq -r 'select(.verdict == "log") | [.time, .reason] | @tsv' ~/.local/state/claude-guard/bash.log`.
 
 ### `claude-guard away`
 
