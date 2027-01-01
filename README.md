@@ -428,8 +428,10 @@ starts. A `WorktreeCreate` hook replaces Claude Code's own worktree creation, an
 - a `pnpm-lock.yaml`: `pnpm install --frozen-lockfile --prefer-offline`. A `composer.lock`: the main checkout's
   `vendor/` cloned (copy-on-write, so it takes no space until a file changes), then
   `composer install --no-scripts --prefer-dist`, and in a Laravel app `bootstrap/cache/{packages,services}.php`
-  cleared and `php artisan package:discover`. Installs run under `nice`, one at a time per repository, for at most
-  5 minutes each, with their output on stderr.
+  cleared and `php artisan package:discover`. A linked `node_modules` or `vendor` the install would write to becomes
+  a real folder first, so the main checkout's stays as it was
+  ([0029](docs/adr/0029-installs-never-go-through-a-link.md)). Installs run under `nice`, one at a time per
+  repository, for at most 5 minutes each, with their output on stderr.
 
 It prints the path as the only stdout line. A worktree it can't create exits 1 and leaves no folder or new branch behind. Setup problems fail open: a line on
 stderr and in `~/.local/state/claude-guard/worktree.log`, and the worktree is still returned.

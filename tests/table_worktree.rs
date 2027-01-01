@@ -643,6 +643,173 @@ fn pnpm_repo_runs_frozen_install_with_output_on_stderr() {
     assert_eq!(calls, "pnpm install --frozen-lockfile --prefer-offline\n");
 }
 
+/// Replace a fake installer with one that logs its call, then runs `body` in the folder it was started in.
+fn installer(r: &Repo, tool: &str, body: &str) {
+    fs::write(
+        format!("{}/{tool}", r.bin),
+        format!(
+            "#!/bin/sh\necho \"{tool} $*\" >> {}/calls\n{body}\n",
+            r.root
+        ),
+    )
+    .unwrap();
+}
+
+/// Writes into the dependency folders of the root and the workspace package `web`, as pnpm does.
+const PNPM_WRITES: &str =
+    "for d in node_modules web/node_modules; do mkdir -p $d && echo worktree > $d/owner; done";
+
+/// A pnpm workspace (root and `web`) beside `api`, a project of its own with its own lockfile. The main checkout has
+/// all three `node_modules` installed and links them into worktrees.
+fn linked_pnpm_repo(tag: &str) -> Repo {
+    let r = repo(tag);
+    for d in ["web", "api"] {
+        fs::create_dir_all(format!("{}/{d}", r.main)).unwrap();
+        fs::write(format!("{}/{d}/package.json", r.main), "{}\n").unwrap();
+    }
+    for lock in ["pnpm-lock.yaml", "api/pnpm-lock.yaml"] {
+        fs::write(format!("{}/{lock}", r.main), "lockfileVersion: '9.0'\n").unwrap();
+    }
+    git(&r.main, &["add", "-A"]);
+    git(&r.main, &["commit", "-qm", "workspace"]);
+    for d in LINKED {
+        fs::create_dir_all(format!("{}/{d}", r.main)).unwrap();
+        fs::write(format!("{}/{d}/owner", r.main), "main\n").unwrap();
+    }
+    fs::write(
+        &r.settings,
+        r#"{"worktree":{"baseRef":"head","symlinkDirectories":["node_modules","web/node_modules/","api/node_modules"]}}"#,
+    )
+    .unwrap();
+    installer(&r, "pnpm", PNPM_WRITES);
+    r
+}
+
+const LINKED: [&str; 3] = ["node_modules", "web/node_modules", "api/node_modules"];
+
+fn owner(checkout: &str, d: &str) -> String {
+    fs::read_to_string(format!("{checkout}/{d}/owner")).unwrap_or_default()
+}
+
+fn is_link(p: &str) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+#[test]
+fn pnpm_install_never_writes_through_a_linked_node_modules() {
+    let r = linked_pnpm_repo("pnpm-linked");
+    let dir = format!("{}/.claude/worktrees/l", r.main);
+    let o = create(&r, "l", true);
+    assert_eq!(o.code, 0, "{o:?}");
+    for d in LINKED {
+        assert_eq!(
+            owner(&r.main, d),
+            "main\n",
+            "the main checkout's {d} changed"
+        );
+    }
+    for d in ["node_modules", "web/node_modules"] {
+        assert!(!is_link(&format!("{dir}/{d}")), "{d} is still a link");
+        assert_eq!(owner(&dir, d), "worktree\n", "{d}");
+    }
+    // The install doesn't cover `api`, so it keeps its link.
+    assert!(is_link(&format!("{dir}/api/node_modules")));
+    assert_eq!(owner(&dir, "api/node_modules"), "main\n");
+    let o = remove(&r, &dir);
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(!Path::new(&dir).exists());
+    for d in LINKED {
+        assert_eq!(owner(&r.main, d), "main\n", "removing changed {d}");
+    }
+}
+
+#[test]
+fn without_an_install_linked_node_modules_stay_linked() {
+    let r = linked_pnpm_repo("pnpm-linked-no-deps");
+    let o = create(&r, "n", false);
+    assert_eq!(o.code, 0, "{o:?}");
+    for d in LINKED {
+        assert!(
+            is_link(&format!("{}/.claude/worktrees/n/{d}", r.main)),
+            "{d}"
+        );
+    }
+    assert!(!Path::new(&format!("{}/calls", r.root)).exists());
+}
+
+#[test]
+fn a_failed_pnpm_install_leaves_no_link_to_install_through_later() {
+    let r = linked_pnpm_repo("pnpm-linked-fails");
+    installer(&r, "pnpm", "exit 1");
+    let o = create(&r, "x", true);
+    assert_eq!(o.code, 0, "{o:?}");
+    for d in LINKED {
+        let p = format!("{}/.claude/worktrees/x/{d}", r.main);
+        assert!(fs::symlink_metadata(&p).is_err(), "{p} exists");
+        assert_eq!(owner(&r.main, d), "main\n");
+        assert!(
+            o.stderr.contains(&format!("{d} is missing")),
+            "{}",
+            o.stderr
+        );
+    }
+    assert!(o.stderr.contains("pnpm install: exited"), "{}", o.stderr);
+}
+
+#[test]
+fn no_install_through_a_link_the_branch_tracks_to_a_folder_outside_the_worktree() {
+    let r = repo("pnpm-tracked-link");
+    let shared = format!("{}/shared", r.root);
+    fs::create_dir_all(&shared).unwrap();
+    fs::write(
+        format!("{}/pnpm-lock.yaml", r.main),
+        "lockfileVersion: '9.0'\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&shared, format!("{}/node_modules", r.main)).unwrap();
+    git(&r.main, &["add", "-A"]);
+    git(&r.main, &["commit", "-qm", "tracked link"]);
+    fs::write(&r.settings, r#"{"worktree":{"baseRef":"head"}}"#).unwrap();
+    installer(&r, "pnpm", PNPM_WRITES);
+    let o = create(&r, "t", true);
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(!Path::new(&format!("{shared}/owner")).exists());
+    assert!(o.stderr.contains("pnpm install: not run"), "{}", o.stderr);
+}
+
+#[test]
+fn composer_install_never_writes_through_a_linked_vendor() {
+    let r = repo("composer-linked");
+    let m = &r.main;
+    fs::write(format!("{m}/composer.lock"), "{}\n").unwrap();
+    git(m, &["add", "-A"]);
+    git(m, &["commit", "-qm", "php app"]);
+    fs::create_dir_all(format!("{m}/vendor")).unwrap();
+    fs::write(format!("{m}/vendor/owner"), "main\n").unwrap();
+    fs::write(format!("{m}/vendor/cloned"), "yes\n").unwrap();
+    fs::write(
+        &r.settings,
+        r#"{"worktree":{"baseRef":"head","symlinkDirectories":["vendor"]}}"#,
+    )
+    .unwrap();
+    installer(
+        &r,
+        "composer",
+        "mkdir -p vendor && echo worktree > vendor/owner",
+    );
+    let dir = format!("{m}/.claude/worktrees/v");
+    let o = create(&r, "v", true);
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(
+        owner(m, "vendor"),
+        "main\n",
+        "the main checkout's vendor changed"
+    );
+    assert!(!is_link(&format!("{dir}/vendor")));
+    assert_eq!(owner(&dir, "vendor"), "worktree\n");
+    assert!(Path::new(&format!("{dir}/vendor/cloned")).exists());
+}
+
 #[test]
 fn composer_repo_clones_vendor_then_installs_and_discovers() {
     let r = repo("composer");

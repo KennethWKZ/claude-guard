@@ -521,7 +521,7 @@ fn setup(main: &str, dir: &str, settings: &Settings, opts: &Options) -> Vec<Stri
         warnings.push(format!("husky hooks: {e}"));
     }
     if !opts.no_deps {
-        install_deps(main, dir, &mut warnings);
+        install_deps(main, dir, &settings.symlinks, &mut warnings);
     }
     warnings
 }
@@ -646,7 +646,55 @@ fn worktree_include(main: &str, dir: &str) -> R<()> {
     }
 }
 
-fn install_deps(main: &str, dir: &str, warnings: &mut Vec<String>) {
+/// Run `install` with the links in `links` (main checkout folders it could write to) taken out of worktree `dir`, so it
+/// builds real folders there. A link the install made no folder for belongs to another project and comes back; after
+/// a failed install none does, since a later install by hand would go through it
+/// (docs/adr/0029-installs-never-go-through-a-link.md).
+fn install_unlinked(
+    main: &str,
+    dir: &str,
+    folder: &str,
+    links: &[&str],
+    install: impl FnOnce() -> R<()>,
+) -> R<()> {
+    let mut taken = Vec::new();
+    for l in links.iter().filter(|l| own_link(main, dir, l)) {
+        fs::remove_file(format!("{dir}/{l}"))
+            .map_err(|e| format!("not run: {l} links to the main checkout: {e}"))?;
+        taken.push(l);
+    }
+    let target = format!("{dir}/{folder}");
+    if Path::new(&target).is_symlink() && !resolves_inside(&target, dir) {
+        return Err(format!("not run: {folder} links out of the worktree"));
+    }
+    let result = install();
+    let mut problems: Vec<String> = result.as_ref().err().cloned().into_iter().collect();
+    for l in taken {
+        let path = format!("{dir}/{l}");
+        if Path::new(&path).symlink_metadata().is_ok() {
+            continue;
+        }
+        if result.is_err() {
+            problems.push(format!("{l} is missing"));
+        } else if let Err(e) = std::os::unix::fs::symlink(format!("{main}/{l}"), &path) {
+            problems.push(format!("{l}: {e}"));
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
+fn resolves_inside(path: &str, dir: &str) -> bool {
+    match (fs::canonicalize(path), fs::canonicalize(dir)) {
+        (Ok(p), Ok(d)) => p.starts_with(d),
+        _ => false,
+    }
+}
+
+fn install_deps(main: &str, dir: &str, symlinks: &[String], warnings: &mut Vec<String>) {
     let has = |f: &str| Path::new(&format!("{dir}/{f}")).is_file();
     if !has("pnpm-lock.yaml") && !has("composer.lock") {
         return;
@@ -659,44 +707,57 @@ fn install_deps(main: &str, dir: &str, warnings: &mut Vec<String>) {
             None
         }
     };
+    let symlinks = symlinks.iter().map(|l| l.trim_end_matches('/'));
     if has("pnpm-lock.yaml") {
-        let r = run_logged(
-            dir,
-            &[
-                "nice",
-                "-n",
-                NICE,
-                "pnpm",
-                "install",
-                "--frozen-lockfile",
-                "--prefer-offline",
-            ],
-        );
+        // Any workspace package can have its own node_modules.
+        let links: Vec<&str> = symlinks
+            .clone()
+            .filter(|l| l.split('/').any(|c| c == "node_modules"))
+            .collect();
+        let r = install_unlinked(main, dir, "node_modules", &links, || {
+            run_logged(
+                dir,
+                &[
+                    "nice",
+                    "-n",
+                    NICE,
+                    "pnpm",
+                    "install",
+                    "--frozen-lockfile",
+                    "--prefer-offline",
+                ],
+            )
+        });
         if let Err(e) = r {
             warnings.push(format!("pnpm install: {e}"));
         }
     }
     if has("composer.lock") {
-        let (src, dst) = (format!("{main}/vendor"), format!("{dir}/vendor"));
-        if Path::new(&src).is_dir() && Path::new(&dst).symlink_metadata().is_err() {
-            if let Err(e) = clone_path(&src, &dst) {
-                warnings.push(format!("vendor clone: {e}; composer installs it in full"));
+        let links: Vec<&str> = symlinks
+            .filter(|l| l.split('/').next() == Some("vendor"))
+            .collect();
+        let r = install_unlinked(main, dir, "vendor", &links, || {
+            let (src, dst) = (format!("{main}/vendor"), format!("{dir}/vendor"));
+            if Path::new(&src).is_dir() && Path::new(&dst).symlink_metadata().is_err() {
+                if let Err(e) = clone_path(&src, &dst) {
+                    warnings.push(format!("vendor clone: {e}; composer installs it in full"));
+                }
             }
-        }
-        let r = run_logged(
-            dir,
-            &[
-                "nice",
-                "-n",
-                NICE,
-                "composer",
-                "install",
-                "--no-scripts",
-                "--prefer-dist",
-                "--no-interaction",
-                "--no-progress",
-            ],
-        );
+            run_logged(
+                dir,
+                &[
+                    "nice",
+                    "-n",
+                    NICE,
+                    "composer",
+                    "install",
+                    "--no-scripts",
+                    "--prefer-dist",
+                    "--no-interaction",
+                    "--no-progress",
+                ],
+            )
+        });
         match r {
             Err(e) => warnings.push(format!("composer install: {e}")),
             Ok(()) if has("artisan") => {
