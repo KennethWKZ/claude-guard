@@ -2054,6 +2054,19 @@ pub(super) const REBUILDABLE: [&str; 9] = [
 /// must be safe from each; with none to resolve against it is unsafe. Unexpanded variables (`"$dir"`), substitutions
 /// (`$(mktemp -d)/x`) and find's `{}` stay unchecked, as before.
 fn delete_target_unsafe(arg: &str, cwd: &Cwd, cds: &[String]) -> Result<bool, Crash> {
+    // `{/tmp/a,/srv/b}` is two targets, each with a folder of its own (Rust only).
+    if arg.contains('{') {
+        const MOST: usize = 256;
+        let chars: Vec<char> = arg.chars().collect();
+        let each = expand_braces(&chars, MOST, 0)?;
+        if each.len() > 1 {
+            let mut bad = each.len() >= MOST;
+            for a in &each {
+                bad = bad || delete_target_unsafe(&s(a), cwd, cds)?;
+            }
+            return Ok(bad);
+        }
+    }
     // `$PWD` is the folder the command runs in (Rust only).
     let arg = match ["$PWD", "${PWD}"].iter().find_map(|v| {
         arg.strip_prefix(v)
@@ -4545,6 +4558,31 @@ fn deadline_reason() -> String {
 }
 
 thread_local! {
+    /// The text being checked may hold words of the next line (`JoinedLines`).
+    static JOINED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What a command runs (`timeout 5 rm -rf /tmp/x`) is built from its words, so when those may be the next line's, so may
+/// the words of what it runs: docs/adr/0023-words-of-the-next-line.md
+struct JoinedLines(bool);
+
+impl JoinedLines {
+    fn inside() -> bool {
+        JOINED.with(std::cell::Cell::get)
+    }
+
+    fn enter(joined: bool) -> Self {
+        Self(JOINED.with(|j| j.replace(joined)))
+    }
+}
+
+impl Drop for JoinedLines {
+    fn drop(&mut self) {
+        JOINED.with(|j| j.set(self.0));
+    }
+}
+
+thread_local! {
     /// The next check reads one of `every_reading`'s texts, whose other readings are checked beside it.
     static WRITTEN_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The time spent on texts with arguments filled in (`OwnLimit`).
@@ -5016,7 +5054,8 @@ fn check_mode(
     // The first pass joins the lines, so the next one's words look like this command's. A rule on a command's own arguments
     // waits for the second pass: docs/adr/0023-words-of-the-next-line.md
     let reads_lines = lines || lex_lines(&command).is_err();
-    let own_words = reads_lines || !command.contains('\n');
+    let own_words = reads_lines || (!command.contains('\n') && !JoinedLines::inside());
+    let _joined = JoinedLines::enter(!own_words);
     let segs_seps = segs.clone();
     for (k, (seg, _)) in segs.into_iter().enumerate() {
         if past_deadline() {
@@ -5077,7 +5116,7 @@ fn check_mode(
                 block!(r);
             }
         }
-        if verb == "rm" {
+        if own_words && verb == "rm" {
             let flags: Vec<&String> = args.iter().filter(|a| a.starts_with('-')).collect();
             let short: String = flags
                 .iter()
@@ -5204,7 +5243,7 @@ fn check_mode(
                 }
             }
         }
-        if let Some(r) = git_rules::push_block(&seg) {
+        if let Some(r) = git_rules::push_block(&seg).filter(|_| own_words) {
             block!(r);
         }
         if own_words
@@ -5333,15 +5372,17 @@ fn check_mode(
     }
     // Rust only: `… | xargs rm -rf` on input the guard can't see, and recursive changes to system folders
     // (`deletes`); what an xargs runs with input it can see is checked with the nested commands.
-    if piped.iter().any(|(s, _)| pyfs::basename(&s[0]) == "xargs") {
+    if own_words && piped.iter().any(|(s, _)| pyfs::basename(&s[0]) == "xargs") {
         let (lines, block) = deletes::xargs_commands(&piped, cwd, &cds)?;
         if let Some(r) = block {
             block!(r);
         }
         nested.extend(lines.into_iter().map(|l| (l, None)));
     }
-    if let Some(r) = deletes::system_files_reason(&segs_seps, cwd, &cds)? {
-        block!(r);
+    if own_words {
+        if let Some(r) = deletes::system_files_reason(&segs_seps, cwd, &cds)? {
+            block!(r);
+        }
     }
     // Rust only: key and credential files, and commands that print an auth token (`key_files`).
     if let Some(r) = key_files::key_file_reason(&segs_seps, &command, cwd, &cds, depth)? {
@@ -5545,7 +5586,7 @@ fn check_mode(
             note_ask(r);
         }
         // A push to a deploy branch or a tag asks; deleting a protected branch blocks.
-        if !ssm::server_mode() {
+        if own_words && !ssm::server_mode() {
             let switches = segs_seps[..k].iter().any(|(s, _)| {
                 s.first().is_some_and(|v| pyfs::basename(v) == "git")
                     && s.iter().any(|w| {

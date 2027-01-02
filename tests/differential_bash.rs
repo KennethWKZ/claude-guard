@@ -1464,6 +1464,28 @@ fn known_difference(
             return Some("next-line-words");
         }
     }
+    // The same for a push and a delete. It passes only when no line holds both the push and a forcing option, or the delete
+    // and a target Python named.
+    let command = input_command(input).replace("\\\n", " ");
+    if command.contains('\n') {
+        let forced = "git push --force is blocked";
+        if reference.stdout.contains(forced) && !rust.stdout.contains(forced) {
+            let on_one_line = rx(r"(?m)\bpush\b.*\s(?:-\S*f|--mirror|['\x22]?\+)");
+            if !on_one_line.is_match(&command) {
+                return Some("next-line-words");
+            }
+        }
+        let deleted = "recursive force delete outside temp dirs (";
+        if let Some((_, rest)) = reference.stdout.split_once(deleted) {
+            let named = rest.split("). Move it").next().unwrap_or("");
+            let on_one_line = command
+                .lines()
+                .any(|l| rx(r"\brm\b").is_match(l) && named.split(", ").any(|t| l.contains(t)));
+            if !rust.stdout.contains(deleted) && !on_one_line {
+                return Some("next-line-words");
+            }
+        }
+    }
     // Python took a `#` inside a word for a comment and read nothing after it (docs/adr/0017-a-comment-starts-a-word.md).
     if reference.stdout.trim().is_empty()
         && !rust.stdout.is_empty()

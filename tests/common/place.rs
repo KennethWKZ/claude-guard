@@ -32,8 +32,18 @@ impl Place {
 
     /// The answer with `first` ahead of the other folders in PATH.
     pub fn answer_with_path(&self, command: &str, first: &str) -> String {
+        self.answer_from(command, first, &self.0)
+    }
+
+    /// The answer in `folder`, which needn't exist.
+    #[allow(dead_code)]
+    pub fn answer_in(&self, command: &str, folder: &str) -> String {
+        self.answer_from(command, "/nowhere", folder)
+    }
+
+    fn answer_from(&self, command: &str, first: &str, folder: &str) -> String {
         let path = std::env::var("PATH").unwrap_or_default();
-        let input = json!({"session_id": "s", "cwd": self.0, "hook_event_name": "PreToolUse",
+        let input = json!({"session_id": "s", "cwd": folder, "hook_event_name": "PreToolUse",
             "permission_mode": "bypassPermissions", "tool_name": "Bash", "tool_input": {"command": command}});
         let mut child = Command::new(BIN)
             .args(["bash", "--no-log"])
