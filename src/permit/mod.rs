@@ -8,6 +8,7 @@
 //!   claude-guard permit --dry-run --command CMD --cwd DIR [--map F] [--crash-log F]   (never writes the log)
 
 pub(crate) mod command;
+mod deploy;
 pub mod github;
 pub mod map;
 mod public;
@@ -204,11 +205,14 @@ fn decide_command(command: &str, cwd: &str, input: &[u8], opts: &Options) -> Out
     let found = match command::analyse(&mut ctx, command, std::path::Path::new(cwd)) {
         Ok(f) => f,
         Err(e) => {
+            let listed = listed_deploys(command, cwd, input, &map, opts);
+            if let Ok(found) = listed {
+                return allowed("listed deploy scripts, from a current checkout", &found);
+            }
             return match github_writes(command, cwd, input, &map, opts) {
                 Ok(found) => allowed("GitHub writes the map lets through", &found),
-                // The command is about something else: the first reason says more.
-                Err(None) => Outcome::prompt(e),
-                Err(Some(why)) => Outcome::prompt(why),
+                // About a listed deploy, else a GitHub write, else something the first reason says more about.
+                Err(why) => Outcome::prompt(listed.err().flatten().or(why).unwrap_or(e)),
             };
         }
     };
@@ -271,6 +275,43 @@ fn github_writes(
     opts: &Options,
 ) -> Result<Vec<command::Found>, Option<String>> {
     let settled = github::settle(map, command, cwd, is_subagent(input))?;
+    nothing_else_asks(
+        "GitHub write",
+        &settled.rest,
+        command,
+        cwd,
+        input,
+        map,
+        opts,
+    )?;
+    Ok(settled.found)
+}
+
+/// The deploys behind a permission dialog, when each is a script the map lists and proves, nothing else in the command
+/// would have asked, and the checkout is clean and current. Err as in `github_writes`.
+fn listed_deploys(
+    command: &str,
+    cwd: &str,
+    input: &[u8],
+    map: &map::Map,
+    opts: &Options,
+) -> Result<Vec<command::Found>, Option<String>> {
+    let (settled, checkout) = deploy::settle(map, command, cwd)?;
+    nothing_else_asks("deploy", &settled.rest, command, cwd, input, map, opts)?;
+    deploy::current(&checkout).map_err(Some)?;
+    Ok(settled.found)
+}
+
+/// Whether the dialog was only about the `what` taken out of the command to leave `rest`.
+fn nothing_else_asks(
+    what: &str,
+    rest: &str,
+    command: &str,
+    cwd: &str,
+    input: &[u8],
+    map: &map::Map,
+    opts: &Options,
+) -> Result<(), Option<String>> {
     let no = |why: &str| Some(why.to_string());
     if crate::away::on() {
         return Err(no("the person is away, so only the pushes they named run"));
@@ -278,9 +319,9 @@ fn github_writes(
     let mode = hookio::parse(input)
         .and_then(|v| Some(v.get("permission_mode")?.as_str()? == "bypassPermissions"));
     if mode != Some(true) {
-        return Err(no(
-            "a GitHub write, but the session isn't in bypassPermissions mode",
-        ));
+        return Err(Some(format!(
+            "a {what}, but the session isn't in bypassPermissions mode"
+        )));
     }
     let v = crate::bash::decide(input, &opts.crash_log);
     // A subagent's ask comes as a block: that one is what the entries answer.
@@ -288,11 +329,11 @@ fn github_writes(
     {
         return Err(no("claude-guard bash would not let it through"));
     }
-    let rest = with_command(input, &settled.rest).ok_or_else(|| no("input isn't a JSON object"))?;
-    let v = crate::bash::decide(&rest, &opts.crash_log);
+    let left = with_command(input, rest).ok_or_else(|| no("input isn't a JSON object"))?;
+    let v = crate::bash::decide(&left, &opts.crash_log);
     if v != crate::bash::Verdict::Allow {
         return Err(Some(format!(
-            "besides the GitHub write, claude-guard bash would stop it ({})",
+            "besides the {what}, claude-guard bash would stop it ({})",
             v.rule()
         )));
     }
@@ -303,10 +344,10 @@ fn github_writes(
         .settings
         .clone()
         .unwrap_or_else(|| github::settings_files(cwd));
-    match crate::asks::rule_for(&files, &settled.rest) {
-        Ok(None) => Ok(settled.found),
+    match crate::asks::rule_for(&files, rest) {
+        Ok(None) => Ok(()),
         Ok(Some(r)) => Err(Some(format!(
-            "besides the GitHub write, the ask rule {r} matches"
+            "besides the {what}, the ask rule {r} matches"
         ))),
         Err(e) => Err(Some(e)),
     }
@@ -371,6 +412,59 @@ pub fn settled(
             crash: false,
         },
         Err(_) => v,
+    }
+}
+
+/// How the block of a listed deploy in the wrong shape starts.
+pub const OWN_COMMAND: &str = "nothing ran: a listed deploy goes in a command of its own";
+
+/// For the bash hook: `v`, or a block with the command to send instead when the command runs a listed deploy in a shape
+/// permit doesn't approve. The agent sends that one, and no dialog shows. In any doubt `v`, so the person is asked.
+pub fn deploy_shape(
+    v: crate::bash::Verdict,
+    input: &[u8],
+    map: Option<&str>,
+) -> crate::bash::Verdict {
+    use crate::bash::Verdict;
+    let off = std::env::var("CLAUDE_GUARD_PERMIT").is_ok_and(|v| v == "off");
+    if off || matches!(v, Verdict::Deny { .. } | Verdict::Pip) || is_subagent(input) {
+        return v;
+    }
+    let path = map.map_or_else(|| Options::defaults().map, str::to_string);
+    let (map::Load::Ready(map), Some(Value::Object(obj))) =
+        (map::load(&path), hookio::parse(input))
+    else {
+        return v;
+    };
+    // Only where permit would answer for the command it gives back.
+    let answers = obj.get("permission_mode").and_then(Value::as_str) == Some("bypassPermissions");
+    if !map.enabled || map.deploys.is_empty() || !answers || crate::away::on() {
+        return v;
+    }
+    let command = obj
+        .get("tool_input")
+        .and_then(|t| t.get("command"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let send = deploy::instead(
+        &map,
+        command,
+        &str_field(&obj, "cwd"),
+        &str_field(&obj, "session_id"),
+    );
+    let how = match send.as_slice() {
+        [] => return v,
+        [one] => format!("Send exactly this:\n\n{one}\n\n"),
+        many => format!(
+            "Send these one at a time, each only after the one before printed \"exit 0\":\n\n{}\n\n",
+            many.join("\n\n")
+        ),
+    };
+    Verdict::Deny {
+        reason: format!(
+            "claude-guard bash: {OWN_COMMAND}, and then runs without asking. {how}First run what stood before it (checks, git pull) in commands of their own; run what stood after it once it has finished."
+        ),
+        crash: false,
     }
 }
 

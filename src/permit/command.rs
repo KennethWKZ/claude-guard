@@ -55,7 +55,7 @@ const WRAPPER_ALWAYS: &[&str] = &[
     "workspace",
 ];
 /// pnpm's own commands: `pnpm <name>` runs these, not a script of that name (`pnpm run <name>` runs the script).
-const PNPM_BUILTINS: &[&str] = &[
+pub(super) const PNPM_BUILTINS: &[&str] = &[
     "add",
     "approve-builds",
     "audit",
@@ -585,7 +585,15 @@ fn pnpm(
     if !run && PNPM_BUILTINS.contains(&script.as_str()) {
         return Err(format!("pnpm {script} is pnpm's own command, not a script"));
     }
-    let (dir, scripts) = package_scripts(&here.real()?)?;
+    let cur = here.real()?;
+    // Listed scripts have their own conditions, whatever their text is today.
+    if !ctx.map.deploys.is_empty()
+        && let Ok((_, repo)) = repo_of(ctx, &cur)
+        && ctx.map.deploy(&repo, script).is_some()
+    {
+        return Err(format!("{script} is listed in [[deploy_script]]"));
+    }
+    let (dir, scripts) = package_scripts(&cur)?;
     let body = scripts
         .get(script)
         .and_then(|v| v.as_str())
@@ -606,7 +614,9 @@ fn pnpm(
 }
 
 /// The nearest package.json from `cur` up (as pnpm finds it) and its `scripts`.
-fn package_scripts(cur: &Path) -> R<(PathBuf, serde_json::Map<String, serde_json::Value>)> {
+pub(super) fn package_scripts(
+    cur: &Path,
+) -> R<(PathBuf, serde_json::Map<String, serde_json::Value>)> {
     for dir in cur.ancestors() {
         let file = dir.join("package.json");
         let Ok(meta) = std::fs::metadata(&file) else {
@@ -950,7 +960,7 @@ fn git_top(dir: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-fn repo_of(ctx: &mut Ctx, dir: &Path) -> R<(PathBuf, String)> {
+pub(super) fn repo_of(ctx: &mut Ctx, dir: &Path) -> R<(PathBuf, String)> {
     let top = git_top(dir).ok_or("not inside a git repository")?;
     let top = std::fs::canonicalize(&top).map_err(|_| "the repository folder can't be read")?;
     let slug = ctx

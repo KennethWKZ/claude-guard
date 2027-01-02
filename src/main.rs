@@ -439,6 +439,7 @@ fn main() {
                 quiet_panic::guarded(|| {
                     let v = permit::settled(v.clone(), &input, map.as_deref(), &crash_log);
                     let v = permit::public_text(v, &input, map.as_deref());
+                    let v = permit::deploy_shape(v, &input, map.as_deref());
                     permit::temp_deps(v, &input, &temp, map.as_deref(), log.as_deref())
                 })
                 .unwrap_or(v)

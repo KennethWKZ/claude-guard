@@ -274,7 +274,7 @@ static REBINDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| 
     .unwrap()
 });
 /// Commands that run text this can't see, or change the shell the write runs in.
-const SHELL_CHANGES: &[&str] = &[
+pub(super) const SHELL_CHANGES: &[&str] = &[
     "eval", "source", ".", "alias", "unalias", "pushd", "popd", "setopt", "unsetopt", "function",
     "builtin", "chdir", "shopt", "emulate", "case", "exec", "chroot", "trap",
 ];
@@ -282,7 +282,7 @@ const RUNNERS: &[&str] = &[
     "sh", "bash", "zsh", "dash", "ksh", "python", "python3", "node", "perl", "ruby", "xargs",
 ];
 /// Variables that move `git` or `gh` somewhere else.
-fn moves_tools(name: &str) -> bool {
+pub(super) fn moves_tools(name: &str) -> bool {
     matches!(
         name,
         "PATH"
@@ -327,7 +327,7 @@ static MOVES_HEAD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Sep {
+pub(super) enum Sep {
     Start,
     Seq,
     And,
@@ -350,10 +350,10 @@ pub(super) struct Stmt {
     pub(super) words: Vec<Word>,
     redirects: Vec<String>,
     end: usize,
-    before: Sep,
-    after: Sep,
+    pub(super) before: Sep,
+    pub(super) after: Sep,
     /// Inside a loop, a condition, a group or a sub-shell.
-    nested: bool,
+    pub(super) nested: bool,
 }
 
 fn is_name(s: &str) -> bool {

@@ -1467,7 +1467,13 @@ fn run_git(
         .args(extra)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0");
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        // History as it is, not as the checkout's replace refs or graft file rewrite it.
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_GRAFT_FILE", "/dev/null");
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
     let (ok, out, _) = run_limited(cmd, limit)?;
     ok.then_some(out)
 }
@@ -1477,6 +1483,34 @@ fn run_git(
 pub(super) fn git_read(dir: &str, args: &[&str]) -> Option<String> {
     let limit = spend()?;
     run_git(dir, &[], &[], args, limit)
+}
+
+/// A read-only git command in `dir` with the same safety options and its own time limit, outside the per-hook budget.
+pub(crate) fn git_within(dir: &str, args: &[&str], limit: Duration) -> Option<String> {
+    run_git(dir, &[], &[], args, limit)
+}
+
+/// How many files in `dir`'s checkout differ from `HEAD`: edited, staged, new, or hidden from `git status` by
+/// `update-index`. None when git can't say in time.
+pub(crate) fn uncommitted(dir: &str, limit: Duration) -> Option<usize> {
+    let filters = filter_overrides(dir, &[])?;
+    let status = run_git(
+        dir,
+        &[],
+        &filters,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--ignore-submodules=none",
+        ],
+        limit,
+    )?;
+    let files = run_git(dir, &[], &[], &["ls-files", "-v"], limit)?;
+    let hidden = files
+        .lines()
+        .filter(|l| l.starts_with(|c: char| c == 'S' || c.is_ascii_lowercase()));
+    Some(status.lines().count() + hidden.count())
 }
 
 /// Runs a read-only helper the guard needs (`docker inspect`) under the same timeout and per-hook budget as the git

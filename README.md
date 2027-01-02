@@ -696,6 +696,34 @@ Limits: the hook trusts the repository's `origin` remote and a saved plan file's
 copied into a non-prod folder would be applied); it reads `package.json` but not `serverless.yml`, `.npmrc` or what
 a plan will change. The log is the record of what it approved.
 
+**Listed deploy scripts.** A package.json script that does more than a plain Serverless deploy can be listed in
+`environments.local.toml` with its exact text ([0030](docs/adr/0030-listed-deploy-scripts.md)):
+
+```toml
+[[deploy_script]]                  # every key but aws_region is required
+repo = "you/api"
+script = "deploy:staging"
+aws_profile = "staging"            # the command must set it: AWS_PROFILE=staging pnpm deploy:staging
+aws_region = "eu-west-1"           # optional: the only AWS_REGION the command may set; without it, none
+up_to_date_with = "main"           # the checkout must hold origin's newest commit of this branch
+runs = [                           # the text of the script, and of every script it runs
+  "pnpm run check:staging && NODE_ENV=staging sls deploy -s staging",
+  "tsx --env-file=.env.staging scripts/check.ts",
+]
+```
+
+It then runs without a prompt when the text still matches, the checkout has no uncommitted changes and isn't behind, and the
+command is only the deploy and a few plain steps:
+
+```sh
+cd ~/code/api && AWS_PROFILE=staging pnpm deploy:staging > /tmp/deploy.log 2>&1; echo "exit $?"; tail -20 /tmp/deploy.log
+```
+
+`cd` (joined with `&&`) and `export AWS_PROFILE=…` may come first; `echo`, `date` and `tail` of a log may follow. With anything else in the same
+command, `claude-guard bash` blocks it and gives the agent the command to send instead (rule `deploy-shape`); when it can't
+tell which checkout would be deployed, the prompt shows. Run `git pull` and other checks in commands of their own: the checkout is
+looked at before the command starts. The lookup on origin takes a few seconds, so give the hook `"timeout": 10`.
+
 **GitHub writes.** `[[github]]` entries in `environments.local.toml` let writes to your own repositories run without a
 prompt ([0014](docs/adr/0014-github-writes-by-owner.md)). The first entry that matches a repository counts:
 

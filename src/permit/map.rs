@@ -71,6 +71,21 @@ impl GithubRule {
     }
 }
 
+/// A package.json script that deploys a non-prod stage, and what must hold for it to run without a prompt.
+#[derive(Debug, Clone)]
+pub struct DeployRule {
+    pub repo: String,
+    pub script: String,
+    pub aws_profile: String,
+    /// The only region the command may name; without one it may name none.
+    pub aws_region: Option<String>,
+    /// The branch on origin whose newest commit the checkout must hold.
+    pub up_to_date_with: String,
+    /// The exact text of the script and of every script it runs.
+    pub runs: Vec<String>,
+    pub label: String,
+}
+
 /// `[temp_deps]`: the temp folders dependencies may go in (`*` stands for one name), and whether another one
 /// is blocked or only logged.
 #[derive(Debug, Clone)]
@@ -126,6 +141,8 @@ pub struct Map {
     pub github_hosts: Vec<String>,
     pub public: Option<PublicText>,
     pub temp_deps: Option<Box<TempDeps>>,
+    /// Deploy scripts that don't ask: only ever from the local file.
+    pub deploys: Box<[DeployRule]>,
 }
 
 #[derive(Debug)]
@@ -149,6 +166,12 @@ impl Map {
 
     pub fn github(&self, slug: &str) -> Option<&GithubRule> {
         self.github.iter().find(|r| names(&r.repo, slug))
+    }
+
+    pub fn deploy(&self, slug: &str, script: &str) -> Option<&DeployRule> {
+        self.deploys
+            .iter()
+            .find(|r| r.script == script && repo_matches(&r.repo, slug))
     }
 
     pub fn script(&self, slug: &str, rel: &str) -> Option<&ScriptRule> {
@@ -210,6 +233,7 @@ struct Part {
     github_hosts: Vec<String>,
     public: Option<PublicText>,
     temp_deps: Option<Box<TempDeps>>,
+    deploys: Vec<DeployRule>,
 }
 
 /// The team map and the local file merged. The local file only adds: its `prod` and `shared` stack rules go before
@@ -227,6 +251,7 @@ pub fn build(team: &str, local: Option<&str>) -> Result<Map, (bool, String)> {
         github_hosts: Vec::new(),
         public: None,
         temp_deps: None,
+        deploys: Box::default(),
     };
     if let Some(local) = local {
         let l = part(local, "environments.local.toml", true).map_err(|e| (true, e))?;
@@ -239,6 +264,7 @@ pub fn build(team: &str, local: Option<&str>) -> Result<Map, (bool, String)> {
         map.github_hosts = l.github_hosts;
         map.public = l.public;
         map.temp_deps = l.temp_deps;
+        map.deploys = l.deploys.into();
         for s in l.stages {
             if !map.stages.contains(&s) {
                 map.stages.push(s);
@@ -260,6 +286,7 @@ fn part(text: &str, file: &str, local: bool) -> Result<Part, String> {
         github_hosts: Vec::new(),
         public: None,
         temp_deps: None,
+        deploys: Vec::new(),
     };
     let mut schema = None;
     for (k, v) in &doc.root {
@@ -380,6 +407,23 @@ fn part(text: &str, file: &str, local: bool) -> Result<Part, String> {
                     let mut r = github_rule(t).map_err(|e| format!("github[{}]: {e}", i + 1))?;
                     r.label = format!("{file} github[{}] {}", i + 1, r.repo);
                     p.github.push(r);
+                }
+            }
+            "deploy_script" if !local => {
+                return Err("[[deploy_script]] can only be set in environments.local.toml".into());
+            }
+            "deploy_script" => {
+                for (i, t) in tables.iter().enumerate() {
+                    let mut r =
+                        deploy_rule(t).map_err(|e| format!("deploy_script[{}]: {e}", i + 1))?;
+                    if p.deploys
+                        .iter()
+                        .any(|d| d.script == r.script && d.repo.eq_ignore_ascii_case(&r.repo))
+                    {
+                        return Err(format!("deploy_script[{}]: {} twice", i + 1, r.script));
+                    }
+                    r.label = format!("{file} deploy_script[{}]", i + 1);
+                    p.deploys.push(r);
                 }
             }
             _ => return Err(format!("unknown table [[{name}]]")),
@@ -554,6 +598,62 @@ fn github_rule(t: &Table) -> Result<GithubRule, String> {
         ask_branches: globs("ask_branches")?,
         workflows: globs("workflows")?,
     })
+}
+
+fn deploy_rule(t: &Table) -> Result<DeployRule, String> {
+    only_keys(
+        t,
+        &[
+            "repo",
+            "script",
+            "aws_profile",
+            "aws_region",
+            "up_to_date_with",
+            "runs",
+        ],
+    )?;
+    // Every key but the region is required: each one is a condition.
+    let need = |k: &str| -> Result<String, String> {
+        let v = get_str(t, k)?.ok_or_else(|| format!("{k} is missing"))?;
+        let plain = !v.is_empty()
+            && !v.starts_with('-')
+            && v.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.:/@+".contains(c));
+        if !plain {
+            return Err(format!("{k} {v:?} isn't a plain name"));
+        }
+        Ok(v.to_string())
+    };
+    let repo = need("repo")?;
+    check_repo(&repo)?;
+    let runs = match t.iter().find(|(k, _)| k == "runs") {
+        Some((_, v)) => strings(v, "runs")?,
+        None => return Err("runs is missing".into()),
+    };
+    if runs.is_empty() || runs.iter().any(|r| r.trim().is_empty()) {
+        return Err("runs must list the text of the script and of every script it runs".into());
+    }
+    // `run-s "build:*"` starts scripts the text doesn't name.
+    if let Some(r) = runs.iter().find(|r| r.contains('*')) {
+        return Err(format!("runs: {r:?} has a pattern; name each script"));
+    }
+    let rule = DeployRule {
+        repo,
+        script: need("script")?,
+        aws_profile: need("aws_profile")?,
+        aws_region: match t.iter().any(|(k, _)| k == "aws_region") {
+            true => Some(need("aws_region")?),
+            false => None,
+        },
+        up_to_date_with: need("up_to_date_with")?,
+        runs,
+        label: String::new(),
+    };
+    let texts = rule.runs.iter().chain([&rule.script, &rule.aws_profile]);
+    if let Some(t) = texts.into_iter().find(|t| prod_word(t)) {
+        return Err(format!("{t:?} names prod"));
+    }
+    Ok(rule)
 }
 
 fn script_rule(t: &Table) -> Result<ScriptRule, String> {

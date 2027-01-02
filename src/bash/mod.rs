@@ -5860,7 +5860,7 @@ pub fn is_guard_file(path: &str) -> bool {
     own_files::file(path).is_some()
 }
 
-pub(crate) use git_rules::ask_every_push;
+pub(crate) use git_rules::{ask_every_push, git_within, uncommitted};
 
 /// A file that says what may run while the person is away.
 pub fn is_away_file(path: &str) -> bool {
@@ -5922,6 +5922,8 @@ pub fn rule_of(reason: &str) -> &'static str {
         "hidden-payload"
     } else if r.starts_with(crate::permit::PUBLIC_TEXT) {
         "public-text"
+    } else if r.starts_with(crate::permit::OWN_COMMAND) {
+        "deploy-shape"
     } else if r.starts_with(MERGE_REASON) {
         "subagent-merge"
     } else if r.starts_with(UNREAD_SCRIPT_REASON) {
