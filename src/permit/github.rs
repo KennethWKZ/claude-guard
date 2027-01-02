@@ -613,6 +613,10 @@ pub(super) fn statements(c: &[char]) -> R<Vec<Stmt>> {
             }
             _ => {
                 let w = word(c, i, &HashMap::new())?;
+                // A blank only Unicode knows (no-break space, form feed) ends a word before it starts.
+                if w.end == i {
+                    return Err("a character it can't read".into());
+                }
                 i = w.end;
                 words.push(w);
             }

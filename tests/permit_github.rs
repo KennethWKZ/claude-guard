@@ -1088,3 +1088,21 @@ fn text_posted_in_public_goes_through_the_persons_check() {
     assert_eq!(verdict("/nonexistent/check", "tool", post), "ask");
     assert_eq!(verdict(&broken, "shop", post), "pass");
 }
+
+/// A blank the shell takes as part of a word once made the reader loop until the hook ran out of time and memory.
+#[test]
+fn an_unusual_blank_asks_at_once() {
+    let start = std::time::Instant::now();
+    for c in [
+        '\u{a0}', '\u{c}', '\u{b}', '\u{2003}', '\u{2028}', '\u{3000}',
+    ] {
+        for cmd in [
+            format!("git push origin main{c}x"),
+            format!("{c}git push origin main"),
+            format!("gh pr edit 7 --title a {c} b"),
+        ] {
+            assert_eq!(dialog("tool", &cmd), "prompt", "{cmd:?}");
+        }
+    }
+    assert!(start.elapsed().as_secs() < 20);
+}
