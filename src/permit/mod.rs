@@ -7,12 +7,14 @@
 //!   claude-guard permit [--map F] [--log F | --no-log] [--crash-log F]
 //!   claude-guard permit --dry-run --command CMD --cwd DIR [--map F] [--crash-log F]   (never writes the log)
 
+mod branch_delete;
 pub(crate) mod command;
 mod deploy;
 pub mod github;
 pub mod map;
 mod public;
 mod server;
+mod words;
 
 use crate::{hookio, quiet_panic};
 use serde_json::Value;
@@ -194,9 +196,13 @@ fn decide_command(command: &str, cwd: &str, input: &[u8], opts: &Options) -> Out
         return Outcome::prompt("enabled = false in the map");
     }
     if is_subagent(input) {
+        let deleted = merged_deletes(command, cwd, input, &map, opts);
+        if let Ok(found) = deleted {
+            return allowed("a merged branch the map lets a subagent delete", &found);
+        }
         return match github_writes(command, cwd, input, &map, opts) {
             Ok(found) => allowed("GitHub writes the map lets a subagent make", &found),
-            Err(why) => Outcome::prompt(why.unwrap_or_else(|| {
+            Err(why) => Outcome::prompt(deleted.err().flatten().or(why).unwrap_or_else(|| {
                 "a subagent's call (only GitHub writes the map names are approved)".into()
             })),
         };
@@ -209,10 +215,16 @@ fn decide_command(command: &str, cwd: &str, input: &[u8], opts: &Options) -> Out
             if let Ok(found) = listed {
                 return allowed("listed deploy scripts, from a current checkout", &found);
             }
+            let deleted = merged_deletes(command, cwd, input, &map, opts);
+            if let Ok(found) = deleted {
+                return allowed("a branch origin has merged", &found);
+            }
+            let why = |l: Result<_, Option<String>>| l.err().flatten();
+            let listed = why(listed).or(why(deleted));
             return match github_writes(command, cwd, input, &map, opts) {
                 Ok(found) => allowed("GitHub writes the map lets through", &found),
                 // About a listed deploy, else a GitHub write, else something the first reason says more about.
-                Err(why) => Outcome::prompt(listed.err().flatten().or(why).unwrap_or(e)),
+                Err(why) => Outcome::prompt(listed.or(why).unwrap_or(e)),
             };
         }
     };
@@ -300,6 +312,28 @@ fn listed_deploys(
     nothing_else_asks("deploy", &settled.rest, command, cwd, input, map, opts)?;
     deploy::current(&checkout).map_err(Some)?;
     Ok(settled.found)
+}
+
+/// The branch delete behind a permission dialog, when the map covers the repository, nothing else in the command would have
+/// asked, and origin has the branch's commits elsewhere. Err as in `github_writes`.
+fn merged_deletes(
+    command: &str,
+    cwd: &str,
+    input: &[u8],
+    map: &map::Map,
+    opts: &Options,
+) -> Result<Vec<command::Found>, Option<String>> {
+    let (settled, delete) = branch_delete::settle(map, command, cwd, is_subagent(input))?;
+    nothing_else_asks(
+        "branch delete",
+        &settled.rest,
+        command,
+        cwd,
+        input,
+        map,
+        opts,
+    )?;
+    Ok(vec![branch_delete::merged(&delete).map_err(Some)?])
 }
 
 /// Whether the dialog was only about the `what` taken out of the command to leave `rest`.
@@ -529,11 +563,10 @@ pub fn temp_deps(
         return v;
     }
     let path = map.map_or_else(|| Options::defaults().map, str::to_string);
-    let map::Load::Ready(map::Map {
-        temp_deps: Some(rule),
-        ..
-    }) = map::load(&path)
-    else {
+    let map::Load::Ready(map) = map::load(&path) else {
+        return v;
+    };
+    let Some(rule) = &map.temp_deps else {
         return v;
     };
     let Some(hit) = found.iter().find(|f| !rule.allows(&f.folder)) else {

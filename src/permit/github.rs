@@ -909,47 +909,10 @@ impl<'a> Reader<'a> {
         if !plain(remote) || remote.contains('/') {
             return Err("the remote isn't a plain name".into());
         }
-        let urls = self
-            .git(&dir, &["remote", "get-url", "--push", "--all", remote])
-            .ok_or("no such remote")?;
-        if urls.lines().count() != 1 {
-            return Err("the remote pushes to more than one place".into());
-        }
-        let repo = self.github(&urls).ok_or("the remote isn't on GitHub")?;
+        let repo = self.github_repo(&dir, remote)?;
         let rule = self.rule(&repo, Action::Push)?;
-        for (key, fine) in [
-            (format!("remote.{remote}.mirror"), &["false"][..]),
-            ("push.recurseSubmodules".into(), &["no", "check", "false"]),
-            ("submodule.recurse".into(), &["false"]),
-            ("push.pushOption".into(), &[]),
-        ] {
-            if let Some(v) = self.git(&dir, &["config", "--get", &key])
-                && !fine.contains(&v.as_str())
-            {
-                return Err(format!("git's {key} makes it push more than the branch"));
-            }
-        }
-        let configured = self
-            .git(
-                &dir,
-                &[
-                    "config",
-                    "-z",
-                    "--get-regexp",
-                    r"^credential\.(.*\.)?helper$",
-                ],
-            )
-            .unwrap_or_default();
-        if configured
-            .split_terminator('\0')
-            .any(|c| !HELPERS.contains(&c.split_once('\n').map_or("", |(_, value)| value)))
-        {
-            return Err("git's configuration names a credential helper it doesn't know".into());
-        }
-        let tags_follow = !no_tags
-            && self
-                .git(&dir, &["config", "--type=bool", "--get", "push.followTags"])
-                .is_some_and(|v| v != "false");
+        self.sends_only_branches(&dir, remote)?;
+        let tags_follow = !no_tags && self.tags_follow(&dir);
         let exists = |r: String| {
             self.git(&dir, &["show-ref", "--verify", "-q", &r])
                 .is_some()
@@ -1023,6 +986,76 @@ impl<'a> Reader<'a> {
             });
         }
         Ok(found)
+    }
+
+    /// The one GitHub repository a push to `remote` goes to.
+    pub(super) fn github_repo(&self, dir: &Path, remote: &str) -> R<String> {
+        let urls = self
+            .git(dir, &["remote", "get-url", "--push", "--all", remote])
+            .ok_or("no such remote")?;
+        if urls.lines().count() != 1 {
+            return Err("the remote pushes to more than one place".into());
+        }
+        self.github(&urls)
+            .ok_or_else(|| "the remote isn't on GitHub".into())
+    }
+
+    /// git sends annotated tags along with any push, a delete too, unless the command says not to.
+    pub(super) fn tags_follow(&self, dir: &Path) -> bool {
+        self.git(dir, &["config", "--type=bool", "--get", "push.followTags"])
+            .is_some_and(|v| v != "false")
+    }
+
+    /// `remote` is read from the repository a push to it goes to (`pushurl` can name another one).
+    pub(super) fn reads_where_it_pushes(&self, dir: &Path, remote: &str) -> R<()> {
+        let urls = self
+            .git(dir, &["remote", "get-url", "--all", remote])
+            .ok_or("no such remote")?;
+        let first = urls.lines().next().and_then(|u| self.github(u));
+        let same = first.is_some_and(|r| self.github_repo(dir, remote).is_ok_and(|p| p == r));
+        same.then_some(())
+            .ok_or_else(|| "the remote is read from another place than it pushes to".into())
+    }
+
+    /// git's configuration makes a push to `remote` send nothing beside what it names, and start no unknown program.
+    pub(super) fn sends_only_branches(&self, dir: &Path, remote: &str) -> R<()> {
+        for (key, fine) in [
+            (format!("remote.{remote}.mirror"), &["false"][..]),
+            ("push.recurseSubmodules".into(), &["no", "check", "false"]),
+            ("submodule.recurse".into(), &["false"]),
+            ("push.pushOption".into(), &[]),
+            // Another place, or another program there, than the remote's address says.
+            (format!("remotes.{remote}"), &[]),
+            (format!("remote.{remote}.receivepack"), &[]),
+            (format!("remote.{remote}.uploadpack"), &[]),
+            (format!("remote.{remote}.vcs"), &[]),
+        ] {
+            if let Some(v) = self.git(dir, &["config", "--get", &key])
+                && !fine.contains(&v.as_str())
+            {
+                return Err(format!(
+                    "git's {key} makes it push more than the branch, or somewhere else"
+                ));
+            }
+        }
+        let configured = self
+            .git(
+                dir,
+                &[
+                    "config",
+                    "-z",
+                    "--get-regexp",
+                    r"^credential\.(.*\.)?helper$",
+                ],
+            )
+            .unwrap_or_default();
+        if configured
+            .split_terminator('\0')
+            .any(|c| !HELPERS.contains(&c.split_once('\n').map_or("", |(_, value)| value)))
+        {
+            return Err("git's configuration names a credential helper it doesn't know".into());
+        }
+        Ok(())
     }
 
     /// A subagent's push may not change what a push starts, in any commit it adds: a workflow runs with the repository's

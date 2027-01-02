@@ -86,6 +86,19 @@ pub struct DeployRule {
     pub label: String,
 }
 
+/// Which merged branches of the repositories `repo` names (`owner/repo`, or `owner/*`) may be deleted on GitHub without a
+/// prompt.
+#[derive(Debug, Clone)]
+pub struct BranchDeleteRule {
+    pub repo: String,
+    /// One of these must hold every commit of the branch.
+    pub merged_into: Vec<String>,
+    /// Branches that always ask.
+    pub keep: Vec<Glob>,
+    pub subagents: bool,
+    pub label: String,
+}
+
 /// `[temp_deps]`: the temp folders dependencies may go in (`*` stands for one name), and whether another one
 /// is blocked or only logged.
 #[derive(Debug, Clone)]
@@ -143,13 +156,15 @@ pub struct Map {
     pub temp_deps: Option<Box<TempDeps>>,
     /// Deploy scripts that don't ask: only ever from the local file.
     pub deploys: Box<[DeployRule]>,
+    /// Deletes of merged branches that don't ask, the first match counting: only ever from the local file.
+    pub branch_deletes: Box<[BranchDeleteRule]>,
 }
 
 #[derive(Debug)]
 pub enum Load {
     Missing,
     Invalid(String),
-    Ready(Map),
+    Ready(Box<Map>),
 }
 
 fn repo_matches(rule: &str, slug: &str) -> bool {
@@ -166,6 +181,10 @@ impl Map {
 
     pub fn github(&self, slug: &str) -> Option<&GithubRule> {
         self.github.iter().find(|r| names(&r.repo, slug))
+    }
+
+    pub fn branch_delete(&self, slug: &str) -> Option<&BranchDeleteRule> {
+        self.branch_deletes.iter().find(|r| names(&r.repo, slug))
     }
 
     pub fn deploy(&self, slug: &str, script: &str) -> Option<&DeployRule> {
@@ -215,7 +234,7 @@ pub fn load(path: &str) -> Load {
         Err(e) => return Load::Invalid(e),
     };
     match build(&team, local.as_deref()) {
-        Ok(m) => Load::Ready(m),
+        Ok(m) => Load::Ready(Box::new(m)),
         Err((which, e)) => {
             let name = if which { &local_file } else { path };
             Load::Invalid(format!("{name}: {e}"))
@@ -234,6 +253,7 @@ struct Part {
     public: Option<PublicText>,
     temp_deps: Option<Box<TempDeps>>,
     deploys: Vec<DeployRule>,
+    branch_deletes: Vec<BranchDeleteRule>,
 }
 
 /// The team map and the local file merged. The local file only adds: its `prod` and `shared` stack rules go before
@@ -252,6 +272,7 @@ pub fn build(team: &str, local: Option<&str>) -> Result<Map, (bool, String)> {
         public: None,
         temp_deps: None,
         deploys: Box::default(),
+        branch_deletes: Box::default(),
     };
     if let Some(local) = local {
         let l = part(local, "environments.local.toml", true).map_err(|e| (true, e))?;
@@ -265,6 +286,7 @@ pub fn build(team: &str, local: Option<&str>) -> Result<Map, (bool, String)> {
         map.public = l.public;
         map.temp_deps = l.temp_deps;
         map.deploys = l.deploys.into();
+        map.branch_deletes = l.branch_deletes.into();
         for s in l.stages {
             if !map.stages.contains(&s) {
                 map.stages.push(s);
@@ -287,6 +309,7 @@ fn part(text: &str, file: &str, local: bool) -> Result<Part, String> {
         public: None,
         temp_deps: None,
         deploys: Vec::new(),
+        branch_deletes: Vec::new(),
     };
     let mut schema = None;
     for (k, v) in &doc.root {
@@ -407,6 +430,17 @@ fn part(text: &str, file: &str, local: bool) -> Result<Part, String> {
                     let mut r = github_rule(t).map_err(|e| format!("github[{}]: {e}", i + 1))?;
                     r.label = format!("{file} github[{}] {}", i + 1, r.repo);
                     p.github.push(r);
+                }
+            }
+            "branch_delete" if !local => {
+                return Err("[[branch_delete]] can only be set in environments.local.toml".into());
+            }
+            "branch_delete" => {
+                for (i, t) in tables.iter().enumerate() {
+                    let mut r = branch_delete_rule(t)
+                        .map_err(|e| format!("branch_delete[{}]: {e}", i + 1))?;
+                    r.label = format!("{file} branch_delete[{}] {}", i + 1, r.repo);
+                    p.branch_deletes.push(r);
                 }
             }
             "deploy_script" if !local => {
@@ -597,6 +631,48 @@ fn github_rule(t: &Table) -> Result<GithubRule, String> {
         label: String::new(),
         ask_branches: globs("ask_branches")?,
         workflows: globs("workflows")?,
+    })
+}
+
+fn branch_delete_rule(t: &Table) -> Result<BranchDeleteRule, String> {
+    only_keys(t, &["repo", "merged_into", "keep", "subagents"])?;
+    let repo = get_str(t, "repo")?.ok_or("repo is missing")?;
+    check_repo(&repo.replace("/*", "/any"))?;
+    if repo == "*" || repo.matches('/').count() != 1 {
+        return Err(format!("repo {repo:?} is not owner/repo or owner/*"));
+    }
+    let value = |k: &str| t.iter().find(|(key, _)| key == k).map(|(_, v)| v);
+    let merged_into = strings(
+        value("merged_into").ok_or("merged_into is missing")?,
+        "merged_into",
+    )?;
+    let plain = |b: &String| {
+        !b.is_empty()
+            && !b.starts_with(['-', '/', '.'])
+            && !b.starts_with("refs/")
+            && b.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))
+    };
+    if merged_into.is_empty() || !merged_into.iter().all(plain) {
+        return Err("merged_into must list branch names".into());
+    }
+    let keep = match value("keep") {
+        Some(v) => strings(v, "keep")?,
+        None => Vec::new(),
+    };
+    Ok(BranchDeleteRule {
+        repo: repo.to_string(),
+        merged_into,
+        keep: keep
+            .iter()
+            .map(|g| Glob::new(g))
+            .collect::<Result<Vec<_>, _>>()?,
+        subagents: match value("subagents") {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("subagents must be true or false".into()),
+        },
+        label: String::new(),
     })
 }
 

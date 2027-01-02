@@ -724,6 +724,23 @@ command, `claude-guard bash` blocks it and gives the agent the command to send i
 tell which checkout would be deployed, the prompt shows. Run `git pull` and other checks in commands of their own: the checkout is
 looked at before the command starts. The lookup on origin takes a few seconds, so give the hook `"timeout": 10`.
 
+**Merged branches.** Deletes of remote branches always ask, unless an entry in `environments.local.toml` covers the
+repository and the branch is merged ([0031](docs/adr/0031-merged-branch-deletes.md)):
+
+```toml
+[[branch_delete]]
+repo = "you/app"                    # owner/repo, or owner/* for all of an owner's; the first match counts
+merged_into = ["develop", "main"]   # required: one of these, on origin, must hold every commit of the branch
+keep = ["release/**"]               # optional: branches that always ask
+subagents = false                   # optional, default false
+```
+
+`git push --no-follow-tags origin --delete fix/login` then runs without a prompt (the option only matters with git's
+`push.followTags` on, which would send tags along with the delete), as a command of its own with one name written out; a
+`cd … &&` before it and `git fetch --prune origin`, `git branch -d` or `echo` after it are fine. origin is asked each time, not
+the last fetch. Squash merges don't count as merged. Deleting a branch closes its open pull requests, which git can't see: keep
+the branches where that matters. `permit.log` has the commit, so `git push origin COMMIT:refs/heads/NAME` brings it back.
+
 **GitHub writes.** `[[github]]` entries in `environments.local.toml` let writes to your own repositories run without a
 prompt ([0014](docs/adr/0014-github-writes-by-owner.md)). The first entry that matches a repository counts:
 

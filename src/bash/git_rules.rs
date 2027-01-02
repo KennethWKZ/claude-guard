@@ -1454,6 +1454,11 @@ fn run_git(
     args: &[&str],
     limit: Duration,
 ) -> Option<String> {
+    let (ok, out, _) = run_limited(git_command(dir, global, extra, args)?, limit)?;
+    ok.then_some(out)
+}
+
+fn git_command(dir: &str, global: &[String], extra: &[String], args: &[&str]) -> Option<Command> {
     let mut cmd = Command::new(absolute_tool("git")?);
     cmd.current_dir(dir)
         .args([
@@ -1474,8 +1479,7 @@ fn run_git(
     if std::env::var_os("GIT_SSH_COMMAND").is_none() {
         cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
     }
-    let (ok, out, _) = run_limited(cmd, limit)?;
-    ok.then_some(out)
+    Some(cmd)
 }
 
 /// Runs a read-only git command in `dir` (`ls-tree`, `cat-file`) with the same safety options, timeout and per-hook
@@ -1486,8 +1490,12 @@ pub(super) fn git_read(dir: &str, args: &[&str]) -> Option<String> {
 }
 
 /// A read-only git command in `dir` with the same safety options and its own time limit, outside the per-hook budget.
+/// It doesn't fetch what a partial clone lacks: that would ask the remote again for every object.
 pub(crate) fn git_within(dir: &str, args: &[&str], limit: Duration) -> Option<String> {
-    run_git(dir, &[], &[], args, limit)
+    let mut cmd = git_command(dir, &[], &[], args)?;
+    cmd.env("GIT_NO_LAZY_FETCH", "1");
+    let (ok, out, _) = run_limited(cmd, limit)?;
+    ok.then_some(out)
 }
 
 /// How many files in `dir`'s checkout differ from `HEAD`: edited, staged, new, or hidden from `git status` by
